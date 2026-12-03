@@ -9,6 +9,7 @@ export function filtrarPorVencerPorPeriodo<
   T extends {
     fecha_vencimiento: string;
     cantidad?: number;
+    cantidad_unidades?: number;
     vendido?: number;
   },
 >(items: T[], vista: VistaPorVencerList, days: number, daysMin: number): T[] {
@@ -18,14 +19,12 @@ export function filtrarPorVencerPorPeriodo<
   return items.filter((i) => {
     const dias = diasHastaVencimiento(i.fecha_vencimiento);
     if (vista === 'vencidos') {
-      if (!esLineaSinLiquidar(i.cantidad, i.vendido)) return false;
+      if (!esLineaSinLiquidar(i.cantidad, i.vendido, i.cantidad_unidades)) return false;
       return dias < 0 && dias >= -dMax;
     }
     if (vista === 'vendidos') {
       if (dias < dMin || dias > dMax) return false;
-      const cant = Number(i.cantidad ?? 0);
-      const ven = Number(i.vendido ?? 0);
-      return cant <= 0 || ven === 1;
+      return !esLineaSinLiquidar(i.cantidad, i.vendido, i.cantidad_unidades);
     }
     return dias >= dMin && dias <= dMax;
   });

@@ -5,8 +5,14 @@
 
 import { getPadronPool } from '@/lib/padron-final-db';
 import { macroDesdeProveedorMarrone } from '@/lib/vencimientos-drogueria-lab';
+import { macroDesdeCategoriaStock, normalizarTexto, type CategoriaMacro } from '@/lib/inventario/categoria-stock';
 
-export type CategoriaMacro = 'Farma' | 'Bienestar' | 'Psicotropicos' | 'Sin padron';
+export {
+  esCategoriaStockConocida,
+  macroDesdeCategoriaStock,
+  normalizarTexto,
+  type CategoriaMacro,
+} from '@/lib/inventario/categoria-stock';
 
 export interface PadronProducto {
   idproducto: number;
@@ -20,48 +26,36 @@ export interface PadronProducto {
   macro: CategoriaMacro;
 }
 
-/** Minúsculas, sin acentos y sin espacios en los extremos. */
-export function normalizarTexto(valor: unknown): string {
-  return String(valor ?? '')
-    .trim()
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '');
-}
-
 /**
- * Categorías que van a FARMA aunque el proveedor diga otra cosa. Es una decisión del negocio,
- * no una corrección de datos: se cuentan con Farma aunque Marrone los provea por otra vía.
+ * Droguería: categorías y formas que van a FARMA aunque el proveedor diga otra cosa. Es una
+ * decisión del negocio: se cuentan con Farma aunque Marrone los provea por otra vía.
  */
-const CATEGORIAS_FORZAR_FARMA = new Set([
+const CATEGORIAS_FORZAR_FARMA_DROGUERIA = new Set([
   'primeros auxilios',
   'nutricion',
   'nutricion deportiva',
   'ortopedia',
 ]);
 
-const FORMAS_FORZAR_FARMA = new Set([
+const FORMAS_FORZAR_FARMA_DROGUERIA = new Set([
   'leches enteras/descremadas',
   'leches maternizadas',
   'leches medicamentosas',
 ]);
 
 /**
- * Categoría macro con la que se arma el recorrido del inventario.
- *
- * La fuente de verdad es `proveedormarrone`, no `cat_macro`: en el padrón los psicotrópicos
- * suelen figurar como Farma y hay perfumería mezclada, y el resto de la app ya clasifica por
- * proveedor (ver `macroDesdeProveedorMarrone`). Lo que no tiene proveedor cargado
- * («Sin proveedor» o vacío) cae en «Sin padrón», que se inventaría al final del trimestre.
+ * Categoría macro de la droguería. A diferencia de las sucursales, sigue clasificando por
+ * `proveedormarrone` (no por `categoriastock`): es como se organiza el depósito.
+ * Lo que no tiene proveedor cargado («Sin proveedor» o vacío) cae en «Sin padrón».
  */
-export function resolverCategoriaMacro(
+export function resolverCategoriaMacroDrogueria(
   proveedormarrone: string,
   categoria: string,
   formadesc: string
 ): CategoriaMacro {
   if (
-    CATEGORIAS_FORZAR_FARMA.has(normalizarTexto(categoria)) ||
-    FORMAS_FORZAR_FARMA.has(normalizarTexto(formadesc))
+    CATEGORIAS_FORZAR_FARMA_DROGUERIA.has(normalizarTexto(categoria)) ||
+    FORMAS_FORZAR_FARMA_DROGUERIA.has(normalizarTexto(formadesc))
   ) {
     return 'Farma';
   }
@@ -95,10 +89,9 @@ function aNumero(valor: unknown): number | null {
 
 export interface PadronActivos {
   porProducto: Map<number, PadronProducto>;
-  forzadosAFarma: number;
 }
 
-/** Productos activos, con el forzado a FARMA ya aplicado. Para las bases de sucursales. */
+/** Productos activos, con su categoría macro ya resuelta. Para las bases de sucursales. */
 export async function leerPadronActivos(): Promise<PadronActivos> {
   const { rows } = await getPadronPool().query(
     `SELECT
@@ -110,27 +103,18 @@ export async function leerPadronActivos(): Promise<PadronActivos> {
        COALESCE(BTRIM(producto), '')      AS producto,
        COALESCE(BTRIM(presentacion), '')  AS presentacion,
        COALESCE(BTRIM(formadesc), '')          AS formadesc,
-       COALESCE(BTRIM(proveedormarrone), '')   AS proveedormarrone
+       COALESCE(BTRIM(categoriastock), '')     AS categoriastock
      FROM padron_final
      WHERE BTRIM(COALESCE(idproducto, '')) ~ '^[0-9]+$'
        AND ${ACTIVO_SQL}`
   );
 
   const porProducto = new Map<number, PadronProducto>();
-  let forzadosAFarma = 0;
 
   for (const row of rows as Array<Record<string, unknown>>) {
     const categoria = String(row.categoria ?? '');
     const formadesc = String(row.formadesc ?? '');
     const catMacro = String(row.cat_macro ?? '');
-    const proveedor = String(row.proveedormarrone ?? '');
-
-    if (
-      CATEGORIAS_FORZAR_FARMA.has(normalizarTexto(categoria)) ||
-      FORMAS_FORZAR_FARMA.has(normalizarTexto(formadesc))
-    ) {
-      forzadosAFarma += 1;
-    }
 
     const producto = String(row.producto ?? '');
     const presentacion = String(row.presentacion ?? '');
@@ -143,7 +127,7 @@ export async function leerPadronActivos(): Promise<PadronActivos> {
       nombreLab: String(row.nombre_lab ?? ''),
       nombreProducto: `${producto} ${presentacion}`.trim(),
       formadesc,
-      macro: resolverCategoriaMacro(proveedor, categoria, formadesc),
+      macro: macroDesdeCategoriaStock(row.categoriastock),
     });
   }
 
@@ -151,12 +135,13 @@ export async function leerPadronActivos(): Promise<PadronActivos> {
     throw new Error('padron_final no devolvió productos activos.');
   }
 
-  return { porProducto, forzadosAFarma };
+  return { porProducto };
 }
 
 /**
- * Categoría macro de todo el padrón, sin filtrar por activo. Para la droguería, que
- * inventaría lo que tiene físicamente aunque el ERP marque el producto inactivo.
+ * Categoría macro de todo el padrón, sin filtrar por activo, con el criterio de la droguería
+ * (`proveedormarrone`). La droguería inventaría lo que tiene físicamente aunque el ERP marque
+ * el producto inactivo.
  */
 export async function leerCategoriaMacroPadronCompleto(): Promise<Map<number, CategoriaMacro>> {
   const { rows } = await getPadronPool().query(
@@ -173,7 +158,7 @@ export async function leerCategoriaMacroPadronCompleto(): Promise<Map<number, Ca
   for (const row of rows as Array<Record<string, unknown>>) {
     porProducto.set(
       Number(row.idproducto),
-      resolverCategoriaMacro(
+      resolverCategoriaMacroDrogueria(
         String(row.proveedormarrone ?? ''),
         String(row.categoria ?? ''),
         String(row.formadesc ?? '')

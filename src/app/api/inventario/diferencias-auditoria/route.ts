@@ -1,7 +1,10 @@
 import { createAdminClient } from '@/lib/supabase/server';
 import { getOperadorSession } from '@/lib/auth/session';
 import { requirePermission } from '@/lib/auth/rbac';
-import { cargarDiferenciasResumenPeriodo } from '@/lib/inventario/diferencias-resumen-carga';
+import {
+  cargarDiferenciasResumenPeriodo,
+  parseFiltroEstadoAjuste,
+} from '@/lib/inventario/diferencias-resumen-carga';
 import {
   parseOrdenColumnaDiferenciasResumen,
   parseOrdenDirDiferenciasResumen,
@@ -64,6 +67,7 @@ export async function GET(request: NextRequest) {
       tipoControl: searchParams.get('tipo') ?? undefined,
       operador: searchParams.get('operador') ?? undefined,
       soloDiferencias: searchParams.get('solo_diferencias') !== '0',
+      estadoAjuste: parseFiltroEstadoAjuste(searchParams.get('ajuste')),
       ordenColumna: parseOrdenColumnaDiferenciasResumen(searchParams.get('sortBy')),
       ordenDir: parseOrdenDirDiferenciasResumen(
         searchParams.get('sortDir') ?? 'asc'

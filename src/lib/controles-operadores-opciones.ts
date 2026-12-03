@@ -1,4 +1,5 @@
 import type { createAdminClient } from '@/lib/supabase/server';
+import { TIPOS_CONTROL_VISIBLES_OPERADOR_SUCURSAL } from '@/lib/inventario/tipo-control';
 
 type AdminClient = Awaited<ReturnType<typeof createAdminClient>>;
 
@@ -41,7 +42,7 @@ export async function listarOperadoresDeControlesInventario(
     .eq('sucursal_id', opts.sucursalId);
 
   if (!opts.esAdmin) {
-    q = q.in('tipo', ['diario', 'ocasional_sucursal']);
+    q = q.in('tipo', TIPOS_CONTROL_VISIBLES_OPERADOR_SUCURSAL);
   }
   if (opts.excluirAdminLike) {
     q = q.not('usuario_id', 'in', opts.excluirAdminLike);

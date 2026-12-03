@@ -10,6 +10,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getOnzePool } from '@/lib/legacy-db/mysql-stock';
 import { conTimeout } from '@/lib/legacy-db/ventas-legacy-types';
+import { elegirProductoVigentePlexdr } from '@/lib/legacy-db/plexdr-precios';
 
 /** Costo estimado = precio de venta × este factor, cuando no hay costo cargado. */
 export const FACTOR_COSTO_DESDE_PRECIO = 0.65;
@@ -51,10 +52,30 @@ function timeoutMs(): number {
 const SQL_DATOS = `
   SELECT CodPlex AS id,
          ${sqlCostoConFallback('Costo', 'Precio')} AS costo,
-         Unidades AS unidades_por_caja
+         Unidades AS unidades_por_caja,
+         Producto AS producto,
+         Presentaci AS presentacion
   FROM medicamentos
   WHERE CodPlex IN (?)
 `;
+
+/**
+ * Excepción puntual para MARY BOSQUES: varias cajas «X 36 SOBRES» tienen `Unidades = 1` en Onze
+ * (en plexdr ya están en 36, pero la réplica a Onze no copia ese campo), y como se venden por
+ * sobre, cada sobre suelto de una diferencia se valorizaba como una caja entera. Solo para esa
+ * marca y solo con «X N SOBRES» en la presentación; el resto del catálogo usa lo que dice Onze.
+ */
+const REGEX_SOBRES_POR_CAJA = /\bx\s*(\d{1,3})\s*sobres?\b/i;
+
+function unidadesPorCaja(r: { unidades_por_caja: unknown; producto: unknown; presentacion: unknown }): number {
+  const n = Number(r.unidades_por_caja ?? 0);
+  if (Number.isFinite(n) && n > 1) return n;
+  if (/^\s*mary\s+bosques\b/i.test(String(r.producto ?? ''))) {
+    const m = REGEX_SOBRES_POR_CAJA.exec(String(r.presentacion ?? ''));
+    if (m && Number(m[1]) > 1) return Number(m[1]);
+  }
+  return Number.isFinite(n) && n > 0 ? n : UNIDADES_POR_CAJA_DEFAULT;
+}
 
 export type DatosMedicamentosOnzeResult = {
   /** producto_id (string) → costo y unidades por caja. */
@@ -107,6 +128,8 @@ export async function getDatosMedicamentosOnze(
             id: number;
             costo: number | string | null;
             unidades_por_caja: number | string | null;
+            producto: string | null;
+            presentacion: string | null;
           }>,
           unknown,
         ]
@@ -118,11 +141,9 @@ export async function getDatosMedicamentosOnze(
         const id = String(Number(r.id));
         conDato.add(id);
         const costoNum = Number(r.costo ?? 0);
-        const upcNum = Number(r.unidades_por_caja ?? 0);
         const entrada: DatosMedicamentoOnze = {
           costo: Number.isFinite(costoNum) && costoNum > 0 ? costoNum : null,
-          unidadesPorCaja:
-            Number.isFinite(upcNum) && upcNum > 0 ? upcNum : UNIDADES_POR_CAJA_DEFAULT,
+          unidadesPorCaja: unidadesPorCaja(r),
         };
         datos.set(id, entrada);
         cache().set(id, { ...entrada, expiresAt: Date.now() + CACHE_TTL_MS });
@@ -187,10 +208,13 @@ export type FichaMedicamentoOnze = {
 type CacheFicha = { ficha: FichaMedicamentoOnze | null; expiresAt: number };
 type CacheCodebars = { codebars: string[]; expiresAt: number };
 
+type CacheDrogas = { drogas: string; expiresAt: number };
+
 declare const globalThis: {
   __onzeMedicamentosCache?: Map<string, CacheEntry>;
   __onzeFichasCache?: Map<string, CacheFicha>;
   __onzeCodebarsCache?: Map<string, CacheCodebars>;
+  __onzeDrogasCache?: Map<string, CacheDrogas>;
 };
 
 function cacheFichas(): Map<string, CacheFicha> {
@@ -398,28 +422,147 @@ export async function getFichasMedicamento(
   return { fichas, codebarsSecundarios, desdeOnze: ok };
 }
 
+function cacheDrogas(): Map<string, CacheDrogas> {
+  if (!globalThis.__onzeDrogasCache) globalThis.__onzeDrogasCache = new Map();
+  return globalThis.__onzeDrogasCache;
+}
+
+const SEPARADOR_DROGAS = ' + ';
+
+const SQL_DROGAS = `
+  SELECT e.CodPlex AS codplex,
+         GROUP_CONCAT(DISTINCT TRIM(d.Droga) ORDER BY TRIM(d.Droga) SEPARATOR '${SEPARADOR_DROGAS}') AS drogas
+  FROM enldrogas e
+  JOIN drogas d ON d.CodDroga = e.CodDroga
+  WHERE e.CodPlex IN (?)
+  GROUP BY e.CodPlex
+`;
+
+/**
+ * Droga/s de cada producto desde `onze_center.enldrogas` + `drogas`, unidas con « + ».
+ * Los productos sin drogas cargadas no aparecen en el mapa. Nunca lanza.
+ */
+export async function getDrogasProductosOnze(
+  ids: Array<number | string | null | undefined>
+): Promise<{ drogas: Map<string, string>; ok: boolean; error?: string }> {
+  const drogas = new Map<string, string>();
+  const unicos = Array.from(
+    new Set(
+      ids
+        .map((x) => Number(x))
+        .filter((n) => Number.isFinite(n) && n > 0)
+        .map((n) => Math.trunc(n))
+    )
+  );
+  if (unicos.length === 0) return { drogas, ok: true };
+
+  const ahora = Date.now();
+  const pendientes: number[] = [];
+  for (const id of unicos) {
+    const hit = cacheDrogas().get(String(id));
+    if (hit && hit.expiresAt > ahora) {
+      if (hit.drogas) drogas.set(String(id), hit.drogas);
+      continue;
+    }
+    pendientes.push(id);
+  }
+  if (pendientes.length === 0) return { drogas, ok: true };
+
+  try {
+    const pool = await getOnzePool();
+    if (!pool) return { drogas, ok: false, error: 'MySQL Onze no configurado' };
+
+    for (let i = 0; i < pendientes.length; i += CHUNK_IDS) {
+      const lote = pendientes.slice(i, i + CHUNK_IDS);
+      const consulta = pool.query(SQL_DROGAS, [lote]) as Promise<
+        [Array<{ codplex: number; drogas: string | null }>, unknown]
+      >;
+      const [rows] = await conTimeout(consulta, timeoutMs(), 'Onze drogas');
+      for (const r of rows) {
+        const texto = String(r.drogas ?? '').trim();
+        if (texto) drogas.set(String(Number(r.codplex)), texto);
+      }
+      for (const id of lote) {
+        cacheDrogas().set(String(id), {
+          drogas: drogas.get(String(id)) ?? '',
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+      }
+    }
+    return { drogas, ok: true };
+  } catch (e) {
+    const error = e instanceof Error ? e.message : String(e);
+    console.warn('[onze medicamentos] drogas no disponibles:', error);
+    return { drogas, ok: false, error };
+  }
+}
+
 /**
  * Producto al que pertenece un código de barras secundario (`onze_center.productoscodebars`).
  * Devuelve el menor `IDProducto` cuando el código está repetido, igual que hacía la copia.
  */
+/** Código de barras sin ceros a la izquierda (a veces está cargado sin el 0 inicial). */
+export function normalizarCodebar(codebar: unknown): string {
+  const code = String(codebar ?? '').trim();
+  return /^\d+$/.test(code) ? code.replace(/^0+/, '') || code : code;
+}
+
+/**
+ * Todos los códigos de producto de cada código de barras (principal en `medicamentos` y
+ * secundarios en `productoscodebars`). La clave del mapa es el código normalizado
+ * (`normalizarCodebar`). Nunca lanza: ante un fallo devuelve lo que haya.
+ */
+export async function getIdsPorCodebarsOnze(
+  codebars: Array<string | null | undefined>
+): Promise<Map<string, number[]>> {
+  const out = new Map<string, number[]>();
+  const variantes = new Set<string>();
+  for (const c of codebars) {
+    const code = String(c ?? '').trim();
+    if (!code) continue;
+    variantes.add(code);
+    variantes.add(normalizarCodebar(code));
+  }
+  if (variantes.size === 0) return out;
+  try {
+    const pool = await getOnzePool();
+    if (!pool) return out;
+    const lista = Array.from(variantes);
+    const consulta = pool.query(
+      `SELECT codebar, IDProducto AS id FROM productoscodebars WHERE codebar IN (?)
+       UNION
+       SELECT Codebar AS codebar, CodPlex AS id FROM medicamentos WHERE Codebar IN (?)`,
+      [lista, lista]
+    ) as Promise<[Array<{ codebar: string | null; id: number | null }>, unknown]>;
+    const [rows] = await conTimeout(consulta, timeoutMs(), 'Onze codebars → productos');
+    for (const r of rows) {
+      const id = Number(r.id ?? 0);
+      if (!Number.isFinite(id) || id <= 0) continue;
+      const key = normalizarCodebar(r.codebar);
+      const ids = out.get(key) ?? [];
+      if (!ids.includes(id)) ids.push(id);
+      out.set(key, ids);
+    }
+  } catch (e) {
+    console.warn(
+      '[onze medicamentos] búsqueda por codebars:',
+      e instanceof Error ? e.message : e
+    );
+  }
+  return out;
+}
+
+/**
+ * Producto de un código de barras. Si varios códigos comparten el código de barras se elige el
+ * vigente (lista de precios más reciente en plexdr); antes era el más bajo, que suele ser el
+ * más viejo.
+ */
 export async function getProductoIdPorCodebarOnze(codebar: string): Promise<number | null> {
   const code = String(codebar ?? '').trim();
   if (!code) return null;
-  try {
-    const pool = await getOnzePool();
-    if (!pool) return null;
-    const consulta = pool.query(
-      'SELECT MIN(IDProducto) AS idproducto FROM productoscodebars WHERE codebar = ?',
-      [code]
-    ) as Promise<[Array<{ idproducto: number | null }>, unknown]>;
-    const [rows] = await conTimeout(consulta, timeoutMs(), 'Onze codebar → producto');
-    const id = Number(rows[0]?.idproducto ?? 0);
-    return Number.isFinite(id) && id > 0 ? id : null;
-  } catch (e) {
-    console.warn(
-      '[onze medicamentos] búsqueda por codebar:',
-      e instanceof Error ? e.message : e
-    );
-    return null;
-  }
+  const ids = (await getIdsPorCodebarsOnze([code])).get(normalizarCodebar(code)) ?? [];
+  if (ids.length === 0) return null;
+  const vigente = await elegirProductoVigentePlexdr(ids);
+  const id = Number(vigente ?? Math.min(...ids));
+  return Number.isFinite(id) && id > 0 ? id : null;
 }

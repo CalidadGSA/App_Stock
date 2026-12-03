@@ -181,6 +181,8 @@ export async function cargarHistorialIncidencia(
     )
     .eq('producto_id_sistema', params.productoId)
     .eq('con_diferencias', 1)
+    // Diferencias marcadas como no imputables a la sucursal (ver migración 044).
+    .eq('excluida_metricas', false)
     .eq('controles_inventario.estado', 'cerrado')
     .gte('controles_inventario.fecha_fin', desdeIso)
     .lte('controles_inventario.fecha_fin', hastaIso)

@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import { PageSpinner } from '@/components/ui/spinner';
 import { formatDate, formatDateTime } from '@/lib/utils';
 import DevolucionDetalleListMobile from '@/components/vencimientos/DevolucionDetalleListMobile';
+import { formatearCantidadVencimiento } from '@/lib/vencimientos/cantidad-vencimiento';
 
 type Cabecera = {
   id: string;
@@ -33,7 +34,10 @@ type DetalleRow = {
   presentacion: string | null;
   laboratorio: string | null;
   fecha_vencimiento: string;
+  /** Cajas. */
   cantidad: number;
+  /** Unidades sueltas (fraccionables). */
+  cantidad_unidades?: number;
   categoria_macro: string | null;
   accion_observacion: string | null;
 };
@@ -47,9 +51,9 @@ export default function DevolucionDetallePage() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    // Si el id de la ruta es invรกlido, evitamos llamar a la API
+    // Si el id de la ruta es inválido, evitamos llamar a la API
     if (!params?.id || params.id === 'undefined') {
-      setError('Devoluciรณn no encontrada');
+      setError('Devolución no encontrada');
       setLoading(false);
       return;
     }
@@ -64,13 +68,13 @@ export default function DevolucionDetallePage() {
           error?: string;
         };
         if (!res.ok) {
-          setError(json.error ?? 'Error al cargar la devoluciรณn');
+          setError(json.error ?? 'Error al cargar la devolución');
           return;
         }
         setCabecera(json.data?.cabecera ?? null);
         setDetalles(json.data?.detalles ?? []);
       } catch {
-        setError('Error al cargar la devoluciรณn');
+        setError('Error al cargar la devolución');
       } finally {
         setLoading(false);
       }
@@ -79,13 +83,14 @@ export default function DevolucionDetallePage() {
     void cargar();
   }, [params.id]);
 
-  const totalCantidad = detalles.reduce((acc, d) => acc + (Number(d.cantidad) || 0), 0);
+  const totalCajas = detalles.reduce((acc, d) => acc + (Number(d.cantidad) || 0), 0);
+  const totalUnidades = detalles.reduce((acc, d) => acc + (Number(d.cantidad_unidades) || 0), 0);
 
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <h1 className="text-lg font-bold leading-tight text-gray-900 sm:text-xl dark:text-gray-100">
-          Detalle de devoluciรณn
+          Detalle de devolución
         </h1>
         <Button
           variant="outline"
@@ -113,7 +118,7 @@ export default function DevolucionDetallePage() {
         <Card>
           <CardContent className="py-4">
             <p className="text-sm text-gray-500">
-              No se encontrรณ la devoluciรณn solicitada.
+              No se encontró la devolución solicitada.
             </p>
           </CardContent>
         </Card>
@@ -124,7 +129,7 @@ export default function DevolucionDetallePage() {
               <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
                 <div className="flex flex-col gap-1">
                   <p className="text-sm font-medium text-gray-800 dark:text-gray-200">
-                    Fecha de devoluciรณn
+                    Fecha de devolución
                   </p>
                   <p className="text-sm text-gray-700 dark:text-gray-300">
                     {formatDateTime(cabecera.fecha)}
@@ -156,14 +161,14 @@ export default function DevolucionDetallePage() {
                   Productos devueltos ({detalles.length})
                 </h2>
                 <p className="text-xs text-gray-500 dark:text-gray-400">
-                  Total unidades: {totalCantidad.toFixed(2)}
+                  Total: {formatearCantidadVencimiento(totalCajas, totalUnidades)}
                 </p>
               </div>
             </CardHeader>
             <CardContent className="p-0">
               {detalles.length === 0 ? (
                 <p className="px-4 py-4 text-sm text-gray-400">
-                  No hay productos asociados a esta devoluciรณn.
+                  No hay productos asociados a esta devolución.
                 </p>
               ) : (
                 <>
@@ -175,12 +180,12 @@ export default function DevolucionDetallePage() {
                   <thead>
                     <tr className="border-b bg-gray-50 text-[11px] text-gray-600">
                       <th className="px-3 py-2 text-left font-medium">Producto</th>
-                      <th className="px-3 py-2 text-left font-medium">Cรณdigo</th>
+                      <th className="px-3 py-2 text-left font-medium">Código</th>
                       <th className="px-3 py-2 text-left font-medium">Laboratorio</th>
                       <th className="px-3 py-2 text-left font-medium">Vencimiento</th>
                       <th className="px-3 py-2 text-right font-medium">Cantidad</th>
-                      <th className="px-3 py-2 text-left font-medium">Categorรญa</th>
-                      <th className="px-3 py-2 text-left font-medium">Acciรณn / observaciรณn</th>
+                      <th className="px-3 py-2 text-left font-medium">Categoría</th>
+                      <th className="px-3 py-2 text-left font-medium">Acción / observación</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -208,7 +213,7 @@ export default function DevolucionDetallePage() {
                           {formatDate(d.fecha_vencimiento)}
                         </td>
                         <td className="px-3 py-2 align-top text-right text-gray-800">
-                          {Number(d.cantidad).toFixed(2)}
+                          {formatearCantidadVencimiento(d.cantidad, d.cantidad_unidades)}
                         </td>
                         <td className="px-3 py-2 align-top text-gray-700">
                           {d.categoria_macro ?? '-'}
@@ -216,7 +221,7 @@ export default function DevolucionDetallePage() {
                         <td className="px-3 py-2 align-top text-[11px] text-gray-700 max-w-[220px] whitespace-pre-wrap break-words">
                           {d.accion_observacion?.trim()
                             ? d.accion_observacion.trim()
-                            : 'โ��'}
+                            : '—'}
                         </td>
                       </tr>
                     ))}

@@ -15,6 +15,11 @@ import { PageSpinner } from '@/components/ui/spinner';
 import { formatDate, formatDateTime, diasHastaVencimiento, colorVencimiento } from '@/lib/utils';
 import type { ControlVencimiento, ControlVencimientoDetalle, ProductoLegacy } from '@/types';
 import { useAppNotify } from '@/components/notifications/AppNotificationProvider';
+import { esProductoFraccionable } from '@/lib/inventario/fraccionable';
+import {
+  formatearCantidadVencimiento,
+  tieneCantidadVencimiento,
+} from '@/lib/vencimientos/cantidad-vencimiento';
 
 interface ControlConDetalles extends ControlVencimiento {
   controles_vencimientos_detalle: ControlVencimientoDetalle[];
@@ -22,10 +27,33 @@ interface ControlConDetalles extends ControlVencimiento {
 
 interface LoteForm {
   fecha_vencimiento: string;
+  /** Cajas. */
   cantidad: string;
+  /** Unidades sueltas (solo productos fraccionables). */
+  unidades: string;
 }
 
-const LOTE_VACIO: LoteForm = { fecha_vencimiento: '', cantidad: '' };
+const LOTE_VACIO: LoteForm = { fecha_vencimiento: '', cantidad: '', unidades: '' };
+
+/** Entero ≥ 0 a partir del input; vacío cuenta como 0, cualquier otra cosa como inválido (NaN). */
+function enteroLote(valor: string): number {
+  const t = (valor ?? '').trim();
+  if (t === '') return 0;
+  return /^\d+$/.test(t) ? Number(t) : NaN;
+}
+
+/** Lote con fecha y al menos una caja o una unidad, todo en enteros. */
+function loteCompleto(l: LoteForm): boolean {
+  const cajas = enteroLote(l.cantidad);
+  const unidades = enteroLote(l.unidades);
+  if (Number.isNaN(cajas) || Number.isNaN(unidades)) return false;
+  return !!l.fecha_vencimiento && tieneCantidadVencimiento(cajas, unidades);
+}
+
+/** Lote sin nada cargado (se ignora al guardar). */
+function loteVacio(l: LoteForm): boolean {
+  return !l.fecha_vencimiento && !(l.cantidad ?? '').trim() && !(l.unidades ?? '').trim();
+}
 
 function ymdToYm(ymd: string): string {
   const raw = (ymd ?? '').trim();
@@ -214,12 +242,7 @@ export default function VencimientoDetailPage() {
 
   function agregarLote() {
     // No permitir agregar infinitos lotes si hay alguno aún no completo (fecha y cantidad > 0).
-    const hayIncompleto = lotes.some((l) => {
-      const cantStr = (l.cantidad ?? '').toString().trim();
-      const cantNum = parseFloat(cantStr);
-      const completo = !!l.fecha_vencimiento && cantStr.length > 0 && !isNaN(cantNum) && cantNum > 0;
-      return !completo;
-    });
+    const hayIncompleto = lotes.some((l) => !loteCompleto(l));
 
     if (hayIncompleto) {
       setErrorProducto('Completá el lote actual (fecha y cantidad) antes de agregar otro.');
@@ -240,23 +263,17 @@ export default function VencimientoDetailPage() {
   async function handleGuardarLotes() {
     if (!productoEscaneado) return;
 
-    // Cada lote debe tener fecha y cantidad > 0, sin huecos
-    const hayIncompletos = lotes.some(l => {
-      const tieneFecha = !!l.fecha_vencimiento;
-      const cantNum = parseFloat(l.cantidad);
-      const tieneCantidad = !isNaN(cantNum) && cantNum > 0;
-      return (tieneFecha && !tieneCantidad) || (!tieneFecha && (l.cantidad || '').trim() !== '');
-    });
+    // Cada lote debe tener fecha y cajas o unidades (enteras), sin huecos
+    const hayIncompletos = lotes.some((l) => !loteVacio(l) && !loteCompleto(l));
 
     if (hayIncompletos) {
-      setErrorProducto('Completá fecha y cantidad en todos los lotes o eliminá los que no uses.');
+      setErrorProducto(
+        'Completá fecha y cantidad (en números enteros) en todos los lotes o eliminá los que no uses.'
+      );
       return;
     }
 
-    const lotesValidos = lotes.filter(l => {
-      const cantNum = parseFloat(l.cantidad);
-      return l.fecha_vencimiento && !isNaN(cantNum) && cantNum > 0;
-    });
+    const lotesValidos = lotes.filter(loteCompleto);
 
     if (lotesValidos.length === 0) {
       setErrorProducto('Ingresá al menos una fecha de vencimiento y cantidad válida.');
@@ -327,7 +344,8 @@ export default function VencimientoDetailPage() {
             presentacion: productoEscaneado.presentacion,
             laboratorio: productoEscaneado.laboratorio,
             fecha_vencimiento: fechaYmd,
-            cantidad: parseFloat(lote.cantidad),
+            cantidad: enteroLote(lote.cantidad),
+            cantidad_unidades: enteroLote(lote.unidades),
           }),
         });
         const json = await res.json() as { error?: string };
@@ -368,7 +386,8 @@ export default function VencimientoDetailPage() {
       .sort((a, b) => a.fecha_vencimiento.localeCompare(b.fecha_vencimiento))
       .map((d) => ({
         fecha_vencimiento: ymdToYm(d.fecha_vencimiento),
-        cantidad: String(d.cantidad),
+        cantidad: Number(d.cantidad) > 0 ? String(d.cantidad) : '',
+        unidades: Number(d.cantidad_unidades ?? 0) > 0 ? String(d.cantidad_unidades) : '',
       }));
 
     setEditandoProductoId(productoId);
@@ -409,13 +428,11 @@ export default function VencimientoDetailPage() {
 
   const enProgreso = control.estado === 'en_progreso';
   const detalles = control.controles_vencimientos_detalle ?? [];
-  const bloqueoAgregarLote = lotes.some((l) => {
-    const cantStr = (l.cantidad ?? '').toString().trim();
-    const cantNum = parseFloat(cantStr);
-    const completo =
-      !!l.fecha_vencimiento && cantStr.length > 0 && !isNaN(cantNum) && cantNum > 0;
-    return !completo;
-  });
+  const bloqueoAgregarLote = lotes.some((l) => !loteCompleto(l));
+  // Al editar una línea ya cargada no se sabe si es fraccionable (queda sin dato): se muestra
+  // el campo, igual que el inventario cuando no hay dato del padrón.
+  const permiteUnidades =
+    productoEscaneado != null && esProductoFraccionable(productoEscaneado.fraccionable);
   // Nombre completo del operador desde el join con operadores
   const operadorJoin = control as { operadores?: { nombrecompleto?: string; nombreCompleto?: string } | null };
   const operadorNombreCompleto =
@@ -633,18 +650,33 @@ export default function VencimientoDetailPage() {
                           ) : null;
                         })()}
                       </div>
-                      <div className="w-28">
+                      <div className="w-24">
                         <Input
-                          label="Cantidad"
+                          label="Cajas"
                           type="number"
-                          min="1"
+                          inputMode="numeric"
+                          min="0"
                           step="1"
                           value={lote.cantidad}
                           onChange={e => actualizarLote(idx, 'cantidad', e.target.value)}
                           placeholder="0"
-                          required
                         />
                       </div>
+                      {(permiteUnidades || (lote.unidades ?? '').trim() !== '') && (
+                        <div className="w-24">
+                          <Input
+                            label="Unidades"
+                            type="number"
+                            inputMode="numeric"
+                            min="0"
+                            step="1"
+                            value={lote.unidades}
+                            onChange={e => actualizarLote(idx, 'unidades', e.target.value)}
+                            placeholder="0"
+                            title="Unidades sueltas de un envase abierto"
+                          />
+                        </div>
+                      )}
                       {lotes.length > 1 && (
                         <button
                           type="button"
@@ -688,7 +720,7 @@ export default function VencimientoDetailPage() {
                     size="md"
                     loading={guardando}
                     onClick={handleGuardarLotes}
-                    disabled={lotes.every(l => !l.fecha_vencimiento && (l.cantidad || '').trim() === '')}
+                    disabled={lotes.every(loteVacio)}
                     className="flex-1 bg-indigo-600 hover:bg-indigo-700"
                   >
                     Confirmar
@@ -748,7 +780,9 @@ export default function VencimientoDetailPage() {
                             {dias < 0 ? ' (vencido)' : ` (${dias}d)`}
                           </span>
                         </td>
-                        <td className="px-4 py-3 text-right font-semibold text-gray-900 dark:text-gray-100">{det.cantidad}</td>
+                        <td className="px-4 py-3 text-right font-semibold text-gray-900 dark:text-gray-100">
+                          {formatearCantidadVencimiento(det.cantidad, det.cantidad_unidades)}
+                        </td>
                         {enProgreso && (
                           <td className="px-4 py-3">
                             <button

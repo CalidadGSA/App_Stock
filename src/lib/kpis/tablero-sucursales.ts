@@ -9,6 +9,11 @@
  *  - bajas de pérdida efectiva a PVP sobre la facturación neta;
  *  - vales generados.
  *
+ * Mes en curso: avance y stock salen del estado actual (igual que KPIs).
+ * Mes pasado: se leen las fotos de `kpi_avance_inventario_mensual` y
+ * `kpi_stock_valorizado_mensual`; si falta alguna, se usa el dato de hoy marcado como
+ * aproximado (salvo el último mes de un trimestre ya cerrado, donde el avance ya no se mueve).
+ *
  * Todo sale de consultas por lote: una llamada por fuente, no una por sucursal.
  */
 
@@ -16,7 +21,11 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { rangoFechasArgentinaIso, ymdAddDays } from '@/lib/utils';
 import { rangoMesCalendarioYm } from '@/lib/inventario/informe-mensual-metricas';
 import { contarDiasHabiles } from '@/lib/fechas/feriados-argentina';
-import { trimestreDelMes } from '@/lib/kpis/avance-inventario';
+import {
+  leerSnapshotsAvanceMensual,
+  trimestreDelMes,
+} from '@/lib/kpis/avance-inventario';
+import { leerSnapshotsStockValorizadoMensual } from '@/lib/kpis/kpis-mensuales';
 import {
   cargarProgresoBasePorSucursal,
   totalesProgresoMacro,
@@ -35,8 +44,10 @@ import {
   queryStockValorizado,
   queryValesPorSucursal,
   VALES_VACIO,
+  type StockValorizado,
 } from '@/lib/legacy-db/mysql-kpis-mensuales';
 import { claseMotivoBaja } from '@/lib/legacy-db/motivos-baja';
+import { queryBajasQuantio, totalesPorClaseQuantio } from '@/lib/legacy-db/quantio-bajas-stock';
 import type { ProgresoTrimestreMacro } from '@/lib/inventario/trimestre-base';
 
 export interface FilaTableroSucursal {
@@ -94,6 +105,170 @@ function pct(numerador: number, denominador: number): number | null {
   return Math.round((numerador / denominador) * 10000) / 100;
 }
 
+async function cargarAvanceTablero(
+  admin: SupabaseClient,
+  params: {
+    ym: string;
+    trimestre: string;
+    triFin: string;
+    corte: string;
+    hoyYmd: string;
+    esMesActual: boolean;
+    sucursales: Array<{ sucursal: number; es_drogueria: boolean }>;
+    vueltasPsicos: Map<number, number>;
+  }
+): Promise<{
+  progreso: Map<number, ProgresoTrimestreMacro[]> | null;
+  progresoDrogueria: ProgresoTrimestreMacro[];
+  avisos: string[];
+}> {
+  const { ym, trimestre, triFin, corte, hoyYmd, esMesActual, sucursales, vueltasPsicos } = params;
+  const ids = sucursales.map((s) => s.sucursal);
+  const drogueria = sucursales.find((s) => s.es_drogueria);
+  const avisos: string[] = [];
+
+  async function cargarLive(): Promise<{
+    progreso: Map<number, ProgresoTrimestreMacro[]> | null;
+    progresoDrogueria: ProgresoTrimestreMacro[];
+  }> {
+    const [progreso, progresoDrogueria] = await Promise.all([
+      cargarProgresoBasePorSucursal(admin, trimestre, vueltasPsicos),
+      drogueria
+        ? obtenerProgresoPorMacroDrogueria(
+            admin,
+            trimestre,
+            vueltasPsicos.get(drogueria.sucursal) ?? VUELTAS_PSICOS_DEFAULT
+          ).catch(() => [])
+        : Promise.resolve([] as ProgresoTrimestreMacro[]),
+    ]);
+    return { progreso, progresoDrogueria };
+  }
+
+  if (esMesActual) {
+    const live = await cargarLive();
+    if (!live.progreso) {
+      avisos.push('Falta aplicar la migración 030: el avance de inventario va en 0.');
+    }
+    return { ...live, avisos };
+  }
+
+  // Mes cerrado: preferir la foto guardada ese mes (misma fuente que KPIs).
+  const snaps = await leerSnapshotsAvanceMensual(admin, ym, ids);
+  if (!snaps) {
+    avisos.push(
+      'No se pudieron leer las fotos de avance del mes; se muestra el avance actual como aproximado.'
+    );
+    const live = await cargarLive();
+    if (!live.progreso) {
+      avisos.push('Falta aplicar la migración 030: el avance de inventario va en 0.');
+    }
+    return { ...live, avisos };
+  }
+
+  const faltan = ids.filter((id) => !snaps.has(id));
+  const trimestreCerrado = triFin < hoyYmd;
+  const esDatoFinal = trimestreCerrado && corte === triFin;
+
+  let progresoLive: Map<number, ProgresoTrimestreMacro[]> | null = null;
+  let progresoDrogueriaLive: ProgresoTrimestreMacro[] = [];
+
+  if (faltan.length > 0) {
+    const necesitaFarmacia = faltan.some(
+      (id) => !sucursales.find((s) => s.sucursal === id)?.es_drogueria
+    );
+    const necesitaDrogueria = Boolean(
+      drogueria && faltan.includes(drogueria.sucursal)
+    );
+    if (necesitaFarmacia || necesitaDrogueria) {
+      const live = await cargarLive();
+      progresoLive = live.progreso;
+      progresoDrogueriaLive = live.progresoDrogueria;
+    }
+    if (!esDatoFinal) {
+      avisos.push(
+        `Avance aproximado (sin foto de cierre) en ${faltan.length} sucursal` +
+          (faltan.length === 1 ? '' : 'es') +
+          '.'
+      );
+    }
+  }
+
+  const progreso = new Map<number, ProgresoTrimestreMacro[]>();
+  for (const s of sucursales) {
+    if (s.es_drogueria) continue;
+    const snap = snaps.get(s.sucursal);
+    if (snap) progreso.set(s.sucursal, snap);
+    else if (progresoLive?.has(s.sucursal)) {
+      progreso.set(s.sucursal, progresoLive.get(s.sucursal)!);
+    }
+  }
+
+  const progresoDrogueria = drogueria
+    ? snaps.get(drogueria.sucursal) ?? progresoDrogueriaLive
+    : [];
+
+  return { progreso, progresoDrogueria, avisos };
+}
+
+async function cargarStockTablero(
+  admin: SupabaseClient,
+  params: {
+    ym: string;
+    esMesActual: boolean;
+    idsFarmacia: number[];
+  }
+): Promise<{
+  stock: Map<number, StockValorizado>;
+  avisos: string[];
+  ok: boolean;
+}> {
+  const { ym, esMesActual, idsFarmacia } = params;
+  const avisos: string[] = [];
+
+  if (idsFarmacia.length === 0) {
+    return { stock: new Map(), avisos, ok: true };
+  }
+
+  if (esMesActual) {
+    const live = await queryStockValorizado(idsFarmacia);
+    if (!live.ok) {
+      avisos.push(`Stock valorizado no disponible: ${live.error}`);
+      return { stock: new Map(), avisos, ok: false };
+    }
+    return { stock: live.data, avisos, ok: true };
+  }
+
+  const snaps = await leerSnapshotsStockValorizadoMensual(admin, ym, idsFarmacia);
+  if (!snaps) {
+    avisos.push(
+      'No se pudieron leer las fotos de stock del mes; se muestra el stock actual como aproximado.'
+    );
+    const live = await queryStockValorizado(idsFarmacia);
+    if (!live.ok) {
+      avisos.push(`Stock valorizado no disponible: ${live.error}`);
+      return { stock: new Map(), avisos, ok: false };
+    }
+    return { stock: live.data, avisos, ok: true };
+  }
+
+  const faltan = idsFarmacia.filter((id) => !snaps.has(id));
+  const stock = new Map(snaps);
+
+  if (faltan.length > 0) {
+    const live = await queryStockValorizado(faltan);
+    if (live.ok) {
+      for (const [id, v] of live.data) stock.set(id, v);
+    }
+    avisos.push(
+      `Stock aproximado (sin foto de cierre) en ${faltan.length} sucursal` +
+        (faltan.length === 1 ? '' : 'es') +
+        '.'
+    );
+  }
+
+  return { stock, avisos, ok: true };
+}
+
 export async function cargarTableroSucursales(
   admin: SupabaseClient,
   params: {
@@ -108,6 +283,7 @@ export async function cargarTableroSucursales(
   const ym = `${year}-${String(month).padStart(2, '0')}`;
   const ids = sucursales.map((s) => s.sucursal);
   const idsFarmacia = sucursales.filter((s) => !s.es_drogueria).map((s) => s.sucursal);
+  const esMesActual = ym === hoyYmd.slice(0, 7);
 
   const { fecha_inicio: mesInicio, fecha_fin: mesFin } = rangoMesCalendarioYm(year, month);
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(mesInicio, mesFin);
@@ -126,41 +302,51 @@ export async function cargarTableroSucursales(
 
   const vueltasPsicos = await leerVueltasPsicos(admin, ids);
 
-  // La droguería no está en `base_productos`: su avance sale de base_productos_drogueria.
-  const drogueria = sucursales.find((s) => s.es_drogueria);
-
-  const [progreso, progresoDrogueria, valorizacion, bajasRes, factRes, valesRes, stockRes] =
-    await Promise.all([
-    cargarProgresoBasePorSucursal(admin, trimestre, vueltasPsicos),
-    drogueria
-      ? obtenerProgresoPorMacroDrogueria(
-          admin,
-          trimestre,
-          vueltasPsicos.get(drogueria.sucursal) ?? VUELTAS_PSICOS_DEFAULT
-        ).catch(() => [])
-      : Promise.resolve([]),
+  const [avance, valorizacion, bajasRes, bajasDrogueriaRes, factRes, valesRes, stockTablero] = await Promise.all([
+    cargarAvanceTablero(admin, {
+      ym,
+      trimestre,
+      triFin,
+      corte: corte < triInicio ? triInicio : corte > triFin ? triFin : corte,
+      hoyYmd,
+      esMesActual,
+      sucursales,
+      vueltasPsicos,
+    }),
     sumarValorizacionPorSucursal(admin, desdeIso, hastaIso, ids),
     queryBajasPorSucursalYMotivo(idsFarmacia, mesInicio, hastaExclusivo),
+    // La droguería opera con Quantio: sus bajas salen de ahí (no de onze_center).
+    sucursales.some((s) => s.es_drogueria)
+      ? queryBajasQuantio(mesInicio, hastaExclusivo)
+      : Promise.resolve(null),
     queryFacturacionPorSucursal(idsFarmacia, mesInicio, hastaExclusivo),
     queryValesPorSucursal(idsFarmacia, mesInicio, hastaExclusivo),
-    queryStockValorizado(idsFarmacia),
+    cargarStockTablero(admin, { ym, esMesActual, idsFarmacia }),
   ]);
 
-  if (!progreso) avisos.push('Falta aplicar la migración 030: el avance de inventario va en 0.');
+  avisos.push(...avance.avisos);
+  avisos.push(...stockTablero.avisos);
+
   if (!valorizacion) {
     avisos.push(
       'Falta aplicar la migración 033: no hay faltantes valorizados por control.'
     );
   }
   if (!bajasRes.ok) avisos.push(`Bajas de stock no disponibles: ${bajasRes.error}`);
+  if (bajasDrogueriaRes && !bajasDrogueriaRes.ok) {
+    avisos.push(`Bajas de la droguería (Quantio) no disponibles: ${bajasDrogueriaRes.error}`);
+  }
+  const bajasDrogueria =
+    bajasDrogueriaRes?.ok ? totalesPorClaseQuantio(bajasDrogueriaRes.data) : null;
   if (!factRes.ok) avisos.push(`Facturación no disponible: ${factRes.error}`);
   if (!valesRes.ok) avisos.push(`Vales no disponibles: ${valesRes.error}`);
-  if (!stockRes.ok) avisos.push(`Stock valorizado no disponible: ${stockRes.error}`);
 
   const bajas = bajasRes.ok ? bajasRes.data : new Map();
   const facturacion = factRes.ok ? factRes.data : new Map();
   const vales = valesRes.ok ? valesRes.data : new Map();
-  const stock = stockRes.ok ? stockRes.data : new Map();
+  const stock = stockTablero.stock;
+  const progreso = avance.progreso;
+  const progresoDrogueria = avance.progresoDrogueria;
 
   let sinValorizarTotal = 0;
 
@@ -172,11 +358,16 @@ export async function cargarTableroSucursales(
 
     let perdida = 0;
     let recuperable = 0;
-    for (const m of bajas.get(s.sucursal) ?? []) {
-      if (m.alta_baja !== 'B') continue;
-      const clase = claseMotivoBaja(m.motivo_id, m.descripcion);
-      if (clase === 'perdida') perdida += m.valor_pvp;
-      else if (clase === 'recuperable') recuperable += m.valor_pvp;
+    if (s.es_drogueria) {
+      perdida = bajasDrogueria?.perdida ?? 0;
+      recuperable = bajasDrogueria?.recuperable ?? 0;
+    } else {
+      for (const m of bajas.get(s.sucursal) ?? []) {
+        if (m.alta_baja !== 'B') continue;
+        const clase = claseMotivoBaja(m.motivo_id, m.descripcion);
+        if (clase === 'perdida') perdida += m.valor_pvp;
+        else if (clase === 'recuperable') recuperable += m.valor_pvp;
+      }
     }
 
     const fact = facturacion.get(s.sucursal)?.neta ?? 0;

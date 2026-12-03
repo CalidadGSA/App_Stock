@@ -1,13 +1,19 @@
 import { createAdminClient } from '@/lib/supabase/server';
 import { getOperadorSession } from '@/lib/auth/session';
 import { canSeeAllInventarioTipos, getOperadorRbacContext } from '@/lib/auth/rbac';
-import { nombreTipoControlInventario } from '@/lib/inventario/tipo-control';
+import {
+  nombreTipoControlInventario,
+  tiposControlFiltrables,
+  TIPOS_CONTROL_VISIBLES_OPERADOR_SUCURSAL,
+  type TipoControlInventario,
+} from '@/lib/inventario/tipo-control';
 import {
   CATEGORIA_MACRO_SIN_PADRON,
   esCategoriaMacro,
   esCategoriaMacroInventarioDiario,
   esCategoriaMacroSinPadron,
   filtrarQueryBaseProductosPorMacro,
+  orFiltroCategoriamacroSinPadron,
   type CategoriaMacroInventarioDiario,
 } from '@/lib/inventario/categoria-macro';
 import { obtenerProgresoTrimestreSucursal, trimestrePadronCompleto } from '@/lib/inventario/trimestre-base';
@@ -32,6 +38,7 @@ import {
 import { listarOperadoresDeControlesInventario } from '@/lib/controles-operadores-opciones';
 import { NextRequest, NextResponse } from 'next/server';
 import { parsePaginationParams } from '@/lib/api/pagination';
+import { esMotivoInventarioOcasional } from '@/lib/inventario/motivos-ocasional';
 import { fechaHoyArgentinaYmd, parseYmdCalendario, rangoFechasArgentinaIso } from '@/lib/utils';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 
@@ -325,31 +332,96 @@ export async function GET(request: NextRequest) {
   const idsAdminLike = ocultarAdminLike ? await idsOperadoresAdminLike(admin) : [];
   const excluirAdminLike = ocultarAdminLike ? filtroUsuarioIds(idsAdminLike) : null;
 
+  // --- Filtros nuevos -------------------------------------------------------------------
+  // Fecha de inicio (por defecto) o de cierre: el CSV de ajuste arma su rango por cierre.
+  const campoFecha = searchParams.get('fecha_por') === 'cierre' ? 'fecha_fin' : 'fecha_inicio';
+  const macroRaw = String(searchParams.get('macro') ?? '').trim();
+  const macro = esCategoriaMacroInventarioDiario(macroRaw) ? macroRaw : null;
+  const origenRaw = String(searchParams.get('origen') ?? '').trim();
+  // El operador de sucursal solo ve controles de sucursal: el filtro de origen es de admin.
+  const origen = esAdmin && (origenRaw === 'Sucursal' || origenRaw === 'Auditoria') ? origenRaw : null;
+  const motivoRaw = searchParams.get('motivo');
+  const motivo = esMotivoInventarioOcasional(motivoRaw) ? motivoRaw : null;
+  const diferenciasRaw = searchParams.get('diferencias');
+  const diferencias =
+    diferenciasRaw === 'con' || diferenciasRaw === 'sin_ajustar' ? diferenciasRaw : null;
+  // Comas, paréntesis, comodines y comillas rompen la sintaxis de filtros de PostgREST.
+  const limpiarBusqueda = (v: string | null) =>
+    String(v ?? '').replace(/[,()*%"\:]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const descripcionQ = limpiarBusqueda(searchParams.get('q'));
+  const productoQ = limpiarBusqueda(searchParams.get('producto'));
+
+  // Los filtros por detalle (diferencias / producto) usan joins `!inner` con alias: devuelven
+  // cada control una sola vez y el `count` cuenta controles. Los ids embebidos se descartan.
+  const embebidos = [
+    diferencias ? 'dif:controles_inventario_detalle!inner(id)' : null,
+    productoQ ? 'prod:controles_inventario_detalle!inner(id)' : null,
+  ].filter(Boolean);
+
   let query = admin
     .from('controles_inventario')
-    .select('*, sucursales(nombrefantasia), operadores(nombrecompleto)', { count: 'exact' })
+    .select(
+      ['*', 'sucursales(nombrefantasia)', 'operadores(nombrecompleto)', ...embebidos].join(', '),
+      { count: 'exact' }
+    )
     .eq('sucursal_id', sucursalId);
 
   if (!esAdmin) {
-    query = query.in('tipo', ['diario', 'ocasional_sucursal']);
+    query = query.in('tipo', TIPOS_CONTROL_VISIBLES_OPERADOR_SUCURSAL);
   }
 
   if (excluirAdminLike) {
     query = query.not('usuario_id', 'in', excluirAdminLike);
   }
 
-  // Límites en días calendario Argentina (fecha_inicio es timestamptz).
+  // Límites en días calendario Argentina (las fechas son timestamptz).
   if (desde) {
-    query = query.gte('fecha_inicio', rangoFechasArgentinaIso(desde, desde).desdeIso);
+    query = query.gte(campoFecha, rangoFechasArgentinaIso(desde, desde).desdeIso);
   }
   if (hasta) {
-    query = query.lte('fecha_inicio', rangoFechasArgentinaIso(hasta, hasta).hastaIso);
+    query = query.lte(campoFecha, rangoFechasArgentinaIso(hasta, hasta).hastaIso);
   }
   if (estado === 'en_progreso' || estado === 'cerrado') {
     query = query.eq('estado', estado);
   }
   if (Number.isFinite(operadorId) && operadorId > 0) {
     query = query.eq('usuario_id', operadorId);
+  }
+  // Tipo de control: solo los que ese rol puede ver (un valor ajeno se ignora).
+  const tiposPermitidos = tiposControlFiltrables(esAdmin);
+  const tipoParam = String(searchParams.get('tipo') ?? '').trim() as TipoControlInventario;
+  if (tiposPermitidos.includes(tipoParam)) {
+    query = query.eq('tipo', tipoParam);
+  }
+  if (macro) {
+    query = esCategoriaMacroSinPadron(macro)
+      ? query.or(orFiltroCategoriamacroSinPadron('categoria_macro'))
+      : query.ilike('categoria_macro', macro);
+  }
+  if (motivo) {
+    // Solo ocasionales creados desde la migración 050 tienen motivo.
+    query = query.eq('motivo', motivo);
+  }
+  if (origen) {
+    query = query.eq('origen', origen);
+  }
+  if (descripcionQ) {
+    query = query.ilike('descripcion', `%${descripcionQ}%`);
+  }
+  if (diferencias) {
+    query = query.eq('dif.con_diferencias', 1);
+    if (diferencias === 'sin_ajustar') {
+      // Mismo criterio que el CSV de ajuste: control cerrado, línea con diferencia sin ajustar.
+      query = query.eq('dif.ajustado', 0).eq('estado', 'cerrado');
+    }
+  }
+  if (productoQ) {
+    // Código de barras / ID exacto si es numérico; si no, parte del nombre.
+    query = /^\d+$/.test(productoQ)
+      ? query.or(`codigo_barras.eq.${productoQ},producto_id_sistema.eq.${productoQ}`, {
+          referencedTable: 'prod',
+        })
+      : query.ilike('prod.descripcion', `%${productoQ}%`);
   }
 
   const from = (page - 1) * pageSize;
@@ -365,12 +437,20 @@ export async function GET(request: NextRequest) {
   ]);
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  const filas = ((data ?? []) as unknown as Array<Record<string, unknown>>).map((row) => {
+    const { dif: _dif, prod: _prod, ...resto } = row;
+    void _dif;
+    void _prod;
+    return resto;
+  });
   return NextResponse.json({
-    data: data ?? [],
-    total: count ?? data?.length ?? 0,
+    data: filas,
+    total: count ?? filas.length,
     page,
     pageSize,
     operadores,
+    tipos: tiposPermitidos,
+    puede_filtrar_origen: esAdmin,
   });
 }
 

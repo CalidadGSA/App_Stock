@@ -3,7 +3,11 @@ export type TipoControlInventario =
   | 'ocasional_sucursal'
   | 'ocasional_auditoria'
   | 'auditoria'
-  | 'auditoria_integral';
+  | 'auditoria_integral'
+  /** Todos los productos activos de Farma de un laboratorio (solo admin). */
+  | 'laboratorio'
+  /** Hasta 50 productos activos con stock negativo de una categoría macro (todos los roles). */
+  | 'stock_negativo';
 
 /** Prefijo en `controles_inventario.descripcion`. */
 export const PREFIJO_DESCRIPCION_AUDITORIA_INTEGRAL = 'Auditoría integral — ';
@@ -49,7 +53,9 @@ export function inferirTipoControlInventario(
     control.tipo === 'ocasional_sucursal' ||
     control.tipo === 'ocasional_auditoria' ||
     control.tipo === 'auditoria' ||
-    control.tipo === 'auditoria_integral'
+    control.tipo === 'auditoria_integral' ||
+    control.tipo === 'laboratorio' ||
+    control.tipo === 'stock_negativo'
   ) {
     return control.tipo;
   }
@@ -84,12 +90,16 @@ export function nombreTipoControlInventario(tipo: TipoControlInventario) {
   if (tipo === 'ocasional_sucursal') return 'inventario ocasional de sucursal';
   if (tipo === 'ocasional_auditoria') return 'inventario ocasional de auditoría';
   if (tipo === 'auditoria_integral') return 'auditoría integral';
+  if (tipo === 'laboratorio') return 'inventario por laboratorio';
+  if (tipo === 'stock_negativo') return 'inventario de stock negativo';
   return 'auditoría';
 }
 
 export function etiquetaTipoControlInventario(tipo: TipoControlInventario) {
   if (tipo === 'diario') return 'Inventario diario';
   if (tipo === 'auditoria_integral') return 'Auditoría integral';
+  if (tipo === 'laboratorio') return 'Inventario por laboratorio';
+  if (tipo === 'stock_negativo') return 'Inventario stock negativo';
   if (tipo === 'ocasional_sucursal' || tipo === 'ocasional_auditoria') {
     return 'Inventario ocasional';
   }
@@ -105,14 +115,58 @@ export function esTipoInventarioEscaneoLibre(tipo: TipoControlInventario) {
   );
 }
 
+/** Tipos de control que ven, abren y cierran los usuarios de sucursal (no admin). */
+export const TIPOS_CONTROL_VISIBLES_OPERADOR_SUCURSAL: TipoControlInventario[] = [
+  'diario',
+  'ocasional_sucursal',
+  'stock_negativo',
+];
+
 export function esTipoControlVisibleParaOperadorSucursal(
   tipo: TipoControlInventario
 ) {
-  return tipo === 'diario' || tipo === 'ocasional_sucursal';
+  return TIPOS_CONTROL_VISIBLES_OPERADOR_SUCURSAL.includes(tipo);
+}
+
+/** Todos los tipos, en el orden en que se ofrecen en el filtro del listado. */
+export const TIPOS_CONTROL_INVENTARIO: TipoControlInventario[] = [
+  'diario',
+  'ocasional_sucursal',
+  'stock_negativo',
+  'laboratorio',
+  'ocasional_auditoria',
+  'auditoria',
+  'auditoria_integral',
+];
+
+/**
+ * Etiqueta para filtros: a diferencia de `etiquetaTipoControlInventario`, separa los dos
+ * ocasionales (en el listado ya se distinguen por origen, en un filtro no).
+ */
+export function etiquetaFiltroTipoControlInventario(tipo: TipoControlInventario): string {
+  if (tipo === 'ocasional_sucursal') return 'Ocasional de sucursal';
+  if (tipo === 'ocasional_auditoria') return 'Ocasional de auditoría';
+  if (tipo === 'stock_negativo') return 'Stock negativo';
+  if (tipo === 'laboratorio') return 'Por laboratorio';
+  if (tipo === 'diario') return 'Diario';
+  return etiquetaTipoControlInventario(tipo);
+}
+
+/** Tipos que puede filtrar quien ve el listado (el operador de sucursal solo ve los suyos). */
+export function tiposControlFiltrables(esAdmin: boolean): TipoControlInventario[] {
+  return esAdmin ? TIPOS_CONTROL_INVENTARIO : TIPOS_CONTROL_VISIBLES_OPERADOR_SUCURSAL;
 }
 
 /** Tipos que cuentan en el KPI «inventarios este mes» del dashboard de sucursal. */
-export const TIPOS_CONTROL_INVENTARIO_KPI_SUCURSAL = ['diario', 'ocasional_sucursal'] as const;
+export const TIPOS_CONTROL_INVENTARIO_KPI_SUCURSAL = ['diario', 'ocasional_sucursal', 'stock_negativo'] as const;
+
+/**
+ * Se cierran hasta donde se llegó: lo no contado se quita al cerrar, así no figura como
+ * inventariado ni genera diferencias.
+ */
+export function esTipoCierreParcial(tipo: TipoControlInventario): boolean {
+  return tipo === 'laboratorio' || tipo === 'stock_negativo';
+}
 
 export function esTipoAuditoria(tipo: TipoControlInventario) {
   return tipo === 'auditoria';
@@ -120,13 +174,15 @@ export function esTipoAuditoria(tipo: TipoControlInventario) {
 
 /**
  * Controles de sucursal cuyas diferencias ajustadas alimentan la auditoría de stock.
- * Excluye auditorías / ocasionales de auditoría.
+ * Excluye auditorías / ocasionales de auditoría y el inventario por laboratorio (lo hace
+ * auditoría: sus diferencias no se vuelven a auditar).
  */
 export function esTipoOrigenDiferenciasParaAuditoria(tipo: TipoControlInventario) {
   return (
     tipo !== 'auditoria' &&
     tipo !== 'auditoria_integral' &&
-    tipo !== 'ocasional_auditoria'
+    tipo !== 'ocasional_auditoria' &&
+    tipo !== 'laboratorio'
   );
 }
 
@@ -166,8 +222,16 @@ export function esInventarioListaPrecargada(
   categoriaMacro?: string | null,
   descripcion?: string | null
 ): boolean {
-  // Auditoría (reconteo de diferencias) y auditoría integral/sorpresa.
-  if (tipo === 'auditoria' || tipo === 'auditoria_integral') return true;
+  // Auditoría (reconteo de diferencias), auditoría integral/sorpresa, inventario por laboratorio
+  // e inventario de stock negativo.
+  if (
+    tipo === 'auditoria' ||
+    tipo === 'auditoria_integral' ||
+    tipo === 'laboratorio' ||
+    tipo === 'stock_negativo'
+  ) {
+    return true;
+  }
   if (esDescripcionAuditoriaIntegral(descripcion)) return true;
   // Inventario diario guiado por categoría macro.
   return categoriaMacro != null && tipo === 'diario';
@@ -180,6 +244,8 @@ export function esTipoInventarioEditableCerrado(tipo: TipoControlInventario): bo
     tipo === 'auditoria' ||
     tipo === 'auditoria_integral' ||
     tipo === 'ocasional_sucursal' ||
-    tipo === 'ocasional_auditoria'
+    tipo === 'ocasional_auditoria' ||
+    tipo === 'laboratorio' ||
+    tipo === 'stock_negativo'
   );
 }

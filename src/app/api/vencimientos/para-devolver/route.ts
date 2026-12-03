@@ -53,6 +53,7 @@ type DetalleVencimientoJoin = {
   fecha_vencimiento: string | null;
   fecha_registro?: string | null;
   cantidad: number | null;
+  cantidad_unidades?: number | null;
   vendido?: number | null;
   devuelto?: number | null;
   accion_observacion?: string | null;
@@ -74,7 +75,10 @@ type ItemRow = {
   laboratorio: string | null;
   fecha_vencimiento: string;
   fecha_registro: string | null;
+  /** Cajas. */
   cantidad: number;
+  /** Unidades sueltas (fraccionables). */
+  cantidad_unidades: number;
   categoria_macro: string | null;
   accion_observacion: string | null;
   cantidad_vendida_acumulada: number;
@@ -118,7 +122,8 @@ function enriquecerItem(
 
 /** GET /api/vencimientos/para-devolver
  * No devueltos con ventana por macro (mes calendario):
- * BIENESTAR → menos de 10 días para vencer; FARMA/PSICO → mes anterior al vencimiento (&lt;40 días en ese mes).
+ * La categoría sale de `categoriastock` del padrón: BIENESTAR entra 10 días antes de vencer;
+ * FARMA y PSICOTROPICOS, 40 días antes. Lo vencido y no devuelto sigue en la lista.
  */
 export async function GET(request: NextRequest) {
   const rbacCtx = await getOperadorRbacContext();
@@ -151,14 +156,15 @@ export async function GET(request: NextRequest) {
     const { data: batch, error } = await admin
       .from('controles_vencimientos_detalle')
       .select(
-        'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, fecha_registro, cantidad, vendido, devuelto, accion_observacion, controles_vencimientos!inner(sucursal_id, categoria_macro)'
+        'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, fecha_registro, cantidad, cantidad_unidades, vendido, devuelto, accion_observacion, controles_vencimientos!inner(sucursal_id, categoria_macro)'
       )
       .eq('controles_vencimientos.sucursal_id', sucursalNum)
       .gte('fecha_vencimiento', desdeStr)
       .lte('fecha_vencimiento', hastaStr)
       .eq('devuelto', 0)
       .eq('eliminado', 0)
-      .gt('cantidad', 0)
+      // Con cajas o con unidades sueltas (una línea puede tener solo unidades).
+      .or('cantidad.gt.0,cantidad_unidades.gt.0')
       .order('fecha_vencimiento', { ascending: true })
       .range(from, from + chunkSize - 1);
 
@@ -187,6 +193,7 @@ export async function GET(request: NextRequest) {
           categoria: v.categoria,
           subrubro: v.subrubro,
           proveedormarrone: v.proveedormarrone,
+          categoriastock: v.categoriastock,
         };
         const key = String(k).trim();
         if (!key) continue;
@@ -263,6 +270,7 @@ export async function GET(request: NextRequest) {
       fecha_vencimiento: r.fecha_vencimiento as string,
       fecha_registro: String(r.fecha_registro ?? '').trim() || null,
       cantidad: Number(r.cantidad ?? 0),
+      cantidad_unidades: Number(r.cantidad_unidades ?? 0),
       categoria_macro: cat,
       accion_observacion:
         r.accion_observacion != null && String(r.accion_observacion).trim() !== ''
@@ -441,7 +449,7 @@ export async function PATCH(request: NextRequest) {
     const { data: detalles, error: detError } = await admin
       .from('controles_vencimientos_detalle')
       .select(
-        'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, cantidad, accion_observacion, controles_vencimientos!inner(sucursal_id, categoria_macro)'
+        'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, cantidad, cantidad_unidades, accion_observacion, controles_vencimientos!inner(sucursal_id, categoria_macro)'
       )
       .in('id', ids)
       // Solo líneas todavía devolvibles: evita duplicar una devolución ya registrada
@@ -516,6 +524,30 @@ export async function PATCH(request: NextRequest) {
 
     const devolucionId = cab.id as string;
 
+    // Categoría guardada en la devolución: la misma regla que la lista (manda `categoriastock`).
+    const padronDevolucion = new Map<string, PadronProductoResumen>();
+    try {
+      const ids = [...new Set(rows.map((r) => String(r.producto_id_sistema ?? '').trim()).filter(Boolean))];
+      for (const [k, v] of await getPadronPorProductos(ids)) {
+        const entry: PadronProductoResumen = {
+          cat_macro: v.cat_macro,
+          categoria: v.categoria,
+          subrubro: v.subrubro,
+          proveedormarrone: v.proveedormarrone,
+          categoriastock: v.categoriastock,
+        };
+        padronDevolucion.set(String(k).trim(), entry);
+        if (Number.isFinite(Number(k))) padronDevolucion.set(String(Number(k)), entry);
+      }
+    } catch (e) {
+      console.warn('[para-devolver] padrón para la categoría de la devolución:', (e as Error).message);
+    }
+    const categoriaDevolucion = (r: DetalleVencimientoDevolucion): string | null => {
+      const padron = padronParaProducto(padronDevolucion, String(r.producto_id_sistema ?? '').trim());
+      if (!padron) return (r.controles_vencimientos?.categoria_macro as string | null) ?? null;
+      return macroParaReglaDevolucion(padron, undefined, new Map(), null, r.controles_vencimientos?.categoria_macro ?? null);
+    };
+
     const detalleRows = rows.map((r) => ({
       devolucion_id: devolucionId,
       detalle_vencimiento_id: r.id as string,
@@ -527,7 +559,8 @@ export async function PATCH(request: NextRequest) {
       laboratorio: (r.laboratorio as string | null) ?? null,
       fecha_vencimiento: r.fecha_vencimiento as string,
       cantidad: Number(r.cantidad ?? 0),
-      categoria_macro: (r.controles_vencimientos?.categoria_macro as string | null) ?? null,
+      cantidad_unidades: Number(r.cantidad_unidades ?? 0),
+      categoria_macro: categoriaDevolucion(r),
       accion_observacion: (() => {
         const t = String(r.accion_observacion ?? '').trim();
         return t ? t : null;

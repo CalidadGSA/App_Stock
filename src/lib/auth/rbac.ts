@@ -202,6 +202,11 @@ export async function loadEffectivePermissionsForOperador(
   return effectivePermissionsForRole(loaded.rolDb, loaded.appRoleCodigo, loaded.permissions);
 }
 
+/** Rol de la app «Responsable» (responsable de sucursal). */
+export function esResponsableContext(ctx: OperadorRbacContext): boolean {
+  return ctx.appRoleCodigo === 'responsable_de_sucursal';
+}
+
 export function hasPermission(ctx: OperadorRbacContext, codigo: string): boolean {
   if (isSuperAdminContext(ctx)) return true;
   return effectivePermissions(ctx).has(codigo);

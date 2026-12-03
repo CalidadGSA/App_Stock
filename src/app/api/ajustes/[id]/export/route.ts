@@ -4,6 +4,8 @@ import { serializarCsvAjuste, type FormatoCsvAjuste } from '@/lib/csv-ajuste';
 import { esSucursalDrogueria } from '@/lib/sucursales/drogueria';
 import { NextRequest, NextResponse } from 'next/server';
 
+const LOTE = 1000;
+
 /** GET /api/ajustes/[id]/export - re-exportar el CSV de un ajuste existente (solo admin) */
 export async function GET(
   request: NextRequest,
@@ -32,15 +34,6 @@ export async function GET(
     return NextResponse.json({ error: 'Ajuste no encontrado' }, { status: 404 });
   }
 
-  const { data: detalles, error: detError } = await admin
-    .from('ajustes_detalle')
-    .select('idproducto, codigo_barras, diferencia_cajas, diferencia_unidades')
-    .eq('ajuste_id', id);
-
-  if (detError) {
-    return NextResponse.json({ error: detError.message }, { status: 500 });
-  }
-
   type Row = {
     idproducto: string;
     codigo_barras: string | null;
@@ -48,7 +41,25 @@ export async function GET(
     diferencia_unidades: number;
   };
 
-  const filas = ((detalles as Row[]) ?? []).map((r) => ({
+  // PostgREST corta en 1000 filas: sin paginar, un ajuste grande se re-descargaba incompleto.
+  const detalles: Row[] = [];
+  for (let offset = 0; ; offset += LOTE) {
+    const { data, error: detError } = await admin
+      .from('ajustes_detalle')
+      .select('idproducto, codigo_barras, diferencia_cajas, diferencia_unidades')
+      .eq('ajuste_id', id)
+      .order('id', { ascending: true })
+      .range(offset, offset + LOTE - 1);
+
+    if (detError) {
+      return NextResponse.json({ error: detError.message }, { status: 500 });
+    }
+    const lote = (data ?? []) as Row[];
+    detalles.push(...lote);
+    if (lote.length < LOTE) break;
+  }
+
+  const filas = detalles.map((r) => ({
     idproducto: r.idproducto ?? '',
     codigo_barras: r.codigo_barras ?? '',
     diferencia_cajas: r.diferencia_cajas ?? 0,

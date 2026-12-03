@@ -105,7 +105,11 @@ export async function PATCH(request: NextRequest) {
   return NextResponse.json({ ok: true, accion_observacion: trimmed || null });
 }
 
-/** DELETE /api/vencimientos/por-vencer?id=&cantidad= — marca unidades vendidas (manual). */
+/**
+ * DELETE /api/vencimientos/por-vencer?id=&cantidad= — marca cajas vendidas (manual).
+ * Las unidades sueltas (fraccionables) no se venden de a una: una línea que ya no tiene cajas
+ * se liquida entera, y vender todas las cajas de una línea con unidades no la cierra.
+ */
 export async function DELETE(request: NextRequest) {
   const operador = await getOperadorSession();
   if (!operador) return NextResponse.json({ error: 'No autenticado' }, { status: 401 });
@@ -126,7 +130,7 @@ export async function DELETE(request: NextRequest) {
 
   const { data: row, error: rowError } = await admin
     .from('controles_vencimientos_detalle')
-    .select('id, cantidad, eliminado, devuelto, controles_vencimientos!inner(sucursal_id)')
+    .select('id, cantidad, cantidad_unidades, eliminado, devuelto, controles_vencimientos!inner(sucursal_id)')
     .eq('id', id)
     .maybeSingle();
 
@@ -149,8 +153,38 @@ export async function DELETE(request: NextRequest) {
   }
 
   const cantidadActual = Number((row as { cantidad?: number }).cantidad ?? 0);
-  if (!Number.isFinite(cantidadActual) || cantidadActual <= 0) {
+  const unidadesActual = Number((row as { cantidad_unidades?: number }).cantidad_unidades ?? 0);
+  if (!(cantidadActual > 0) && !(unidadesActual > 0)) {
     return NextResponse.json({ error: 'El registro no tiene cantidad disponible' }, { status: 400 });
+  }
+
+  // Solo quedan unidades sueltas: se marca vendida la línea entera. El historial de ventas es
+  // en cajas, así que esta venta se registra con 0 cajas.
+  if (!(cantidadActual > 0)) {
+    const { data: liquidadas, error: liqError } = await admin
+      .from('controles_vencimientos_detalle')
+      .update({ vendido: 1, cantidad_unidades: 0 })
+      .eq('id', id)
+      .eq('cantidad_unidades', unidadesActual)
+      .eq('vendido', 0)
+      .select('id');
+    if (liqError) return NextResponse.json({ error: liqError.message }, { status: 500 });
+    if (!liquidadas || liquidadas.length === 0) {
+      return NextResponse.json(
+        { error: 'La línea cambió mientras se procesaba (otro usuario la actualizó). Actualizá el listado.' },
+        { status: 409 }
+      );
+    }
+    const { error: ventaUnidadesErr } = await admin.from('vencimientos_detalle_ventas').insert({
+      detalle_id: id,
+      cantidad_vendida: 0,
+      cantidad_restante_despues: 0,
+      linea_vendida_completa: 1,
+      usuario_id: operador.idoperador,
+      sucursal_id: parseInt(sucursalCookie, 10),
+    });
+    if (ventaUnidadesErr) console.error('vencimientos_detalle_ventas insert:', ventaUnidadesErr);
+    return NextResponse.json({ ok: true, cantidad_vendida: 0, cantidad_restante: 0, unidades_restantes: 0 });
   }
 
   const cantidadAplicar = cantidadVenta ?? cantidadActual;
@@ -162,8 +196,13 @@ export async function DELETE(request: NextRequest) {
   }
 
   const nuevoRestante = cantidadActual - cantidadAplicar;
+  // Sin cajas pero con unidades sueltas, la línea sigue abierta hasta venderlas.
   const payload =
-    nuevoRestante <= 0 ? { vendido: 1, cantidad: 0 } : { cantidad: nuevoRestante };
+    nuevoRestante > 0
+      ? { cantidad: nuevoRestante }
+      : unidadesActual > 0
+        ? { cantidad: 0 }
+        : { vendido: 1, cantidad: 0 };
 
   // Bloqueo optimista: si otra pestaña/usuario ya descontó esta línea entre el SELECT y el
   // UPDATE, `cantidad` no coincide y no se aplica (evita vender dos veces el mismo stock).
@@ -189,7 +228,7 @@ export async function DELETE(request: NextRequest) {
     detalle_id: id,
     cantidad_vendida: cantidadAplicar,
     cantidad_restante_despues: restanteFinal,
-    linea_vendida_completa: restanteFinal <= 0 ? 1 : 0,
+    linea_vendida_completa: restanteFinal <= 0 && !(unidadesActual > 0) ? 1 : 0,
     usuario_id: operador.idoperador,
     sucursal_id: parseInt(sucursalCookie, 10),
   });
@@ -207,5 +246,6 @@ export async function DELETE(request: NextRequest) {
     ok: true,
     cantidad_vendida: cantidadAplicar,
     cantidad_restante: restanteFinal,
+    unidades_restantes: unidadesActual,
   });
 }

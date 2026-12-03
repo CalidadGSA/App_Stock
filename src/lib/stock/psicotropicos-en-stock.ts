@@ -1,8 +1,11 @@
 /**
  * Psicotrópicos con existencia en una sucursal, para el listado imprimible.
  *
- * Qué es psicotrópico lo decide `padron_final.proveedormarrone`; las existencias salen
- * del ERP de la sucursal (Onze) o de Quantio en la droguería. Se cruzan por `idproducto`.
+ * Es psicotrópico si lo dice `padron_final.categoriastock` (la clasificación de stock, la misma
+ * que la base de inventario) o `proveedormarrone`. Se usan las dos porque no siempre coinciden
+ * (p. ej. LUMINAL figura como MEDICAMENTOS para Marrone) y en un listado de control es mejor que
+ * sobre a que falte. Las existencias salen del ERP de la sucursal (Onze) o de Quantio en la
+ * droguería. Se cruzan por `idproducto`.
  */
 
 import { getPadronPool } from '@/lib/padron-final-db';
@@ -52,7 +55,10 @@ async function leerPsicotropicosPadron(): Promise<Map<number, PsicoPadron>> {
        ${PRECIO_SQL}                     AS precio
      FROM padron_final
      WHERE BTRIM(COALESCE(idproducto, '')) ~ '^[0-9]+$'
-       AND UPPER(BTRIM(COALESCE(proveedormarrone, ''))) IN ('PSICOTROPICOS', 'PSICOTROPICO')
+       AND (
+         UPPER(BTRIM(COALESCE(categoriastock, ''))) IN ('PSICOTROPICOS', 'PSICOTROPICO')
+         OR UPPER(BTRIM(COALESCE(proveedormarrone, ''))) IN ('PSICOTROPICOS', 'PSICOTROPICO')
+       )
      ORDER BY idproducto::bigint`
   );
 

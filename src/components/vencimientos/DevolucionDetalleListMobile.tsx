@@ -2,6 +2,7 @@
 
 import { ListStatPill } from '@/components/list/ListStatPill';
 import { formatDate } from '@/lib/utils';
+import { formatearCantidadVencimiento } from '@/lib/vencimientos/cantidad-vencimiento';
 
 export interface DevolucionDetalleMobile {
   id: string;
@@ -11,6 +12,7 @@ export interface DevolucionDetalleMobile {
   codigo_barras: string;
   fecha_vencimiento: string;
   cantidad: number;
+  cantidad_unidades?: number;
   categoria_macro: string | null;
   accion_observacion: string | null;
 }
@@ -41,7 +43,7 @@ export default function DevolucionDetalleListMobile({
             <ListStatPill label="Vencimiento" value={formatDate(d.fecha_vencimiento)} />
             <ListStatPill
               label="Cantidad"
-              value={Number(d.cantidad).toFixed(2)}
+              value={formatearCantidadVencimiento(d.cantidad, d.cantidad_unidades)}
               emphasize
             />
           </div>

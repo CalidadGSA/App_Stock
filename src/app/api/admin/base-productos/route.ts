@@ -18,6 +18,7 @@ import {
   leerBaseExistente,
   progresoGeneracion,
 } from '@/lib/inventario/generar-base/job';
+import { progresoReclasificacion } from '@/lib/inventario/reclasificar-base/job';
 
 export const dynamic = 'force-dynamic';
 
@@ -134,6 +135,14 @@ export async function POST(request: NextRequest) {
         requiere_confirmacion: true,
         existente,
       },
+      { status: 409 }
+    );
+  }
+
+  // La reclasificación también escribe base_productos y cantidad_inventario: no pueden pisarse.
+  if (progresoReclasificacion().estado === 'corriendo') {
+    return NextResponse.json(
+      { error: 'Hay una reclasificación en curso. Esperá a que termine.' },
       { status: 409 }
     );
   }

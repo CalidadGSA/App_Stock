@@ -4,6 +4,10 @@ import {
   inferirTipoControlInventario,
   nombreTipoControlInventario,
 } from '@/lib/inventario/tipo-control';
+import {
+  validarMotivoOcasional,
+  type MotivoInventarioOcasional,
+} from '@/lib/inventario/motivos-ocasional';
 import { NextResponse } from 'next/server';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 
@@ -16,12 +20,20 @@ export async function POST(request: Request) {
   const sucursalId = await getSucursalIdSesion();
   if (!sucursalId) return NextResponse.json({ error: 'Sucursal no seleccionada' }, { status: 400 });
 
-  let body: { motivo?: string; confirm_override?: boolean } = {};
+  let body: { motivo?: string; descripcion?: string; confirm_override?: boolean } = {};
   try {
-    body = (await request.json()) as { motivo?: string; confirm_override?: boolean };
+    body = (await request.json()) as typeof body;
   } catch {
-    // motivo obligatorio
+    // body vacío: la validación del motivo responde el error
   }
+
+  // Motivo predefinido obligatorio; descripción opcional (obligatoria con «Otro»).
+  const descripcionLibre = typeof body.descripcion === 'string' ? body.descripcion.trim() : '';
+  const errorMotivo = validarMotivoOcasional(body.motivo, descripcionLibre);
+  if (errorMotivo) {
+    return NextResponse.json({ error: errorMotivo }, { status: 400 });
+  }
+  const motivo = body.motivo as MotivoInventarioOcasional;
 
   const admin = await createAdminClient();
   const esAdmin = canSeeAllInventarioTipos(rbac);
@@ -57,22 +69,32 @@ export async function POST(request: Request) {
     }
   }
 
-  const motivo = typeof body.motivo === 'string' ? body.motivo.trim() : '';
-  if (!motivo) {
-    return NextResponse.json({ error: 'El motivo es obligatorio' }, { status: 400 });
-  }
+  const fila = {
+    sucursal_id: parseInt(sucursalId, 10),
+    usuario_id: operador.idoperador,
+    origen: esAdmin ? 'Auditoria' : 'Sucursal',
+    tipo: esAdmin ? 'ocasional_auditoria' : 'ocasional_sucursal',
+  };
 
-  const { data, error } = await admin
+  let { data, error } = await admin
     .from('controles_inventario')
-    .insert({
-      sucursal_id: parseInt(sucursalId, 10),
-      usuario_id: operador.idoperador,
-      origen: esAdmin ? 'Auditoria' : 'Sucursal',
-      tipo: esAdmin ? 'ocasional_auditoria' : 'ocasional_sucursal',
-      descripcion: motivo,
-    })
+    .insert({ ...fila, motivo, descripcion: descripcionLibre || null })
     .select()
     .single();
+
+  // Sin la migración 050 no existe la columna `motivo`: se guarda en la descripción para no
+  // bloquear la creación del inventario.
+  if (error && /motivo/i.test(error.message)) {
+    console.warn('[inventario/ocasional] sin columna motivo (migración 050):', error.message);
+    ({ data, error } = await admin
+      .from('controles_inventario')
+      .insert({
+        ...fila,
+        descripcion: descripcionLibre ? `${motivo} — ${descripcionLibre}` : motivo,
+      })
+      .select()
+      .single());
+  }
 
   if (error || !data) {
     return NextResponse.json(

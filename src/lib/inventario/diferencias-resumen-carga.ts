@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getPadronPorProductos } from '@/lib/padron-final-db';
-import { getPreciosVentaPorProductos } from '@/lib/padron-productos-lookup';
+import { getPreciosAlfabetaPlexdrPorFecha } from '@/lib/legacy-db/plexdr-precios';
 import { valorDiferencia } from '@/lib/inventario/diferencia-valorizada';
 import { getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
 import { rangoFechasArgentinaIso, ymdDesdeIsoArgentina } from '@/lib/utils';
@@ -10,6 +10,9 @@ import {
   type OrdenColumnaDiferenciasResumen,
   type OrdenDirDiferenciasResumen,
 } from '@/lib/inventario/diferencias-resumen-orden';
+import { estadoAjusteDiferencia } from '@/lib/inventario/estado-ajuste-diferencia';
+import { cargarPeriodosAjustados, periodoYaAjustado } from '@/lib/inventario/periodos-ajustados';
+import { esTipoInventarioEditableCerrado, inferirTipoControlInventario } from '@/lib/inventario/tipo-control';
 
 export type {
   OrdenColumnaDiferenciasResumen,
@@ -34,7 +37,10 @@ export interface DiferenciaResumenFila {
   stockRealUnidades: number;
   diffCajas: number;
   diffUnidades: number;
-  /** Precio de venta al público (PVP) vigente del producto (`medicamentos.precio`), si está disponible. */
+  /**
+   * PVP del producto el día del control: última lista de `plexdr.productoscostos.PrecioAlfabeta`
+   * con fecha igual o anterior. Así el monto de una diferencia no cambia con cada aumento.
+   */
   precio: number | null;
   /** Monto = precio por caja × (diffCajas + diffUnidades / unidades por caja). */
   monto: number | null;
@@ -48,10 +54,30 @@ export interface DiferenciaResumenFila {
   cat_macro: string | null;
   sucursal_id?: number;
   sucursal_nombre?: string | null;
+  /** No cuenta en KPIs ni métricas (marcada a mano: no es responsabilidad de la sucursal). */
+  excluida_metricas: boolean;
+  excluida_motivo: string | null;
+  /** Quien contó: el operador del control. `operador` muestra a quien editó la línea, si la editaron. */
+  operador_original: string;
+  /** Última corrección de la línea (Revisar diferencias / Resumen). La fecha de conteo no cambia. */
+  editado_at: string | null;
+  /** Ya se exportó un ajuste que cubre la fecha de cierre de este control (misma sucursal y origen). */
+  periodo_ajustado: boolean;
+  /**
+   * Se puede corregir el conteo: no ajustada y, si no tiene diferencia, que su período todavía no se
+   * haya ajustado (después quedaría fuera del ajuste ya cargado).
+   */
+  editable: boolean;
 }
 
 export type FiltroOrigenDiferenciasResumen = 'sucursal' | 'auditoria';
 export type FiltroOrigenDiferencias = 'sucursal' | 'auditoria' | 'todos';
+export type FiltroEstadoAjusteDiferencias = 'ajustado' | 'pendiente';
+
+export function parseFiltroEstadoAjuste(v: string | null): FiltroEstadoAjusteDiferencias | undefined {
+  const o = String(v ?? '').trim().toLowerCase();
+  return o === 'ajustado' || o === 'pendiente' ? o : undefined;
+}
 
 const TIPOS_CONTROL_AUDITORIA = new Set([
   'auditoria',
@@ -107,6 +133,8 @@ export type CargarDiferenciasResumenOpts = {
    * false: todas las líneas contadas del período (con y sin diferencia).
    */
   soloDiferencias?: boolean;
+  /** Solo líneas ya ajustadas o solo pendientes de ajuste (las sin diferencia no entran en ninguno). */
+  estadoAjuste?: FiltroEstadoAjusteDiferencias;
   /** @deprecated Preferir ordenColumna/ordenDir. */
   ordenFecha?: 'asc' | 'desc';
   ordenColumna?: OrdenColumnaDiferenciasResumen;
@@ -149,6 +177,7 @@ export async function cargarDiferenciasResumenPeriodo(
     anioControl,
     operador = '',
     soloDiferencias = true,
+    estadoAjuste,
     ordenFecha = 'desc',
     ordenColumna,
     ordenDir,
@@ -169,16 +198,18 @@ export async function cargarDiferenciasResumenPeriodo(
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(desde, hasta);
 
   const selectSucursal = consolidado
-    ? 'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_registro, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, ajustado, controles_inventario!inner(id, fecha_inicio, fecha_fin, sucursal_id, estado, origen, tipo, descripcion, usuario_id, operadores(nombrecompleto), sucursales(nombrefantasia))'
-    : 'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_registro, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, ajustado, controles_inventario!inner(id, fecha_inicio, fecha_fin, sucursal_id, estado, origen, tipo, descripcion, usuario_id, operadores(nombrecompleto))';
+    ? 'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_registro, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, ajustado, excluida_metricas, excluida_motivo, __EDITADO__controles_inventario!inner(id, fecha_inicio, fecha_fin, sucursal_id, estado, origen, tipo, descripcion, usuario_id, operadores(nombrecompleto), sucursales(nombrefantasia))'
+    : 'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_registro, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, ajustado, excluida_metricas, excluida_motivo, __EDITADO__controles_inventario!inner(id, fecha_inicio, fecha_fin, sucursal_id, estado, origen, tipo, descripcion, usuario_id, operadores(nombrecompleto))';
 
   const tipoDb = String(tipoControl ?? '').trim();
   const termBusqueda = normalizarTextoBusqueda(busqueda).trim();
 
+  // Sin la migración 049 no existen las columnas de edición: se reintenta sin ellas.
+  let columnasEdicion = true;
   const buildQuery = () => {
     let q = admin
       .from('controles_inventario_detalle')
-      .select(selectSucursal)
+      .select(selectSucursal.replace('__EDITADO__', columnasEdicion ? 'editado_por, editado_at, ' : ''))
       .eq('controles_inventario.estado', 'cerrado')
       .gte('controles_inventario.fecha_fin', desdeIso)
       .lte('controles_inventario.fecha_fin', hastaIso);
@@ -216,6 +247,10 @@ export async function cargarDiferenciasResumenPeriodo(
     const { data, error } = await buildQuery()
       .order('fecha_registro', { ascending: false })
       .range(chunkOffset, chunkOffset + chunkSize - 1);
+    if (error && columnasEdicion && error.message.includes('editado_')) {
+      columnasEdicion = false;
+      continue;
+    }
     if (error) throw new Error(error.message);
     const batch = data ?? [];
     acumulado.push(...batch);
@@ -223,6 +258,30 @@ export async function cargarDiferenciasResumenPeriodo(
     chunkOffset += chunkSize;
   }
   const rawRows = acumulado;
+
+  const idsEditores = Array.from(
+    new Set(
+      (rawRows as { editado_por?: number | null }[])
+        .map((r) => r.editado_por)
+        .filter((v): v is number => v != null)
+    )
+  );
+  const nombresEditores = new Map<number, string>();
+  if (idsEditores.length > 0) {
+    const { data: ops } = await admin
+      .from('operadores')
+      .select('idoperador, nombrecompleto')
+      .in('idoperador', idsEditores);
+    for (const o of ops ?? []) {
+      nombresEditores.set(Number(o.idoperador), String(o.nombrecompleto ?? '').trim());
+    }
+  }
+
+  const periodosAjustados = await cargarPeriodosAjustados(admin, {
+    sucursalId: consolidado ? (sucursalFiltro != null && sucursalFiltro > 0 ? sucursalFiltro : undefined) : sucursalId,
+    desde,
+    hasta,
+  });
 
   type Row = {
     id: string;
@@ -239,6 +298,10 @@ export async function cargarDiferenciasResumenPeriodo(
     fecha_registro?: string | null;
     ajustado?: number | boolean | null;
     con_diferencias?: number | boolean | null;
+    excluida_metricas?: boolean | null;
+    excluida_motivo?: string | null;
+    editado_por?: number | null;
+    editado_at?: string | null;
   };
 
   const filas: DiferenciaResumenFila[] = [];
@@ -285,8 +348,12 @@ export async function cargarDiferenciasResumenPeriodo(
     if (!controlId) continue;
 
     const opNombre = String(control?.operadores?.nombrecompleto ?? '').trim();
-    const operador =
+    const operadorOriginal =
       opNombre || (control?.usuario_id != null ? `Operador ${control.usuario_id}` : '—');
+    const operador =
+      d.editado_por != null
+        ? nombresEditores.get(Number(d.editado_por)) || `Operador ${d.editado_por}`
+        : operadorOriginal;
 
     const sid = Number(control?.sucursal_id ?? 0);
     const sn = consolidado
@@ -294,6 +361,13 @@ export async function cargarDiferenciasResumenPeriodo(
       : undefined;
 
     const ajustado = Number(d.ajustado ?? 0) === 1 || d.ajustado === true;
+    const periodoAjustado = periodoYaAjustado(periodosAjustados, {
+      sucursalId: sid,
+      fechaFinControl: control?.fecha_fin,
+      origenControl: control?.origen,
+    });
+    const tipoEditable = esTipoInventarioEditableCerrado(inferirTipoControlInventario(control ?? {}));
+    const sinDiferencia = deltaC === 0 && deltaU === 0;
 
     filas.push({
       detalle_id: String(d.id),
@@ -313,6 +387,8 @@ export async function cargarDiferenciasResumenPeriodo(
       monto: null,
       ajustado,
       operador,
+      operador_original: operadorOriginal,
+      editado_at: d.editado_at ?? null,
       fecha_control: fechaControl,
       control_tipo: control?.tipo != null ? String(control.tipo) : null,
       control_descripcion: control?.descripcion != null ? String(control.descripcion) : null,
@@ -320,19 +396,25 @@ export async function cargarDiferenciasResumenPeriodo(
       cat_macro: null,
       sucursal_id: sid || undefined,
       sucursal_nombre: sn,
+      excluida_metricas: Boolean(d.excluida_metricas),
+      excluida_motivo: d.excluida_motivo ?? null,
+      periodo_ajustado: periodoAjustado,
+      editable: tipoEditable && !ajustado && !(sinDiferencia && periodoAjustado),
     });
   }
 
   const idsUnicos = Array.from(new Set(filas.map((x) => x.producto_id_sistema)));
   const [padron, precios, unidadesPorCaja] = await Promise.all([
     getPadronPorProductos(idsUnicos),
-    getPreciosVentaPorProductos(admin, idsUnicos),
+    getPreciosAlfabetaPlexdrPorFecha(
+      filas.map((f) => ({ id: f.producto_id_sistema, fecha: ymdDesdeIsoArgentina(f.fecha_control) ?? '' }))
+    ),
     getUnidadesPorCajaOnze(idsUnicos),
   ]);
 
   const conMacro = filas.map((f) => {
     const pid = String(f.producto_id_sistema);
-    const precio = precios.get(pid) ?? null;
+    const precio = precios.precioEn(pid, ymdDesdeIsoArgentina(f.fecha_control) ?? '');
     return {
       ...f,
       cat_macro: padron.get(pid)?.cat_macro ?? null,
@@ -370,14 +452,18 @@ export async function cargarDiferenciasResumenPeriodo(
   ).sort((a, b) => a.localeCompare(b, 'es'));
 
   const operadorFiltro = operador.trim();
-  const filtradasOperador = operadorFiltro
-    ? filtradasMacro.filter((r) => String(r.operador ?? '').trim() === operadorFiltro)
-    : filtradasMacro;
+  const filtradasOperador = (
+    operadorFiltro
+      ? filtradasMacro.filter((r) => String(r.operador ?? '').trim() === operadorFiltro)
+      : filtradasMacro
+  ).filter((r) => !estadoAjuste || estadoAjusteDiferencia(r) === estadoAjuste);
 
   const total = filtradasOperador.length;
   let montoPositivo = 0;
   let montoNegativo = 0;
   for (const r of filtradasOperador) {
+    // Las excluidas se listan (marcadas) pero no suman al total, igual que en los KPIs.
+    if (r.excluida_metricas) continue;
     const monto = r.monto ?? 0;
     if (monto > 0) montoPositivo += monto;
     else if (monto < 0) montoNegativo += -monto;

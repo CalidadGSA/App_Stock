@@ -1,3 +1,4 @@
+import { macroDesdeCategoriaStock } from '@/lib/inventario/categoria-stock';
 import type { createAdminClient } from '@/lib/supabase/server';
 import {
   esProductoControlado,
@@ -70,6 +71,7 @@ export type PadronProductoResumen = {
   categoria: string | null;
   subrubro: string | null;
   proveedormarrone?: string | null;
+  categoriastock?: string | null;
 };
 
 export type DrogueriaLaboratorioRow = {
@@ -158,6 +160,15 @@ export function esProductoOtcPadron(padron: PadronProductoResumen | undefined): 
   return esEtiquetaOtc(padron.cat_macro) || esEtiquetaOtc(padron.categoria);
 }
 
+/** `categoriastock` del padrón → macro de vencimientos; `null` si no está clasificado. */
+export function macroBultoDesdeCategoriaStock(categoriastock: string | null | undefined): MacroBulto | null {
+  const m = macroDesdeCategoriaStock(categoriastock);
+  if (m === 'Farma') return 'FARMA';
+  if (m === 'Bienestar') return 'BIENESTAR';
+  if (m === 'Psicotropicos') return 'PSICOTROPICOS';
+  return null;
+}
+
 /** Macro desde padrón considerando también `categoria` (ej. OTC sin cat_macro). */
 export function macroDesdePadronCompleto(
   padron: PadronProductoResumen | undefined,
@@ -198,6 +209,11 @@ export function macroBultoParaProducto(
   medicamentoMeta: MedicamentoDrogueriaMeta | undefined,
   nombrePsicoPorId: Map<string, string>
 ): MacroBulto | null {
+  // Manda `categoriastock` (la misma clasificación que inventarios y la ventana de devolución);
+  // `cat_macro` queda de respaldo para los productos sin categoría de stock reconocida.
+  const desdeStock = macroBultoDesdeCategoriaStock(padron?.categoriastock);
+  if (desdeStock) return desdeStock;
+
   const desdePadron = macroDesdePadron(padron?.cat_macro);
   if (desdePadron) return desdePadron;
 

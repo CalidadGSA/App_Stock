@@ -8,6 +8,7 @@ import {
   colorVencimiento,
   estiloFilaProgresoVenta,
 } from '@/lib/utils';
+import { formatearCantidadVencimiento } from '@/lib/vencimientos/cantidad-vencimiento';
 
 export interface ConsolidadoItemMobile {
   id: string;
@@ -20,8 +21,11 @@ export interface ConsolidadoItemMobile {
   cat_macro: string | null;
   categoria: string | null;
   fecha_registro?: string;
+  /** Operador que cargó la línea. */
+  cargado_por?: string | null;
   fecha_vencimiento: string;
   cantidad: number;
+  cantidad_unidades?: number | null;
   cantidad_vendida_acumulada?: number;
   descuento_aplicado?: number | null;
   precio?: number | null;
@@ -70,7 +74,7 @@ export default function ConsolidadoListMobile({ items }: { items: ConsolidadoIte
         const color = colorVencimiento(dias);
         const vendHist = Number(r.cantidad_vendida_acumulada) || 0;
         const rest = Number(r.cantidad) || 0;
-        const liquidado = rest <= 0;
+        const liquidado = rest <= 0 && !(Number(r.cantidad_unidades) > 0);
 
         return (
           <article
@@ -119,6 +123,9 @@ export default function ConsolidadoListMobile({ items }: { items: ConsolidadoIte
                 <p className="text-xs text-gray-600 dark:text-gray-400">
                   <span className="font-medium text-gray-500">Carga:</span>{' '}
                   {formatDateTime(r.fecha_registro)}
+                  {r.cargado_por ? (
+                    <span className="text-[10px] text-gray-500"> · {r.cargado_por}</span>
+                  ) : null}
                 </p>
               ) : null}
 
@@ -134,7 +141,11 @@ export default function ConsolidadoListMobile({ items }: { items: ConsolidadoIte
               </div>
 
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                <StatPill label="Restante" value={rest.toFixed(0)} emphasize />
+                <StatPill
+                  label="Restante"
+                  value={formatearCantidadVencimiento(rest, r.cantidad_unidades)}
+                  emphasize
+                />
                 <StatPill label="Vendido" value={vendHist.toFixed(0)} emphasize />
                 <StatPill
                   label="Monto"

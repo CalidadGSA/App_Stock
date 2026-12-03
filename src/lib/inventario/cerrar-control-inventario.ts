@@ -6,7 +6,7 @@ import {
   filtrarQueryBaseProductosPorMacro,
 } from '@/lib/inventario/categoria-macro';
 import { consolidarDiferenciasDetalleControl } from '@/lib/inventario/consolidar-diferencias-detalle';
-import { esTipoDiario, inferirTipoControlInventario } from '@/lib/inventario/tipo-control';
+import { esTipoCierreParcial, esTipoDiario, inferirTipoControlInventario } from '@/lib/inventario/tipo-control';
 import { esSucursalDrogueria } from '@/lib/sucursales/drogueria';
 import {
   incrementarVecesInventariadoDrogueria,
@@ -68,6 +68,20 @@ export async function cerrarControlInventario(
 
   const fechaCierre = opts?.fechaCierreIso ?? new Date().toISOString();
   const consolidar = opts?.consolidarDiferencias !== false;
+
+  // Inventario por laboratorio y de stock negativo: se cierran hasta donde se llegó. Lo que no
+  // se contó se quita, para que no figure como inventariado ni genere diferencias.
+  if (esTipoCierreParcial(inferirTipoControlInventario(control))) {
+    const { error: limpiarErr } = await admin
+      .from('controles_inventario_detalle')
+      .delete()
+      .eq('control_id', controlId)
+      .is('stock_real_cajas', null)
+      .is('stock_real_unidades', null);
+    if (limpiarErr) {
+      return { ok: false, controlId, code: 'error', message: limpiarErr.message };
+    }
+  }
 
   let lineasConDiferencia = 0;
   if (consolidar) {

@@ -645,12 +645,24 @@ language sql
 security definer
 set search_path = public
 as $$
-  update base_productos
-  set vecesinventariado = vecesinventariado + 1
-  where idsucursal = p_sucursal_id
-    and lower(categoriamacro) = lower(p_categoria_macro)
-    and trimestre = p_trimestre
-    and idproducto = any(p_id_productos);
+  -- Por sucursal + trimestre + producto: suma la vuelta aunque el producto haya cambiado de
+  -- categoría con el inventario abierto (ver migración 036).
+  update base_productos b
+  set vecesinventariado = b.vecesinventariado + 1
+  where b.idsucursal = p_sucursal_id
+    and b.trimestre = p_trimestre
+    and b.idproducto = any(p_id_productos)
+    and (
+      lower(b.categoriamacro) = lower(p_categoria_macro)
+      or not exists (
+        select 1
+        from base_productos o
+        where o.idsucursal = b.idsucursal
+          and o.trimestre = b.trimestre
+          and o.idproducto = b.idproducto
+          and lower(o.categoriamacro) = lower(p_categoria_macro)
+      )
+    );
 $$;
 
 -- Políticas: el service_role bypassa RLS automáticamente.

@@ -16,7 +16,7 @@ const nextConfig: NextConfig = {
     root: __dirname,
   },
   // Cron legacy (node-cron) + drivers MySQL/MSSQL en el proceso del servidor Node
-  serverExternalPackages: ["node-cron", "mysql2", "mssql", "bcryptjs", "dotenv"],
+  serverExternalPackages: ["node-cron", "mysql2", "mssql", "bcryptjs", "dotenv", "exceljs"],
   outputFileTracingIncludes: {
     "/*": ["./scripts/**/*", "./src/jobs/**/*", "./src/load-env.js"],
   },

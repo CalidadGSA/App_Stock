@@ -46,6 +46,12 @@ import {
   CollapsibleFiltrosPanel,
   FiltrosToggleButton,
 } from '@/components/list/CollapsibleFiltros';
+import {
+  ETIQUETA_ESTADO_AJUSTE,
+  VARIANTE_BADGE_ESTADO_AJUSTE,
+  estadoAjusteDiferencia,
+} from '@/lib/inventario/estado-ajuste-diferencia';
+import { BadgeExcluidaMetricas, BarraExclusionDiferencias } from '@/components/inventario/ExclusionDiferencias';
 
 interface FilaDif {
   detalle_id: string;
@@ -66,6 +72,8 @@ interface FilaDif {
   cat_macro: string | null;
   sucursal_id?: number;
   sucursal_nombre?: string | null;
+  excluida_metricas?: boolean;
+  excluida_motivo?: string | null;
 }
 
 function etiquetaOrigen(o: string | null | undefined): string {
@@ -86,6 +94,8 @@ export default function DiferenciasConsolidadoPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [autorizado, setAutorizado] = useState<boolean | null>(null);
+  const [puedeExcluir, setPuedeExcluir] = useState(false);
+  const [seleccion, setSeleccion] = useState<Set<string>>(() => new Set());
   const [busquedaAplicada, setBusquedaAplicada] = useState('');
   const [filtrosAbiertos, setFiltrosAbiertos] = useState(false);
   const [rangeKey, setRangeKey] = useState<
@@ -134,6 +144,7 @@ export default function DiferenciasConsolidadoPage() {
   async function cargar() {
     setLoading(true);
     setError('');
+    setSeleccion(new Set());
     try {
       const daysParam = parseInt(searchParams.get('days') ?? '90', 10) || 90;
       const daysMinParam = parseInt(searchParams.get('daysMin') ?? '0', 10) || 0;
@@ -235,6 +246,7 @@ export default function DiferenciasConsolidadoPage() {
           return;
         }
         setAutorizado(true);
+        setPuedeExcluir(clientHasPermission(perms, rol, 'inventario.excluir_diferencias'));
       } catch {
         router.replace('/inventario/diferencias-resumen');
       }
@@ -485,6 +497,15 @@ export default function DiferenciasConsolidadoPage() {
             detalle={`Origen: ${origenFiltro || 'todos'} · Tipo: ${tipoFiltro || 'todos'}`}
             cantidadRegistros={total}
           />
+          {puedeExcluir && (
+            <div className="shrink-0 px-1 pb-2 print:hidden">
+              <BarraExclusionDiferencias
+                seleccionadas={items.filter((r) => seleccion.has(r.detalle_id))}
+                onLimpiar={() => setSeleccion(new Set())}
+                onHecho={() => void cargar()}
+              />
+            </div>
+          )}
           <DatatableListSection
             busquedaTexto={busquedaAplicada}
             onBusquedaChange={(v) => setBusquedaAplicada(v.trim())}
@@ -505,6 +526,23 @@ export default function DiferenciasConsolidadoPage() {
               <table className="w-full min-w-[980px] text-sm print:min-w-0 print:text-[8px]">
                 <thead className={DATATABLE_STICKY_THEAD}>
                   <tr>
+                    {puedeExcluir && (
+                      <th className={`${DATATABLE_TH} w-8 print:hidden`}>
+                        <input
+                          type="checkbox"
+                          aria-label="Seleccionar las diferencias de esta página"
+                          checked={items.length > 0 && items.every((r) => seleccion.has(r.detalle_id))}
+                          onChange={() =>
+                            setSeleccion(
+                              items.length > 0 && items.every((r) => seleccion.has(r.detalle_id))
+                                ? new Set()
+                                : new Set(items.map((r) => r.detalle_id))
+                            )
+                          }
+                          className="h-4 w-4 cursor-pointer"
+                        />
+                      </th>
+                    )}
                     <th className={DATATABLE_TH}>Sucursal</th>
                     <th className={DATATABLE_TH}>Producto</th>
                     <th className={DATATABLE_TH}>Origen</th>
@@ -517,10 +555,32 @@ export default function DiferenciasConsolidadoPage() {
                 </thead>
                 <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
                   {items.map((r) => (
-                    <tr key={`${r.detalle_id}-${r.control_id}`}>
+                    <tr
+                      key={`${r.detalle_id}-${r.control_id}`}
+                      className={r.excluida_metricas ? 'opacity-70' : seleccion.has(r.detalle_id) ? 'bg-blue-50/60' : ''}
+                    >
+                      {puedeExcluir && (
+                        <td className={`${DATATABLE_TD} w-8 print:hidden`}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Seleccionar ${r.descripcion}`}
+                            checked={seleccion.has(r.detalle_id)}
+                            onChange={() =>
+                              setSeleccion((prev) => {
+                                const sig = new Set(prev);
+                                if (sig.has(r.detalle_id)) sig.delete(r.detalle_id);
+                                else sig.add(r.detalle_id);
+                                return sig;
+                              })
+                            }
+                            className="h-4 w-4 cursor-pointer"
+                          />
+                        </td>
+                      )}
                       <td className={DATATABLE_TD}>{r.sucursal_nombre ?? '—'}</td>
                       <td className={DATATABLE_TD}>
                         <p className="font-medium">{r.descripcion}</p>
+                        {r.excluida_metricas && <BadgeExcluidaMetricas motivo={r.excluida_motivo ?? null} />}
                         <p className="text-xs text-gray-500">
                           {r.presentacion} · {r.codigo_barras}
                         </p>
@@ -540,11 +600,9 @@ export default function DiferenciasConsolidadoPage() {
                         {r.diffUnidades}
                       </td>
                       <td className={DATATABLE_TD}>
-                        {r.ajustado ? (
-                          <Badge variant="outline">Ajustado</Badge>
-                        ) : (
-                          <Badge variant="warning">Pendiente</Badge>
-                        )}
+                        <Badge variant={VARIANTE_BADGE_ESTADO_AJUSTE[estadoAjusteDiferencia(r)]}>
+                          {ETIQUETA_ESTADO_AJUSTE[estadoAjusteDiferencia(r)]}
+                        </Badge>
                       </td>
                       <td className={`${DATATABLE_TD} whitespace-nowrap text-xs`}>
                         {r.fecha_control ? formatDateTime(r.fecha_control) : '—'}

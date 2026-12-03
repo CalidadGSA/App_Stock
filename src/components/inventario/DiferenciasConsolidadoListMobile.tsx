@@ -1,10 +1,16 @@
 'use client';
 
+import { BadgeExcluidaMetricas } from '@/components/inventario/ExclusionDiferencias';
 import { Badge } from '@/components/ui/badge';
 import { ListStatPill } from '@/components/list/ListStatPill';
 import { formatDateTime } from '@/lib/utils';
 import { etiquetaTipoControlInventario } from '@/lib/inventario/tipo-control';
 import type { TipoControlInventario } from '@/lib/inventario/tipo-control';
+import {
+  ETIQUETA_ESTADO_AJUSTE,
+  VARIANTE_BADGE_ESTADO_AJUSTE,
+  estadoAjusteDiferencia,
+} from '@/lib/inventario/estado-ajuste-diferencia';
 
 export interface DiferenciaConsolidadoMobile {
   detalle_id: string;
@@ -16,6 +22,8 @@ export interface DiferenciaConsolidadoMobile {
   diffCajas: number;
   diffUnidades: number;
   ajustado?: boolean;
+  excluida_metricas?: boolean;
+  excluida_motivo?: string | null;
   operador: string;
   fecha_control: string;
   control_tipo: string | null;
@@ -47,13 +55,12 @@ export default function DiferenciasConsolidadoListMobile({
             <p className="text-[11px] font-semibold uppercase tracking-wide text-indigo-700 dark:text-indigo-300">
               {r.sucursal_nombre?.trim() || 'Sin sucursal'}
             </p>
-            {r.ajustado ? (
-              <Badge variant="outline">Ajustado</Badge>
-            ) : (
-              <Badge variant="warning">Pendiente</Badge>
-            )}
+            <Badge variant={VARIANTE_BADGE_ESTADO_AJUSTE[estadoAjusteDiferencia(r)]}>
+              {ETIQUETA_ESTADO_AJUSTE[estadoAjusteDiferencia(r)]}
+            </Badge>
           </div>
           <h3 className="mt-1 text-sm font-semibold text-gray-900 dark:text-gray-100">{r.descripcion}</h3>
+          {r.excluida_metricas && <BadgeExcluidaMetricas motivo={r.excluida_motivo ?? null} />}
           <p className="mt-0.5 text-xs text-gray-600 dark:text-gray-400">
             {[r.presentacion, r.laboratorio].filter(Boolean).join(' · ') || '—'}
           </p>

@@ -96,6 +96,8 @@ export default function TableroSucursalesPage() {
         controlado: acc.controlado + f.stock_controlado,
         stockTotal: acc.stockTotal + f.stock_total,
         perdida: acc.perdida + f.bajas_perdida,
+        // Para el % solo cuentan las pérdidas de quien tiene facturación (la droguería no).
+        perdidaConFacturacion: acc.perdidaConFacturacion + (f.facturacion > 0 ? f.bajas_perdida : 0),
         facturacion: acc.facturacion + f.facturacion,
         vales: acc.vales + f.vales,
         inventariados: acc.inventariados + f.avance_inventariados,
@@ -106,6 +108,7 @@ export default function TableroSucursalesPage() {
         controlado: 0,
         stockTotal: 0,
         perdida: 0,
+        perdidaConFacturacion: 0,
         facturacion: 0,
         vales: 0,
         inventariados: 0,
@@ -118,7 +121,7 @@ export default function TableroSucursalesPage() {
       avance,
       faltantePct: base.controlado > 0 ? (base.faltantes / base.controlado) * 100 : null,
       faltanteStockPct: base.stockTotal > 0 ? (base.faltantes / base.stockTotal) * 100 : null,
-      bajasPct: base.facturacion > 0 ? (base.perdida / base.facturacion) * 100 : null,
+      bajasPct: base.facturacion > 0 ? (base.perdidaConFacturacion / base.facturacion) * 100 : null,
     };
   }, [data]);
 
@@ -209,8 +212,8 @@ export default function TableroSucursalesPage() {
               El <strong>desvío</strong> es avance real menos esperado: el número para detectar
               atrasos. <strong>Faltante %</strong> compara los faltantes contra el stock que
               realmente se controló; la columna gris es contra el stock total, como se mostraba
-              antes. <strong>Bajas</strong> son solo pérdidas efectivas (vencidos, roturas, uso
-              interno); las devoluciones recuperables van aparte.
+              antes. <strong>Pérdidas</strong> son solo pérdidas efectivas (vencidos, roturas, uso
+              interno), sin devoluciones: coinciden con «Pérdida efectiva» de KPIs, no con el total de bajas.
             </p>
           </CardHeader>
           <CardContent className="overflow-x-auto">
@@ -232,8 +235,8 @@ export default function TableroSucursalesPage() {
                     's/ stock total',
                     'Faltantes sobre el stock total valorizado (criterio anterior)'
                   )}
-                  {encabezado('bajas_perdida', 'Bajas $', 'Pérdidas efectivas a PVP')}
-                  {encabezado('bajas_sobre_facturacion_pct', 'Bajas %', 'Pérdidas sobre facturación neta')}
+                  {encabezado('bajas_perdida', 'Pérdidas $', 'Pérdida efectiva a PVP: vencidos, roturas, uso interno y egreso de mercadería. Sin devoluciones. Igual a «Pérdida efectiva» en KPIs.')}
+                  {encabezado('bajas_sobre_facturacion_pct', 'Pérdidas %', 'Pérdida efectiva sobre facturación neta. Igual a «Pérdidas / facturación» en KPIs.')}
                   {encabezado('vales', 'Vales', 'Vales generados en el mes')}
                 </tr>
               </thead>
@@ -281,10 +284,20 @@ export default function TableroSucursalesPage() {
                     <td className="px-2 py-2 text-right tabular-nums text-gray-400">
                       {pctTexto(f.faltantes_sobre_stock_pct)}
                     </td>
-                    <td className="px-2 py-2 text-right tabular-nums text-gray-800 dark:text-gray-200">
+                    <td
+                      className="px-2 py-2 text-right tabular-nums text-gray-800 dark:text-gray-200"
+                      title={
+                        f.es_drogueria
+                          ? 'Bajas de Quantio (ajustes de stock): roturas, uso interno, fuera de mercado, faltantes de inventario y diferencias de envío a sucursales. A precio actual.'
+                          : undefined
+                      }
+                    >
                       {f.bajas_perdida > 0 ? formatMoneda(f.bajas_perdida) : '—'}
                     </td>
-                    <td className="px-2 py-2 text-right tabular-nums text-gray-800 dark:text-gray-200">
+                    <td
+                      className="px-2 py-2 text-right tabular-nums text-gray-800 dark:text-gray-200"
+                      title={f.es_drogueria ? 'La droguería no tiene facturación de mostrador en el tablero.' : undefined}
+                    >
                       {pctTexto(f.bajas_sobre_facturacion_pct)}
                     </td>
                     <td className="px-2 py-2 text-right tabular-nums text-gray-800 dark:text-gray-200">

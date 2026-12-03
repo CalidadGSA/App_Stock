@@ -17,16 +17,27 @@ import {
 } from '@/lib/inventario/tipo-control';
 import { esProductoControlado } from '@/lib/medicamentos/clasificacion-controlados';
 import { getPadronPorProductos } from '@/lib/padron-final-db';
-import { getFichasMedicamento } from '@/lib/legacy-db/onze-medicamentos';
+import {
+  getCostosMedicamentosOnze,
+  getFichasMedicamento,
+  getUnidadesPorCajaOnze,
+} from '@/lib/legacy-db/onze-medicamentos';
+import { cajasEquivalentes } from '@/lib/inventario/diferencia-valorizada';
 import { macroDesdePadron, padronParaProducto } from '@/lib/vencimientos-drogueria-lab';
+import { macroDesdeCategoriaStock } from '@/lib/inventario/generar-base/padron';
 import { NextResponse } from 'next/server';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 
 const DETALLE_SELECT_AUDITORIA =
-  'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, stock_sistema, stock_sist_cajas, stock_sist_unidades, diferencia, estado, auditado, ajustado, con_diferencias, fecha_registro';
+  'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, stock_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, diferencia, estado, auditado, ajustado, con_diferencias, fecha_registro';
 
 const LIMITE_AUDITORIA_PSICO = 30;
 const LIMITE_AUDITORIA_OTRAS = 50;
+
+/** Una diferencia ajustada hace más de esto sin auditar se da por vencida (sale de la cola). */
+const DIAS_VENCIMIENTO_AUDITORIA = 90;
+/** Diferencias de menos de este valor (cajas × costo) no se auditan. Los psicotrópicos, siempre. */
+const VALOR_MINIMO_AUDITORIA = 5000;
 const CHUNK_DETALLES = 1000;
 
 function clavesProductoId(id: string | number | null | undefined): string[] {
@@ -49,12 +60,20 @@ function esPsicotropicoProducto(productoId: string, psicotropicosIds: Set<string
   return clavesProductoId(productoId).some((k) => psicotropicosIds.has(k));
 }
 
-/** Psicotrópico por medicamento; si no, padrón; si no, FARMA. */
+/**
+ * Categoría del producto en la auditoría: la misma que en la base de inventario
+ * (`categoriastock` del padrón). Si no tiene una categoría de stock reconocida: psicotrópico
+ * si el ERP lo marca controlado; si no, `cat_macro` del padrón; si no, FARMA.
+ */
 function macroProductoAuditoria(
   productoId: string,
   padron: Awaited<ReturnType<typeof getPadronPorProductos>>,
   psicotropicosIds: Set<string>
 ): CategoriaMacro {
+  const porStock = macroDesdeCategoriaStock(padronParaProducto(padron, productoId)?.categoriastock);
+  if (porStock === 'Farma') return 'FARMA';
+  if (porStock === 'Bienestar') return 'BIENESTAR';
+  if (porStock === 'Psicotropicos') return 'PSICOTROPICOS';
   if (esPsicotropicoProducto(productoId, psicotropicosIds)) return 'PSICOTROPICOS';
   const desdePadron = macroDesdePadron(padronParaProducto(padron, productoId)?.cat_macro);
   if (desdePadron) return desdePadron;
@@ -136,7 +155,10 @@ async function cargarDetallesCerradosParaAuditoria(
   return acumulado;
 }
 
-/** Controles cerrados de sucursal (no auditoría ni integral) con diferencias ya ajustadas. */
+/**
+ * Controles cerrados de sucursal (no auditoría ni integral) con diferencias ya ajustadas.
+ * El inventario por laboratorio tampoco: lo hace auditoría, sus diferencias no se reauditan.
+ */
 function esControlOrigenParaAuditar(control: {
   tipo?: string | null;
   origen?: string | null;
@@ -146,6 +168,7 @@ function esControlOrigenParaAuditar(control: {
     'auditoria',
     'auditoria_integral',
     'ocasional_auditoria',
+    'laboratorio',
   ];
   return !excluidos.includes(tipo);
 }
@@ -161,6 +184,8 @@ type DetalleConDiferencia = {
   stock_sistema: number | null;
   stock_sist_cajas: number | null;
   stock_sist_unidades: number | null;
+  stock_real_cajas?: number | null;
+  stock_real_unidades?: number | null;
   diferencia?: number | null;
   estado?: string | null;
   auditado?: number | null;
@@ -320,52 +345,43 @@ export async function POST(request: Request) {
       }
 
       if (detallesConDif.length > 0) {
-        // Última diferencia (por fecha_registro) todavía pendiente (con_diferencias=1 y sin
-        // ajustar) por producto. Si existe una más nueva que la línea "ajustado_sucursal" que
-        // habilitaría la auditoría, significa que la sucursal ya tiene ese producto en danza
-        // sin terminar de resolver: no corresponde traerlo a auditar todavía (traería un
-        // producto que en los hechos la sucursal aún no ajustó).
-        const ultimaPendienteMsPorProducto = new Map<string, number>();
-        // Si alguna línea de origen ya fue enviada a auditoría, no reabrir el
-        // producto por otra diferencia duplicada (exportada o descartada).
-        const productosYaAuditados = new Set<string>();
+        // «El último conteo manda»: por producto se mira su conteo más reciente en los controles
+        // de sucursal. Solo se audita si ese último conteo es una diferencia ya ajustada y sin
+        // auditar. Si después se volvió a contar y dio bien, el stock ya quedó confirmado; si dio
+        // otra diferencia, la vieja quedó superada (y la nueva entra cuando se ajuste).
+        // Las líneas descartadas al quitar repetidos no cuentan como conteo.
+        const ultimoConteoPorProducto = new Map<string, DetalleConDiferencia>();
+        // Diferencias ajustadas por producto en la ventana: los que reinciden van primero.
+        const repeticionesPorProducto = new Map<string, number>();
+        const corteVencimientoMs = Date.now() - DIAS_VENCIMIENTO_AUDITORIA * 86_400_000;
         for (const d of detallesConDif) {
           const productoId = idProductoCanonico(d.producto_id_sistema);
           if (!productoId) continue;
-          if (Number(d.auditado ?? 0) === 1) {
-            productosYaAuditados.add(productoId);
+          if (normalizarEstadoDetalle(d.estado) === 'descartado') continue;
+          const contado =
+            d.stock_real_cajas != null ||
+            d.stock_real_unidades != null ||
+            normalizarEstadoDetalle(d.estado) === 'ajustado_sucursal';
+          if (!contado) continue;
+          const actual = ultimoConteoPorProducto.get(productoId);
+          if (!actual || fechaDetalleMs(d) > fechaDetalleMs(actual)) {
+            ultimoConteoPorProducto.set(productoId, d);
           }
-          const pendiente = Number(d.con_diferencias ?? 0) === 1 && Number(d.ajustado ?? 0) !== 1;
-          if (!pendiente) continue;
-          const ms = fechaDetalleMs(d);
-          if (ms <= 0) continue;
-          const actual = ultimaPendienteMsPorProducto.get(productoId) ?? -Infinity;
-          if (ms > actual) ultimaPendienteMsPorProducto.set(productoId, ms);
+          if (
+            normalizarEstadoDetalle(d.estado) === 'ajustado_sucursal' &&
+            Number(d.con_diferencias ?? 0) === 1 &&
+            fechaDetalleMs(d) >= corteVencimientoMs
+          ) {
+            repeticionesPorProducto.set(productoId, (repeticionesPorProducto.get(productoId) ?? 0) + 1);
+          }
         }
 
-        // Una sola línea por producto: la ajustada más reciente (la que queda
-        // después de "quitar repetidos"; las viejas van como descartado).
         const porProducto = new Map<string, DetalleConDiferencia>();
-        for (const detalle of detallesConDif) {
-          if (!detalleElegibleParaAuditoria(detalle)) continue;
-
-          const productoId = idProductoCanonico(detalle.producto_id_sistema);
-          if (!productoId || productosYaAuditados.has(productoId)) continue;
-
-          const msCandidata = fechaDetalleMs(detalle);
-          const msPendienteMasNueva = ultimaPendienteMsPorProducto.get(productoId);
-          if (
-            msPendienteMasNueva != null &&
-            msCandidata > 0 &&
-            msPendienteMasNueva > msCandidata
-          ) {
-            continue;
-          }
-
-          const actual = porProducto.get(productoId);
-          if (!actual || msCandidata > fechaDetalleMs(actual)) {
-            porProducto.set(productoId, detalle);
-          }
+        for (const [productoId, ultimo] of ultimoConteoPorProducto) {
+          if (!detalleElegibleParaAuditoria(ultimo)) continue;
+          // Vencida: más de 90 días ajustada y sin auditar. El próximo conteo trimestral la revisa.
+          if (fechaDetalleMs(ultimo) < corteVencimientoMs) continue;
+          porProducto.set(productoId, ultimo);
         }
 
         const productosUnicos = Array.from(porProducto.values());
@@ -455,7 +471,9 @@ export async function POST(request: Request) {
             clavesProductoId(productoId)
               .map((k) => subrubroPorCodplex.get(k))
               .find((v) => v != null) ?? null;
+          // Bienestar se recorre por categoría de stock (MAQUILLAJE, FRAGANCIAS…), como la base.
           const categoriaBienestar =
+            String(padron?.categoriastock ?? '').trim() ||
             String(padron?.categoria ?? '').trim() ||
             (idSubrubro != null ? categoriaPorSubrubro.get(idSubrubro) ?? '' : '');
           return {
@@ -484,28 +502,66 @@ export async function POST(request: Request) {
           return compararNombrePresentacion(a, b);
         };
 
-        // FARMA / PSICO: laboratorio → nombre+presentación
-        // BIENESTAR: categoría → laboratorio → nombre+presentación
-        const enriquecidosCategoria = enriquecidos
+        const candidatos = enriquecidos
           .filter((x) => x.macro === categoriaMacro)
           .filter((x) => {
             if (idsExcluidos.size === 0) return true;
             const claves = clavesProductoId(x.detalle.producto_id_sistema);
             return !claves.some((k) => idsExcluidos.has(k));
-          })
-          .sort((a, b) => {
-            if (categoriaMacro === 'BIENESTAR') {
-              const catCmp = a.categoriaBienestar.localeCompare(b.categoriaBienestar, 'es');
-              if (catCmp !== 0) return catCmp;
-              return compararLabLuegoNombre(a, b);
-            }
-            return compararLabLuegoNombre(a, b);
           });
+
+        // Valor de cada diferencia (cajas equivalentes × costo del ERP), para el mínimo y la
+        // prioridad. Una sola persona no llega a auditar todo: lo que queda afuera tiene que ser
+        // siempre lo menos importante.
+        const idsCandidatos = Array.from(
+          new Set(candidatos.map((x) => idProductoCanonico(x.detalle.producto_id_sistema)).filter(Boolean))
+        );
+        const [{ costos }, unidadesPorCaja] = await Promise.all([
+          getCostosMedicamentosOnze(idsCandidatos),
+          getUnidadesPorCajaOnze(idsCandidatos),
+        ]);
+        const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+        const conValor = candidatos.map((x) => {
+          const d = x.detalle;
+          const pid = idProductoCanonico(d.producto_id_sistema);
+          const diferencia = cajasEquivalentes(
+            num(d.stock_real_cajas) - num(d.stock_sist_cajas),
+            num(d.stock_real_unidades) - num(d.stock_sist_unidades),
+            unidadesPorCaja.get(pid)
+          );
+          return {
+            ...x,
+            valor: Math.abs(diferencia) * (costos.get(pid) ?? 0),
+            repeticiones: repeticionesPorProducto.get(pid) ?? 1,
+            ms: fechaDetalleMs(d),
+          };
+        });
+
+        // Los psicotrópicos se auditan siempre; el resto, desde $5.000 de diferencia.
+        const auditables = conValor.filter(
+          (x) => x.macro === 'PSICOTROPICOS' || x.valor >= VALOR_MINIMO_AUDITORIA
+        );
+        // Prioridad: valor de la diferencia, con más peso a los que reinciden; a igual
+        // prioridad, la más reciente.
+        const prioridad = (x: (typeof auditables)[number]) =>
+          x.valor * (1 + 0.5 * Math.max(0, x.repeticiones - 1));
+        auditables.sort((a, b) => prioridad(b) - prioridad(a) || b.ms - a.ms);
 
         const limite =
           categoriaMacro === 'PSICOTROPICOS' ? LIMITE_AUDITORIA_PSICO : LIMITE_AUDITORIA_OTRAS;
+        // Lo elegido se ordena para el recorrido en góndola:
+        // FARMA / PSICO: laboratorio → nombre+presentación
+        // BIENESTAR: categoría de stock → laboratorio → nombre+presentación
+        const enriquecidosCategoria = auditables.slice(0, limite).sort((a, b) => {
+          if (categoriaMacro === 'BIENESTAR') {
+            const catCmp = a.categoriaBienestar.localeCompare(b.categoriaBienestar, 'es');
+            if (catCmp !== 0) return catCmp;
+            return compararLabLuegoNombre(a, b);
+          }
+          return compararLabLuegoNombre(a, b);
+        });
         // Mantener el orden de armado al insertar (no reordenar por fecha).
-        const seleccionados = enriquecidosCategoria.slice(0, limite).map((x) => x.detalle);
+        const seleccionados = enriquecidosCategoria.map((x) => x.detalle);
 
         // Para auditoría no precargamos stock en el listado.
         // El stock se obtiene en tiempo real cuando se abre la card del producto.
@@ -567,7 +623,7 @@ export async function POST(request: Request) {
         error:
           idsExcluidos.size > 0
             ? `No hay más productos pendientes para auditar en ${categoriaMacro} (los disponibles ya están en auditorías abiertas o ya fueron auditados).`
-            : `No hay productos con diferencias ya ajustadas en sucursal para auditar en ${categoriaMacro}`,
+            : `No hay productos con diferencias ya ajustadas en sucursal para auditar en ${categoriaMacro} (se excluyen las que tienen más de ${DIAS_VENCIMIENTO_AUDITORIA} días, las de menos de $${VALOR_MINIMO_AUDITORIA.toLocaleString('es-AR')} salvo psicotrópicos y las que se volvieron a contar después)`,
       },
       { status: 400 }
     );

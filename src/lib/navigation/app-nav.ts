@@ -7,6 +7,7 @@ import {
   Gauge,
   ClipboardPlus,
   ClipboardList,
+  CircleMinus,
   Search,
   TrendingDown,
   CalendarPlus,
@@ -21,9 +22,13 @@ import {
   BarChart3,
   Pill,
   Shield,
+  FileText,
   FileUp,
   Table2,
   RotateCcw,
+  FlaskConical,
+  Activity,
+  Mail,
 } from 'lucide-react';
 import type { RolOperador } from '@/lib/auth/roles';
 import { isSuperAdminRole } from '@/lib/auth/roles';
@@ -74,6 +79,13 @@ export const APP_NAV_SECTIONS: AppNavSection[] = [
         permission: 'kpis.mensuales',
       },
       {
+        id: 'estado',
+        label: 'Estado',
+        href: '/estado',
+        icon: Activity,
+        permission: 'estado.sucursal',
+      },
+      {
         id: 'stock-psicotropicos',
         label: 'Psicotrópicos en stock',
         href: '/stock/psicotropicos',
@@ -110,6 +122,14 @@ export const APP_NAV_SECTIONS: AppNavSection[] = [
         disabledInMaintenance: true,
       },
       {
+        id: 'inventario-stock-negativo',
+        label: 'Inventario stock negativo',
+        href: '/inventario/stock-negativo',
+        icon: CircleMinus,
+        permission: 'inventario.stock_negativo',
+        disabledInMaintenance: true,
+      },
+      {
         id: 'inventario-auditoria',
         label: 'Auditoría de stock',
         href: '/inventario/auditoria',
@@ -122,6 +142,21 @@ export const APP_NAV_SECTIONS: AppNavSection[] = [
         href: '/inventario/auditoria-sorpresa',
         icon: FileUp,
         permission: 'inventario.auditoria',
+      },
+      {
+        id: 'generar-informe',
+        label: 'Generar informe',
+        href: '/generar-informe',
+        icon: FileText,
+        permission: 'inventario.informe_auditoria',
+      },
+      {
+        id: 'inventario-laboratorio',
+        label: 'Inventario por laboratorio',
+        href: '/inventario/laboratorio',
+        icon: FlaskConical,
+        permission: 'inventario.laboratorio',
+        disabledInMaintenance: true,
       },
       {
         id: 'inventario-diferencias-auditoria',
@@ -225,6 +260,13 @@ export const APP_NAV_SECTIONS: AppNavSection[] = [
         href: '/admin/vueltas-psicos',
         icon: RotateCcw,
         permission: 'admin.resumen_trimestral',
+      },
+      {
+        id: 'correos-sucursales',
+        label: 'Correos de sucursales',
+        href: '/admin/correos-sucursales',
+        icon: Mail,
+        permission: 'admin.correos_sucursales',
       },
       {
         id: 'informe-mensual',
@@ -342,6 +384,7 @@ const INVENTARIO_NAV_PREFIXES = [
   '/inventario/ocasional',
   '/inventario/auditoria',
   '/inventario/auditoria-sorpresa',
+  '/inventario/laboratorio',
   '/inventario/diferencias-resumen',
   '/inventario/diferencias-auditoria',
   '/inventario/diferencias-consolidado',

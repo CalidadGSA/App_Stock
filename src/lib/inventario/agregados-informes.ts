@@ -11,6 +11,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { rangoFechasArgentinaIso } from '@/lib/utils';
+import { productosExcluidosDeMetricasDiferencias } from '@/lib/inventario/exclusion-metricas-diferencias';
 import {
   calcularProgresoPsicotropicos,
   VUELTAS_PSICOS_DEFAULT,
@@ -29,8 +30,10 @@ function faltaLaFuncion(mensaje: string): boolean {
 }
 
 /**
- * Productos distintos con diferencia por sucursal en el período.
+ * Productos distintos con diferencia por sucursal en el período, sin los productos baratos.
  * `auditoria=false` son los controles de sucursal, que es lo que muestran los informes.
+ * Sin la migración 037 la función no acepta la exclusión: devuelve `null` y el llamador usa
+ * el camino viejo, que también excluye.
  */
 export async function cargarProductosConDiferenciaPorSucursal(
   admin: SupabaseClient,
@@ -39,11 +42,13 @@ export async function cargarProductosConDiferenciaPorSucursal(
   auditoria = false
 ): Promise<Map<number, number> | null> {
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(fechaInicio, fechaFin);
+  const excluidos = await productosExcluidosDeMetricasDiferencias();
 
   const { data, error } = await admin.rpc('admin_productos_con_diferencia_por_sucursal', {
     p_desde: desdeIso,
     p_hasta: hastaIso,
     p_auditoria: auditoria,
+    p_excluir_productos: [...excluidos],
   });
 
   if (error) {

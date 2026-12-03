@@ -46,6 +46,7 @@ import {
 } from '@/lib/vencimientos/observacion-devolucion';
 import { useAppNotify } from '@/components/notifications/AppNotificationProvider';
 import { isSuperAdminRole, type RolOperador } from '@/lib/auth/roles';
+import { formatearCantidadVencimiento } from '@/lib/vencimientos/cantidad-vencimiento';
 
 interface VencidoItem {
   id: string;
@@ -58,6 +59,8 @@ interface VencidoItem {
   fecha_vencimiento: string;
   fecha_registro: string | null;
   cantidad: number;
+  /** Unidades sueltas (fraccionables). */
+  cantidad_unidades?: number | null;
   categoria_macro: 'FARMA' | 'BIENESTAR' | 'PSICOTROPICOS' | null;
   accion_observacion: string | null;
   cantidad_vendida_acumulada: number;
@@ -464,7 +467,7 @@ export default function VencidosPage() {
         <CardContent className={DATATABLE_CARD_BODY_CLASS}>
           <EncabezadoImpresionListadoVencimientos
             titulo="Productos para devolver"
-            detalle="BIENESTAR: &lt;10 días para vencer · FARMA/PSICO: mes anterior al vencimiento (&lt;40 días en ese mes)"
+            detalle="Según la categoría de stock del padrón: BIENESTAR 10 días antes de vencer · FARMA y PSICOTRÓPICOS 40 días antes"
             cantidadRegistros={total}
           />
           <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -631,7 +634,7 @@ export default function VencidosPage() {
                           {r.cantidad_cargada_original.toFixed(0)}
                         </td>
                         <td className={`${DATATABLE_TD} text-right text-xs tabular-nums text-gray-800 dark:text-gray-200`}>
-                          {Number(r.cantidad ?? 0).toFixed(0)}
+                          {formatearCantidadVencimiento(r.cantidad, r.cantidad_unidades)}
                         </td>
                         <td className={`${DATATABLE_TD} text-right text-xs tabular-nums text-gray-800 dark:text-gray-200`}>
                           {r.cantidad_vendida_acumulada.toFixed(0)}

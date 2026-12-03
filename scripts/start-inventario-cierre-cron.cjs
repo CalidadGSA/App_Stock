@@ -57,7 +57,7 @@ function runCierreJob() {
 }
 
 global.__inventarioCierreCronStarted = true;
-const horas = parseInt(process.env.INVENTARIO_CIERRE_HORAS || '168', 10);
+const horas = parseInt(process.env.INVENTARIO_CIERRE_HORAS || '72', 10);
 
 console.log(
   `🕒 Cron cierre inventarios: "${expr}" (zona: ${TZ}) · > ${horas}h abiertos | PID ${process.pid}`

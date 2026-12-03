@@ -10,7 +10,10 @@ interface VencimientoDetalleBody {
   presentacion?: string;
   laboratorio?: string;
   fecha_vencimiento: string;
+  /** Cajas. */
   cantidad: number;
+  /** Unidades sueltas (productos fraccionables). */
+  cantidad_unidades?: number;
 }
 
 function normalizarFechaVencimiento(fechaInput: string): string | null {
@@ -65,9 +68,21 @@ export async function POST(
       { status: 400 }
     );
   }
-  const cantidad = Number(body.cantidad);
-  if (!Number.isFinite(cantidad) || cantidad <= 0) {
-    return NextResponse.json({ error: 'cantidad debe ser mayor a 0' }, { status: 400 });
+  const cantidad = Number(body.cantidad ?? 0);
+  const cantidadUnidades = Number(body.cantidad_unidades ?? 0);
+  if (
+    !Number.isInteger(cantidad) ||
+    !Number.isInteger(cantidadUnidades) ||
+    cantidad < 0 ||
+    cantidadUnidades < 0
+  ) {
+    return NextResponse.json(
+      { error: 'Las cajas y las unidades tienen que ser números enteros, sin negativos' },
+      { status: 400 }
+    );
+  }
+  if (cantidad === 0 && cantidadUnidades === 0) {
+    return NextResponse.json({ error: 'Cargá al menos una caja o una unidad' }, { status: 400 });
   }
   const fechaVencimientoNormalizada = normalizarFechaVencimiento(body.fecha_vencimiento);
   if (!fechaVencimientoNormalizada) {
@@ -85,6 +100,8 @@ export async function POST(
       laboratorio: body.laboratorio ?? null,
       fecha_vencimiento: fechaVencimientoNormalizada,
       cantidad,
+      // Solo si hay unidades: así la carga en cajas sigue andando sin la migración 038.
+      ...(cantidadUnidades > 0 ? { cantidad_unidades: cantidadUnidades } : {}),
     })
     .select()
     .single();

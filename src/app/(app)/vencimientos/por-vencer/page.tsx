@@ -64,6 +64,8 @@ import {
   DATATABLE_STICKY_THEAD,
 } from '@/components/list/datatable-classes';
 import { tamPaginaToPageSizeParam } from '@/lib/api/pagination';
+import { formatearCantidadVencimiento } from '@/lib/vencimientos/cantidad-vencimiento';
+import { cargarDrogasProductos } from '@/lib/productos/drogas-client';
 
 type SortKeyPorVencer =
   | 'producto'
@@ -171,7 +173,11 @@ interface PorVencerItem {
   laboratorio: string | null;
   fecha_vencimiento: string;
   fecha_registro?: string;
+  /** Operador que cargó la línea. */
+  cargado_por?: string | null;
   cantidad: number;
+  /** Unidades sueltas (fraccionables). */
+  cantidad_unidades?: number | null;
   cantidad_vendida_acumulada?: number;
   cantidad_original?: number;
   cantidad_vendida_auto?: number;
@@ -584,9 +590,11 @@ export default function PorVencerPage() {
     setError('');
     try {
       const exportItems = await fetchTodosFiltrados();
+      const drogas = await cargarDrogasProductos(exportItems.map((r) => r.producto_id_sistema));
       const headers = [
         'Producto',
         'Presentacion',
+        'Droga',
         'Laboratorio',
         'Codigo barras',
         'Cat. padron',
@@ -594,7 +602,8 @@ export default function PorVencerPage() {
         'Carga',
         'Vencimiento',
         'Dias',
-        'Restante',
+        'Restante (cajas)',
+        'Unidades',
         'Vendido',
         'Monto',
         'Descuento',
@@ -604,6 +613,7 @@ export default function PorVencerPage() {
         return [
           r.descripcion,
           r.presentacion ?? '',
+          drogas[String(r.producto_id_sistema ?? '').trim()] ?? '',
           r.laboratorio ?? '',
           r.codigo_barras,
           r.cat_macro ?? '',
@@ -612,6 +622,7 @@ export default function PorVencerPage() {
           formatDate(r.fecha_vencimiento),
           dias,
           Number(r.cantidad ?? 0).toFixed(0),
+          Number(r.cantidad_unidades ?? 0).toFixed(0),
           Number(r.cantidad_vendida_acumulada ?? r.vendido ?? 0).toFixed(0),
           r.monto != null ? Number(r.monto).toFixed(2) : '',
           typeof r.descuento_aplicado === 'number' ? `-${Math.abs(r.descuento_aplicado)}%` : '',
@@ -691,8 +702,37 @@ export default function PorVencerPage() {
     void cargarRol();
   }, []);
 
-  async function eliminarRegistro(id: string, cantidadDisponible: number) {
+  async function eliminarRegistro(id: string, cantidadDisponible: number, unidadesSueltas = 0) {
     const max = Math.max(0, Math.floor(Number(cantidadDisponible) || 0));
+    const unidades = Math.max(0, Math.floor(Number(unidadesSueltas) || 0));
+    // Solo quedan unidades sueltas: se venden todas juntas (no se cuentan de a una).
+    if (max <= 0 && unidades > 0) {
+      const ok = await notify.confirm({
+        title: 'Marcar como vendido',
+        message: `A esta línea solo le quedan ${unidades} unidades sueltas. ¿Marcarlas como vendidas?`,
+        confirmLabel: 'Marcar vendido',
+        cancelLabel: 'Cancelar',
+      });
+      if (!ok) return;
+      setError('');
+      try {
+        const res = await fetch(`/api/vencimientos/por-vencer?${new URLSearchParams({ id })}`, {
+          method: 'DELETE',
+        });
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          setError(json.error ?? 'Error al marcar como vendido');
+          return;
+        }
+        invalidarCachePorVencer();
+        setItems((prev) =>
+          prev.map((x) => (x.id === id ? { ...x, cantidad: 0, cantidad_unidades: 0, vendido: 1 } : x))
+        );
+      } catch {
+        setError('Error al marcar como vendido');
+      }
+      return;
+    }
     if (max <= 0) {
       setError('El registro no tiene cantidad disponible para marcar como vendido.');
       return;
@@ -732,7 +772,8 @@ export default function PorVencerPage() {
             ? {
                 ...x,
                 cantidad: restante,
-                vendido: restante <= 0 ? 1 : Number(x.vendido) || 0,
+                // Con unidades sueltas la línea sigue abierta aunque se vendan todas las cajas.
+                vendido: restante <= 0 && unidades <= 0 ? 1 : Number(x.vendido) || 0,
                 cantidad_vendida_acumulada:
                   (Number(x.cantidad_vendida_acumulada) || 0) + cantidad,
               }
@@ -1045,7 +1086,7 @@ export default function PorVencerPage() {
                   }
                   guardandoObsId={guardandoObsId}
                   onGuardarObs={(item) => void guardarObservacion(item)}
-                  onVendido={(id, cant) => void eliminarRegistro(id, cant)}
+                  onVendido={(id, cant, unidades) => void eliminarRegistro(id, cant, unidades)}
                   onReducirCarga={(id, cant) => void reducirCarga(id, cant)}
                   onArreglarVendido={(id, rest, vend) =>
                     void arreglarCantidadVendida(id, rest, vend)
@@ -1090,7 +1131,7 @@ export default function PorVencerPage() {
                       const color = colorVencimiento(dias);
                       const vendHist = Number(r.cantidad_vendida_acumulada) || 0;
                       const rest = Number(r.cantidad) || 0;
-                      const liquidado = rest <= 0;
+                      const liquidado = rest <= 0 && !(Number(r.cantidad_unidades) > 0);
                       return (
                         <tr
                           key={r.id}
@@ -1118,6 +1159,11 @@ export default function PorVencerPage() {
                           </td>
                           <td className="hidden px-3 py-2 align-top text-xs whitespace-nowrap text-gray-700 xl:table-cell dark:text-gray-300">
                             {formatDateTime(r.fecha_registro)}
+                            {r.cargado_por ? (
+                              <span className="block whitespace-normal text-[10px] leading-tight text-gray-500 dark:text-gray-400">
+                                {r.cargado_por}
+                              </span>
+                            ) : null}
                           </td>
                           <td className="px-3 py-2 align-top text-xs">
                             <div className="flex flex-col gap-0.5">
@@ -1131,11 +1177,12 @@ export default function PorVencerPage() {
                               />
                               <span className="text-[10px] text-gray-500 xl:hidden">
                                 Carga: {formatDateTime(r.fecha_registro)}
+                                {r.cargado_por ? ` · ${r.cargado_por}` : ''}
                               </span>
                             </div>
                           </td>
                           <td className="px-4 py-2 align-top text-right text-xs text-gray-800 dark:text-gray-200">
-                            {Number(r.cantidad ?? 0).toFixed(0)}
+                            {formatearCantidadVencimiento(r.cantidad, r.cantidad_unidades)}
                           </td>
                           <td className="px-4 py-2 align-top text-right text-xs text-gray-800 dark:text-gray-200">
                             {vendHist.toFixed(0)}
@@ -1178,7 +1225,9 @@ export default function PorVencerPage() {
                                 size="sm"
                                 variant="outline"
                                 disabled={liquidado}
-                                onClick={() => void eliminarRegistro(r.id, Number(r.cantidad ?? 0))}
+                                onClick={() =>
+                                  void eliminarRegistro(r.id, Number(r.cantidad ?? 0), Number(r.cantidad_unidades ?? 0))
+                                }
                               >
                                 Vendido
                               </Button>
@@ -1318,7 +1367,7 @@ export default function PorVencerPage() {
                               const col = colorVencimiento(d);
                               const vh = Number(r.cantidad_vendida_acumulada) || 0;
                               const rest = Number(r.cantidad) || 0;
-                              const liq = rest <= 0;
+                              const liq = rest <= 0 && !(Number(r.cantidad_unidades) > 0);
                               return (
                                 <tr
                                   key={r.id}
@@ -1332,6 +1381,11 @@ export default function PorVencerPage() {
                                   </td>
                                   <td className="hidden px-3 py-2 align-top text-xs whitespace-nowrap text-gray-600 xl:table-cell dark:text-gray-400">
                                     {r.fecha_registro ? formatDateTime(r.fecha_registro) : '—'}
+                                    {r.cargado_por ? (
+                                      <span className="block whitespace-normal text-[10px] leading-tight text-gray-500 dark:text-gray-400">
+                                        {r.cargado_por}
+                                      </span>
+                                    ) : null}
                                   </td>
                                   <td className="px-3 py-2 align-top text-xs">
                                     <span className={`inline-flex w-fit rounded-full border px-2 py-0.5 text-[11px] font-medium ${col}`}>
@@ -1378,7 +1432,9 @@ export default function PorVencerPage() {
                                         size="sm"
                                         variant="outline"
                                         disabled={liq}
-                                        onClick={() => void eliminarRegistro(r.id, Number(r.cantidad ?? 0))}
+                                        onClick={() =>
+                                  void eliminarRegistro(r.id, Number(r.cantidad ?? 0), Number(r.cantidad_unidades ?? 0))
+                                }
                                       >
                                         Vendido
                                       </Button>

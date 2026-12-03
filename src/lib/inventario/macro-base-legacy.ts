@@ -6,8 +6,9 @@
  * cada inventario, filtrando los productos contra `proveedormarrone` (ver
  * `filtrarIdsSinConflictoMacroPadron`), a costa de una consulta al padrón por apertura.
  *
- * Desde Q42026 la base ya se genera clasificada por `proveedormarrone`, así que ese filtro
- * sobra. Pero las bases anteriores siguen necesitándolo mientras se usen.
+ * Desde Q42026 la base ya se genera clasificada (primero por `proveedormarrone` y, desde que
+ * existe, por `categoriastock`), así que ese filtro sobra. Pero las bases anteriores siguen
+ * necesitándolo mientras se usen.
  *
  * **Cuando no quede ningún trimestre anterior a `PRIMER_TRIMESTRE_MACRO_POR_PROVEEDOR` en uso,
  * se puede borrar este módulo, el filtro y sus llamadas.**

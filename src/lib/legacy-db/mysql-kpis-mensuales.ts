@@ -227,11 +227,63 @@ export interface ValesMes {
   vales: number;
   lineas: number;
   unidades: number;
-  /** Vales que todavía tienen alguna línea sin entregar. */
+  /**
+   * Estado de cada vale (suman `vales`): pendiente si le queda algún producto sin entregar,
+   * cancelado si se cancelaron todos, entregado si no queda nada pendiente y se entregó algo.
+   */
   vales_pendientes: number;
+  vales_entregados: number;
+  vales_cancelados: number;
+  /** Lo mismo por producto (línea del vale): suman `lineas`. */
   lineas_entregadas: number;
   lineas_pendientes: number;
   lineas_canceladas: number;
+}
+
+/**
+ * SELECT de vales agrupados por `clave` (sucursal, mes o nada). Primero agrupa por vale para
+ * poder darle un estado a cada uno; un vale puede tener varios productos en distinto estado.
+ */
+function sqlValesAgrupados(clave: { externa: string; interna: string } | null, where: string): string {
+  const selectClave = clave ? `${clave.interna} AS clave, ` : '';
+  const groupInterno = clave ? `${clave.interna}, ` : '';
+  return `SELECT
+       ${clave ? 'clave AS ' + clave.externa + ',' : ''}
+       COUNT(*) AS vales,
+       SUM(lineas) AS lineas,
+       SUM(unidades) AS unidades,
+       SUM(p > 0) AS vales_pendientes,
+       SUM(p = 0 AND e > 0) AS vales_entregados,
+       SUM(p = 0 AND e = 0) AS vales_cancelados,
+       SUM(e) AS lineas_entregadas,
+       SUM(p) AS lineas_pendientes,
+       SUM(c) AS lineas_canceladas
+     FROM (
+       SELECT ${selectClave}IDComprobante,
+              COUNT(*) AS lineas,
+              SUM(Cantidad) AS unidades,
+              SUM(Estado = 'E') AS e,
+              SUM(Estado = 'P') AS p,
+              SUM(Estado = 'C') AS c
+       FROM factlineasptesentrega
+       WHERE ${where}
+       GROUP BY ${groupInterno}IDComprobante
+     ) v
+     ${clave ? 'GROUP BY clave' : ''}`;
+}
+
+function filaAValesMes(r: Record<string, unknown>): ValesMes {
+  return {
+    vales: num(r.vales),
+    lineas: num(r.lineas),
+    unidades: num(r.unidades),
+    vales_pendientes: num(r.vales_pendientes),
+    vales_entregados: num(r.vales_entregados),
+    vales_cancelados: num(r.vales_cancelados),
+    lineas_entregadas: num(r.lineas_entregadas),
+    lineas_pendientes: num(r.lineas_pendientes),
+    lineas_canceladas: num(r.lineas_canceladas),
+  };
 }
 
 /**
@@ -251,32 +303,11 @@ export async function queryValesMes(
   if (!p.ok) return p;
   try {
     const q = p.data.query(
-      `SELECT
-         COUNT(DISTINCT IDComprobante) AS vales,
-         COUNT(*) AS lineas,
-         SUM(Cantidad) AS unidades,
-         COUNT(DISTINCT CASE WHEN Estado = 'P' THEN IDComprobante END) AS vales_pendientes,
-         SUM(Estado = 'E') AS lineas_entregadas,
-         SUM(Estado = 'P') AS lineas_pendientes,
-         SUM(Estado = 'C') AS lineas_canceladas
-       FROM factlineasptesentrega
-       WHERE SucOrigen = ? AND FechaHoraFactura >= ? AND FechaHoraFactura < ?`,
+      sqlValesAgrupados(null, 'SucOrigen = ? AND FechaHoraFactura >= ? AND FechaHoraFactura < ?'),
       [sucursalId, desdeYmd, hastaExclusivoYmd]
     ) as Promise<[Array<Record<string, unknown>>, unknown]>;
     const [rows] = await conTimeout(q, timeoutMs(), 'Onze vales del mes');
-    const r = rows[0] ?? {};
-    return {
-      ok: true,
-      data: {
-        vales: num(r.vales),
-        lineas: num(r.lineas),
-        unidades: num(r.unidades),
-        vales_pendientes: num(r.vales_pendientes),
-        lineas_entregadas: num(r.lineas_entregadas),
-        lineas_pendientes: num(r.lineas_pendientes),
-        lineas_canceladas: num(r.lineas_canceladas),
-      },
-    };
+    return { ok: true, data: filaAValesMes(rows[0] ?? {}) };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
@@ -296,33 +327,17 @@ export async function queryValesPorSucursal(
   if (sucursalIds.length === 0) return { ok: true, data: new Map() };
   try {
     const q = p.data.query(
-      `SELECT
-         SucOrigen AS sucursal_id,
-         COUNT(DISTINCT IDComprobante) AS vales,
-         COUNT(*) AS lineas,
-         SUM(Cantidad) AS unidades,
-         COUNT(DISTINCT CASE WHEN Estado = 'P' THEN IDComprobante END) AS vales_pendientes,
-         SUM(Estado = 'E') AS lineas_entregadas,
-         SUM(Estado = 'P') AS lineas_pendientes,
-         SUM(Estado = 'C') AS lineas_canceladas
-       FROM factlineasptesentrega
-       WHERE SucOrigen IN (?) AND FechaHoraFactura >= ? AND FechaHoraFactura < ?
-       GROUP BY SucOrigen`,
+      sqlValesAgrupados(
+        { externa: 'sucursal_id', interna: 'SucOrigen' },
+        'SucOrigen IN (?) AND FechaHoraFactura >= ? AND FechaHoraFactura < ?'
+      ),
       [sucursalIds, desdeYmd, hastaExclusivoYmd]
     ) as Promise<[Array<Record<string, unknown>>, unknown]>;
     const [rows] = await conTimeout(q, timeoutMs(), 'Onze vales por sucursal');
 
     const out = new Map<number, ValesMes>();
     for (const r of rows) {
-      out.set(num(r.sucursal_id), {
-        vales: num(r.vales),
-        lineas: num(r.lineas),
-        unidades: num(r.unidades),
-        vales_pendientes: num(r.vales_pendientes),
-        lineas_entregadas: num(r.lineas_entregadas),
-        lineas_pendientes: num(r.lineas_pendientes),
-        lineas_canceladas: num(r.lineas_canceladas),
-      });
+      out.set(num(r.sucursal_id), filaAValesMes(r));
     }
     return { ok: true, data: out };
   } catch (e) {
@@ -335,6 +350,8 @@ export const VALES_VACIO: ValesMes = {
   lineas: 0,
   unidades: 0,
   vales_pendientes: 0,
+  vales_entregados: 0,
+  vales_cancelados: 0,
   lineas_entregadas: 0,
   lineas_pendientes: 0,
   lineas_canceladas: 0,
@@ -354,33 +371,17 @@ export async function queryValesPorMes(
   if (sucursalIds.length === 0) return { ok: true, data: new Map() };
   try {
     const q = p.data.query(
-      `SELECT
-         DATE_FORMAT(FechaHoraFactura, '%Y-%m') AS ym,
-         COUNT(DISTINCT IDComprobante) AS vales,
-         COUNT(*) AS lineas,
-         SUM(Cantidad) AS unidades,
-         COUNT(DISTINCT CASE WHEN Estado = 'P' THEN IDComprobante END) AS vales_pendientes,
-         SUM(Estado = 'E') AS lineas_entregadas,
-         SUM(Estado = 'P') AS lineas_pendientes,
-         SUM(Estado = 'C') AS lineas_canceladas
-       FROM factlineasptesentrega
-       WHERE SucOrigen IN (?) AND FechaHoraFactura >= ? AND FechaHoraFactura < ?
-       GROUP BY DATE_FORMAT(FechaHoraFactura, '%Y-%m')`,
+      sqlValesAgrupados(
+        { externa: 'ym', interna: "DATE_FORMAT(FechaHoraFactura, '%Y-%m')" },
+        'SucOrigen IN (?) AND FechaHoraFactura >= ? AND FechaHoraFactura < ?'
+      ),
       [sucursalIds, desdeYmd, hastaExclusivoYmd]
     ) as Promise<[Array<Record<string, unknown>>, unknown]>;
     const [rows] = await conTimeout(q, timeoutMs(), 'Onze vales por mes');
 
     const out = new Map<string, ValesMes>();
     for (const r of rows) {
-      out.set(String(r.ym ?? ''), {
-        vales: num(r.vales),
-        lineas: num(r.lineas),
-        unidades: num(r.unidades),
-        vales_pendientes: num(r.vales_pendientes),
-        lineas_entregadas: num(r.lineas_entregadas),
-        lineas_pendientes: num(r.lineas_pendientes),
-        lineas_canceladas: num(r.lineas_canceladas),
-      });
+      out.set(String(r.ym ?? ''), filaAValesMes(r));
     }
     return { ok: true, data: out };
   } catch (e) {

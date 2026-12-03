@@ -1,11 +1,17 @@
 'use client';
 
+import { BadgeExcluidaMetricas } from '@/components/inventario/ExclusionDiferencias';
 import Link from 'next/link';
-import { ExternalLink } from 'lucide-react';
+import { ExternalLink, Lock } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { ListStatPill } from '@/components/list/ListStatPill';
 import { formatDateTime, formatMoneda } from '@/lib/utils';
 import { etiquetaTipoControlInventario, inferirTipoControlInventario } from '@/lib/inventario/tipo-control';
+import {
+  ETIQUETA_ESTADO_AJUSTE,
+  VARIANTE_BADGE_ESTADO_AJUSTE,
+  estadoAjusteDiferencia,
+} from '@/lib/inventario/estado-ajuste-diferencia';
 
 export interface DiferenciaResumenMobile {
   detalle_id: string;
@@ -28,6 +34,11 @@ export interface DiferenciaResumenMobile {
   precio?: number | null;
   monto?: number | null;
   ajustado?: boolean;
+  excluida_metricas?: boolean;
+  excluida_motivo?: string | null;
+  periodo_ajustado?: boolean;
+  operador_original?: string;
+  editado_at?: string | null;
 }
 
 function etiquetaControl(r: DiferenciaResumenMobile): string {
@@ -54,12 +65,17 @@ export default function DiferenciasResumenListMobile({
         >
           <div className="flex items-start justify-between gap-2">
             <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">{r.descripcion}</h3>
-            {r.ajustado ? (
-              <Badge variant="outline">Ajustado</Badge>
-            ) : (
-              <Badge variant="warning">Pendiente</Badge>
-            )}
+          {r.excluida_metricas && <BadgeExcluidaMetricas motivo={r.excluida_motivo ?? null} />}
+            <Badge variant={VARIANTE_BADGE_ESTADO_AJUSTE[estadoAjusteDiferencia(r)]}>
+              {ETIQUETA_ESTADO_AJUSTE[estadoAjusteDiferencia(r)]}
+            </Badge>
           </div>
+          {estadoAjusteDiferencia(r) === 'sin_diferencia' && r.periodo_ajustado && (
+            <p className="mt-0.5 flex items-center gap-1 text-[11px] text-gray-500">
+              <Lock className="h-3 w-3" />
+              Período ajustado: ya no se puede modificar
+            </p>
+          )}
           <p className="mt-0.5 text-xs text-gray-600 dark:text-gray-400">
             {r.presentacion} · {r.laboratorio}
           </p>
@@ -111,6 +127,12 @@ export default function DiferenciasResumenListMobile({
           {r.operador ? (
             <p className="mt-1 text-xs text-gray-600 dark:text-gray-400">
               <span className="font-medium text-gray-500">Operador:</span> {r.operador}
+            </p>
+          ) : null}
+          {r.editado_at ? (
+            <p className="mt-1 text-xs text-gray-600 dark:text-gray-400">
+              <span className="font-medium text-gray-500">Editado:</span> {formatDateTime(r.editado_at)}
+              {r.operador_original && r.operador_original !== r.operador ? ` · contó ${r.operador_original}` : ''}
             </p>
           ) : null}
           <Link

@@ -17,6 +17,10 @@ import {
   debeOcultarInventariosDeAdmin,
 } from '@/lib/auth/operadores-admin-like';
 import { NextResponse } from 'next/server';
+import {
+  excluidoDeMetricasDiferencias,
+  productosExcluidosDeMetricasDiferencias,
+} from '@/lib/inventario/exclusion-metricas-diferencias';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 
 export async function GET() {
@@ -66,46 +70,83 @@ export async function GET() {
     invMesQuery = invMesQuery.not('usuario_id', 'in', excluirUsuariosAdmin);
   }
 
-  /** Líneas de detalle marcadas con diferencia (BD), de controles de esta sucursal y ventana de fechas. */
-  let invItemsConDiferenciaQuery = admin
-    .from('controles_inventario_detalle')
-    .select('id, controles_inventario!inner(sucursal_id, tipo, fecha_inicio, usuario_id)', {
-      count: 'exact',
-      head: true,
-    })
-    .eq('con_diferencias', 1)
-    .eq('controles_inventario.sucursal_id', sucursalId)
-    .gte('controles_inventario.fecha_inicio', inicio60dias)
-    .neq('controles_inventario.tipo', 'auditoria')
-    .neq('controles_inventario.tipo', 'ocasional_auditoria')
-    .neq('controles_inventario.tipo', 'auditoria_integral');
+  /**
+   * Líneas de detalle marcadas con diferencia (BD), de controles de esta sucursal y ventana de
+   * fechas. Se traen los códigos (no solo el conteo) para dejar afuera los productos baratos.
+   */
+  const soloTiposSucursal = !esAdmin;
+  const ocultarInvDeAdmin = ocultarAdminInv && excluirUsuariosAdmin;
+  function queryItemsConDiferencia(desde: number, hasta: number) {
+    let q = admin
+      .from('controles_inventario_detalle')
+      .select('producto_id_sistema, controles_inventario!inner(sucursal_id, tipo, fecha_inicio, usuario_id)')
+      .eq('con_diferencias', 1)
+      // Diferencias marcadas como no imputables a la sucursal (ver migración 044).
+      .eq('excluida_metricas', false)
+      .eq('controles_inventario.sucursal_id', sucursalId)
+      .gte('controles_inventario.fecha_inicio', inicio60dias)
+      .neq('controles_inventario.tipo', 'auditoria')
+      .neq('controles_inventario.tipo', 'ocasional_auditoria')
+      .neq('controles_inventario.tipo', 'auditoria_integral')
+      .neq('controles_inventario.tipo', 'laboratorio');
+    if (soloTiposSucursal) {
+      q = q.in('controles_inventario.tipo', [...TIPOS_CONTROL_INVENTARIO_KPI_SUCURSAL]);
+    }
+    if (ocultarInvDeAdmin) {
+      q = q.not('controles_inventario.usuario_id', 'in', excluirUsuariosAdmin);
+    }
+    return q.order('id', { ascending: true }).range(desde, hasta);
+  }
 
-  let ultimosInvQuery = admin
-    .from('controles_inventario')
-    .select(
-      'id, fecha_inicio, estado, descripcion, origen, tipo, categoria_macro, sucursales(nombrefantasia), operadores(nombrecompleto)'
-    )
-    .eq('sucursal_id', sucursalId)
-    .order('created_at', { ascending: false })
-    .limit(5);
+  async function contarItemsConDiferencia(): Promise<number> {
+    const CHUNK = 1000;
+    const excluidos = await productosExcluidosDeMetricasDiferencias();
+    let total = 0;
+    for (let from = 0; ; from += CHUNK) {
+      const { data, error } = await queryItemsConDiferencia(from, from + CHUNK - 1);
+      if (error) {
+        console.error('dashboard items_con_diferencia:', error.message);
+        break;
+      }
+      const rows = (data ?? []) as Array<{ producto_id_sistema?: string | null }>;
+      for (const r of rows) {
+        if (!excluidoDeMetricasDiferencias(excluidos, r.producto_id_sistema)) total += 1;
+      }
+      if (rows.length < CHUNK) break;
+    }
+    return total;
+  }
+
+  const COLUMNAS_ULTIMOS_INV =
+    'id, fecha_inicio, estado, descripcion, origen, tipo, categoria_macro, sucursales(nombrefantasia), operadores(nombrecompleto)';
+
+  function queryUltimosInv(columnas: string) {
+    let q = admin
+      .from('controles_inventario')
+      .select(columnas)
+      .eq('sucursal_id', sucursalId!)
+      .order('created_at', { ascending: false })
+      .limit(5);
+    if (!esAdmin) q = q.in('tipo', [...TIPOS_CONTROL_INVENTARIO_KPI_SUCURSAL]);
+    // Operadores de sucursal: ocultar inventarios creados por admin/superadmin.
+    if (ocultarAdminInv && excluirUsuariosAdmin) q = q.not('usuario_id', 'in', excluirUsuariosAdmin);
+    return q;
+  }
+
+  /** Con el motivo del ocasional; sin la migración 050 (no existe la columna) se pide sin él. */
+  async function cargarUltimosInv() {
+    const conMotivo = await queryUltimosInv(`${COLUMNAS_ULTIMOS_INV}, motivo`);
+    if (!conMotivo.error || !/motivo/i.test(conMotivo.error.message)) return conMotivo;
+    return queryUltimosInv(COLUMNAS_ULTIMOS_INV);
+  }
 
   if (!esAdmin) {
     invTotalQuery = invTotalQuery.in('tipo', [...TIPOS_CONTROL_INVENTARIO_KPI_SUCURSAL]);
-    invItemsConDiferenciaQuery = invItemsConDiferenciaQuery.in('controles_inventario.tipo', [
-      ...TIPOS_CONTROL_INVENTARIO_KPI_SUCURSAL,
-    ]);
-    ultimosInvQuery = ultimosInvQuery.in('tipo', [...TIPOS_CONTROL_INVENTARIO_KPI_SUCURSAL]);
   }
 
   // Operadores de sucursal: ocultar inventarios creados por admin/superadmin.
   if (ocultarAdminInv && excluirUsuariosAdmin) {
     invTotalQuery = invTotalQuery.not('usuario_id', 'in', excluirUsuariosAdmin);
-    ultimosInvQuery = ultimosInvQuery.not('usuario_id', 'in', excluirUsuariosAdmin);
-    invItemsConDiferenciaQuery = invItemsConDiferenciaQuery.not(
-      'controles_inventario.usuario_id',
-      'in',
-      excluirUsuariosAdmin
-    );
   }
 
   const sucursalActualNum = parseInt(sucursalId, 10);
@@ -150,14 +191,55 @@ export async function GET() {
     return { v30: norm(v30), v60: norm(v60), v90: norm(v90) };
   }
 
-  const [invTotal, invMes, invItemsConDiferencia, vencTotal, porVencer, ultimosInv, ultimosVenc, productosParaDevolver] =
-    await Promise.all([
+  const idsSucursales = [sucursalActualNum];
+
+  /** Progreso del trimestre + nombre de sucursal: corre en paralelo con los KPIs (antes iba después). */
+  async function cargarProgresoTrimestre() {
+    const [{ data: sucursalesRows }, progresos] = await Promise.all([
+      admin.from('sucursales').select('sucursal, nombrefantasia').in('sucursal', idsSucursales),
+      Promise.all(
+        idsSucursales.map((idSuc) => obtenerProgresoTrimestreSucursal(admin, idSuc, hoyStrArgentina))
+      ),
+    ]);
+    const sucursalNombreMap = new Map<number, string>();
+    for (const s of (sucursalesRows ?? []) as Array<{ sucursal: number; nombrefantasia: string | null }>) {
+      sucursalNombreMap.set(Number(s.sucursal), String(s.nombrefantasia ?? s.sucursal));
+    }
+    return idsSucursales
+      .map((idSuc, i) => {
+        const progreso = progresos[i];
+        const { total, inventariados, pendientes, porcentaje } = progreso;
+        return {
+          sucursal_id: idSuc,
+          sucursal_nombre: sucursalNombreMap.get(idSuc) ?? String(idSuc),
+          inventariados,
+          pendientes,
+          total,
+          porcentaje,
+          trimestre_padron_completo: trimestrePadronCompleto(progreso),
+          por_macro: progreso.por_macro ?? [],
+        };
+      })
+      .sort((a, b) => a.sucursal_nombre.localeCompare(b.sucursal_nombre));
+  }
+
+  const [
+    invTotal,
+    invMes,
+    invItemsConDiferencia,
+    vencTotal,
+    porVencer,
+    ultimosInv,
+    ultimosVenc,
+    productosParaDevolver,
+    inventarioBasePorSucursalResuelto,
+  ] = await Promise.all([
       invTotalQuery,
       invMesQuery,
-      invItemsConDiferenciaQuery,
+      contarItemsConDiferencia(),
       admin.from('controles_vencimientos').select('id', { count: 'exact', head: true }).eq('sucursal_id', sucursalId),
       cargarPorVencer90(),
-      ultimosInvQuery,
+      cargarUltimosInv(),
       admin.from('controles_vencimientos')
         .select(
           'id, fecha_inicio, estado, observaciones, categoria_macro, sucursales(nombrefantasia), operadores(nombrecompleto)'
@@ -166,38 +248,8 @@ export async function GET() {
         .order('created_at', { ascending: false })
         .limit(5),
       contarProductosParaDevolver(admin, sucursalActualNum, hoyVen),
+      cargarProgresoTrimestre(),
     ]);
-
-  const idsSucursales = [sucursalActualNum];
-
-  const sucursalNombreMap = new Map<number, string>();
-  if (idsSucursales.length > 0) {
-    const { data: sucursalesRows } = await admin
-      .from('sucursales')
-      .select('sucursal, nombrefantasia')
-      .in('sucursal', idsSucursales);
-    for (const s of (sucursalesRows ?? []) as Array<{ sucursal: number; nombrefantasia: string | null }>) {
-      sucursalNombreMap.set(Number(s.sucursal), String(s.nombrefantasia ?? s.sucursal));
-    }
-  }
-
-  const inventarioBasePorSucursal = idsSucursales.map(async (idSuc) => {
-    const progreso = await obtenerProgresoTrimestreSucursal(admin, idSuc, hoyStrArgentina);
-    const { total, inventariados, pendientes, porcentaje } = progreso;
-    return {
-      sucursal_id: idSuc,
-      sucursal_nombre: sucursalNombreMap.get(idSuc) ?? String(idSuc),
-      inventariados,
-      pendientes,
-      total,
-      porcentaje,
-      trimestre_padron_completo: trimestrePadronCompleto(progreso),
-      por_macro: progreso.por_macro ?? [],
-    };
-  });
-  const inventarioBasePorSucursalResuelto = (
-    await Promise.all(inventarioBasePorSucursal)
-  ).sort((a, b) => a.sucursal_nombre.localeCompare(b.sucursal_nombre));
 
   return NextResponse.json({
     data: {
@@ -206,7 +258,7 @@ export async function GET() {
       permissions: permissionsToArray(rbac),
       inventarios_total: invTotal.count ?? 0,
       inventarios_mes: invMes.count ?? 0,
-      items_con_diferencia: invItemsConDiferencia.count ?? 0,
+      items_con_diferencia: invItemsConDiferencia,
       controles_vencimientos_total: vencTotal.count ?? 0,
       productos_para_devolver: productosParaDevolver,
       productos_por_vencer_30: porVencer.v30,

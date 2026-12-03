@@ -1,5 +1,9 @@
 import { createAdminClient } from '@/lib/supabase/server';
-import { canSeeAllInventarioTipos, getOperadorRbacContext } from '@/lib/auth/rbac';
+import {
+  canSeeAllInventarioTipos,
+  esResponsableContext,
+  getOperadorRbacContext,
+} from '@/lib/auth/rbac';
 import {
   validarAccesoControlPorSucursal,
   sincronizarCookieSucursal,
@@ -20,11 +24,13 @@ import {
   idsOperadoresAdminLike,
 } from '@/lib/auth/operadores-admin-like';
 import { NextRequest, NextResponse } from 'next/server';
+import { getIdsRefrigeradosPadron, padronProductosDisponible } from '@/lib/padron-productos-lookup';
+import { cargarUltimoAjustePorProducto } from '@/lib/inventario/ajustes-producto-sucursal';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 
 /** GET /api/inventario/[id] - obtener un control con sus detalles */
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const rbac = await getOperadorRbacContext();
@@ -83,9 +89,12 @@ export async function GET(
       await esSucursalDrogueria(admin, Number(data.sucursal_id))
     );
   }
-  // Si el inventario está en progreso, solo puede ingresar el operador que lo abrió o un admin.
+  // Si el inventario está en progreso, solo puede ingresar el operador que lo abrió, un admin o
+  // un responsable (que supervisa los de toda la sucursal). Las auditorías ya quedaron afuera
+  // arriba: no son visibles para quien no es admin.
   if (
     !esAdmin &&
+    !esResponsableContext(rbac) &&
     data.estado === 'en_progreso' &&
     String(data.usuario_id ?? '') !== String(operador.idoperador ?? '')
   ) {
@@ -168,12 +177,84 @@ export async function GET(
               ...d,
               diferencia_sucursal_cajas: dif?.cajas ?? null,
               diferencia_sucursal_unidades: dif?.unidades ?? null,
+              diferencia_sucursal_operador: dif?.operador ?? null,
             };
           }
         ),
       };
     } catch (e) {
       console.warn('[inventario/id] diferencia sucursal auditoría:', (e as Error).message);
+    }
+  }
+
+  // Nombre de quien corrigió cada línea (Revisar diferencias / Resumen de diferencias).
+  const detallesPayload = (payload.controles_inventario_detalle ?? []) as Array<{ editado_por?: number | null }>;
+  const idsEditores = Array.from(
+    new Set(detallesPayload.map((d) => d.editado_por).filter((v): v is number => v != null))
+  );
+  if (idsEditores.length > 0) {
+    const { data: ops } = await admin
+      .from('operadores')
+      .select('idoperador, nombrecompleto')
+      .in('idoperador', idsEditores);
+    const nombres = new Map((ops ?? []).map((o) => [Number(o.idoperador), String(o.nombrecompleto ?? '').trim()]));
+    payload = {
+      ...payload,
+      controles_inventario_detalle: detallesPayload.map((d) => ({
+        ...d,
+        editado_por_nombre:
+          d.editado_por != null ? nombres.get(Number(d.editado_por)) || `Operador ${d.editado_por}` : null,
+      })),
+    };
+  }
+
+  // Refrigerados en una sola consulta al padrón (antes: un fetch por línea desde el cliente).
+  const detallesRefrig = (payload.controles_inventario_detalle ?? []) as Array<{
+    producto_id_sistema?: string | null;
+  }>;
+  if (detallesRefrig.length > 0 && padronProductosDisponible()) {
+    try {
+      const refrigerados = await getIdsRefrigeradosPadron(
+        detallesRefrig.map((d) => String(d.producto_id_sistema ?? ''))
+      );
+      payload = {
+        ...payload,
+        controles_inventario_detalle: detallesRefrig.map((d) => ({
+          ...d,
+          refrigerado: refrigerados.has(String(d.producto_id_sistema ?? '').trim()),
+        })),
+      };
+    } catch (e) {
+      console.warn('[inventario/id] refrigerados padrón:', (e as Error).message);
+    }
+  }
+
+  // Revisar diferencias (?ultimo_ajuste=1): último ajuste exportado del producto en la sucursal,
+  // solo para las líneas con diferencia. Auditoría ya muestra su propia columna "Ajuste sucursal".
+  if (request.nextUrl.searchParams.get('ultimo_ajuste') === '1' && !esTipoAuditoria(tipoControl)) {
+    const detalles = (payload.controles_inventario_detalle ?? []) as Array<{
+      producto_id_sistema?: string | null;
+      con_diferencias?: number | null;
+    }>;
+    const conDif = detalles.filter((d) => Number(d.con_diferencias ?? 0) === 1);
+    if (conDif.length > 0) {
+      try {
+        const ultimos = await cargarUltimoAjustePorProducto(
+          admin,
+          Number(data.sucursal_id),
+          conDif.map((d) => d.producto_id_sistema),
+          String(data.id)
+        );
+        payload = {
+          ...payload,
+          controles_inventario_detalle: detalles.map((d) => ({
+            ...d,
+            ultimo_ajuste: ultimos.get(String(d.producto_id_sistema ?? '').trim()) ?? null,
+          })),
+        };
+      } catch (e) {
+        console.warn('[inventario/id] último ajuste:', (e as Error).message);
+      }
     }
   }
 

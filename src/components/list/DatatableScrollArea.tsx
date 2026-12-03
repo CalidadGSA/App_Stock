@@ -1,6 +1,6 @@
 'use client';
 
-import type { ReactNode } from 'react';
+import type { ReactNode, Ref } from 'react';
 
 /**
  * Zona central del DataTable: toolbar y footer quedan fuera (grid del section).
@@ -10,10 +10,13 @@ export function DatatableScrollArea({
   children,
   className = '',
   fill = false,
+  ref,
 }: {
   children: ReactNode;
   className?: string;
   fill?: boolean;
+  /** El contenedor que scrollea (p. ej. para virtualizar filas). */
+  ref?: Ref<HTMLDivElement>;
 }) {
   const sizeClass = fill
     ? 'h-full min-h-0 max-h-full w-full'
@@ -21,6 +24,7 @@ export function DatatableScrollArea({
 
   return (
     <div
+      ref={ref}
       className={`datatable-rows-scroll ${sizeClass} print:max-h-none print:min-h-0 print:h-auto print:overflow-visible ${className}`}
     >
       {children}

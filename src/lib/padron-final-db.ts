@@ -181,6 +181,8 @@ export type PadronProductoCampos = {
   subrubro: string | null;
   /** Clasificación operativa Marrone (ej. PSICOTROPICOS, MEDICAMENTOS, PERFUMERIA). */
   proveedormarrone: string | null;
+  /** Categoría de stock (ETICOS, MAQUILLAJE, PSICOTROPICOS…): define Farma / Bienestar / Psico. */
+  categoriastock: string | null;
 };
 
 export async function getPadronPorProductos(productoIds: string[]) {
@@ -217,6 +219,7 @@ export async function getPadronPorProductos(productoIds: string[]) {
     'proveedor_marrone',
     'proveedorMarrone',
   ]);
+  const categoriaStockCol = pickCol(['categoriastock', 'categoria_stock']);
   if (!idCol || !categoriaCol) {
     throw new Error('padron_final no tiene columnas de idproducto/categoria esperadas');
   }
@@ -231,7 +234,8 @@ export async function getPadronPorProductos(productoIds: string[]) {
         proveedorMarroneCol
           ? `${quoteIdent(proveedorMarroneCol)}::text`
           : `null::text`
-      } as proveedormarrone
+      } as proveedormarrone,
+      ${categoriaStockCol ? `${quoteIdent(categoriaStockCol)}::text` : `null::text`} as categoriastock
     from "padron_final"
     where ${quoteIdent(idCol)}::text = any($1::text[])
   `;
@@ -242,6 +246,7 @@ export async function getPadronPorProductos(productoIds: string[]) {
     categoria: string | null;
     subrubro: string | null;
     proveedormarrone: string | null;
+    categoriastock: string | null;
   }>(sql, [ids]);
 
   const map = new Map<string, PadronProductoCampos>();
@@ -253,6 +258,7 @@ export async function getPadronPorProductos(productoIds: string[]) {
       categoria: r.categoria ? String(r.categoria).trim() : null,
       subrubro: r.subrubro ? String(r.subrubro).trim() : null,
       proveedormarrone: r.proveedormarrone ? String(r.proveedormarrone).trim() : null,
+      categoriastock: r.categoriastock ? String(r.categoriastock).trim() : null,
     });
   }
   return map;

@@ -37,20 +37,24 @@ export function FiltrosToggleButton({
 
 /**
  * Overlay de filtros (mismo patrón que «Por vencer»):
- * backdrop + panel absoluto sobre el listado.
- * El padre debe tener `relative` y altura suficiente.
+ * backdrop + panel absoluto sobre el listado. El padre debe tener `relative`.
+ * Por defecto el panel no pasa del alto del listado y solo scrollea por dentro si no entra
+ * (pantallas chicas): el padre suele tener `overflow-hidden` y sin esto los filtros quedan cortados.
+ * Con `altoFijo` mide lo que su contenido; el padre debe quedar `overflow-visible`.
  */
 export function CollapsibleFiltrosPanel({
   abierto,
   onCerrar,
   titulo = 'Filtros',
   descripcion,
+  altoFijo = false,
   children,
 }: {
   abierto: boolean;
   onCerrar: () => void;
   titulo?: string;
   descripcion?: ReactNode;
+  altoFijo?: boolean;
   children: ReactNode;
 }) {
   if (!abierto) return null;
@@ -63,7 +67,9 @@ export function CollapsibleFiltrosPanel({
         aria-label="Cerrar filtros"
         onClick={onCerrar}
       />
-      <div className="absolute inset-x-0 top-0 z-30 max-h-full overflow-y-auto rounded-b-xl border border-gray-200 bg-white shadow-2xl dark:border-gray-700 dark:bg-slate-900 print:hidden">
+      <div
+        className={`absolute inset-x-0 top-0 z-30 ${altoFijo ? '' : 'max-h-full overflow-y-auto '}rounded-b-xl border border-gray-200 bg-white shadow-2xl dark:border-gray-700 dark:bg-slate-900 print:hidden`}
+      >
         <div className="sticky top-0 z-10 flex items-start justify-between gap-3 border-b border-gray-100 bg-white px-4 py-3 dark:border-gray-800 dark:bg-slate-900">
           <div className="min-w-0">
             <p className="text-sm font-medium text-gray-800 dark:text-gray-200">{titulo}</p>

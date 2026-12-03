@@ -2,7 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { cerrarControlInventario } from '@/lib/inventario/cerrar-control-inventario';
 import { medianocheHoyArgentinaIso } from '@/lib/utils';
 
-export const HORAS_ABIERTO_CIERRE_AUTOMATICO_DEFAULT = 168;
+export const HORAS_ABIERTO_CIERRE_AUTOMATICO_DEFAULT = 72;
 
 export interface CierreInventariosVencidosResult {
   candidatos: number;

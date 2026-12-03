@@ -11,6 +11,7 @@ import {
   formatDateTime,
   formatMoneda,
 } from '@/lib/utils';
+import { formatearCantidadVencimiento } from '@/lib/vencimientos/cantidad-vencimiento';
 
 export interface PorVencerItemMobile {
   id: string;
@@ -22,7 +23,10 @@ export interface PorVencerItemMobile {
   laboratorio: string | null;
   fecha_vencimiento: string;
   fecha_registro?: string;
+  /** Operador que cargó la línea. */
+  cargado_por?: string | null;
   cantidad: number;
+  cantidad_unidades?: number | null;
   cantidad_vendida_acumulada?: number;
   cantidad_vendida_auto?: number;
   vendido?: number;
@@ -45,7 +49,7 @@ interface PorVencerListMobileProps {
   onObsChange: (id: string, value: string) => void;
   guardandoObsId: string | null;
   onGuardarObs: (item: PorVencerItemMobile) => void;
-  onVendido: (id: string, cantidadDisponible: number) => void;
+  onVendido: (id: string, cantidadDisponible: number, unidadesSueltas?: number) => void;
   onReducirCarga: (id: string, cantidadDisponible: number) => void;
   onArreglarVendido: (
     id: string,
@@ -106,7 +110,7 @@ function ItemCard({
   onObsChange: (id: string, value: string) => void;
   guardandoObsId: string | null;
   onGuardarObs: (item: PorVencerItemMobile) => void;
-  onVendido: (id: string, cantidadDisponible: number) => void;
+  onVendido: (id: string, cantidadDisponible: number, unidadesSueltas?: number) => void;
   onReducirCarga: (id: string, cantidadDisponible: number) => void;
   onArreglarVendido: (
     id: string,
@@ -118,7 +122,7 @@ function ItemCard({
   const color = colorVencimiento(dias);
   const vendHist = Number(item.cantidad_vendida_acumulada) || 0;
   const rest = Number(item.cantidad) || 0;
-  const liquidado = rest <= 0;
+  const liquidado = rest <= 0 && !(Number(item.cantidad_unidades) > 0);
 
   return (
     <article
@@ -167,11 +171,18 @@ function ItemCard({
           <p className="text-xs text-gray-600 dark:text-gray-400">
             <span className="font-medium text-gray-500">Carga:</span>{' '}
             {formatDateTime(item.fecha_registro)}
+            {item.cargado_por ? (
+              <span className="text-[10px] text-gray-500"> · {item.cargado_por}</span>
+            ) : null}
           </p>
         ) : null}
 
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <StatPill label="Restante" value={rest.toFixed(0)} emphasize />
+          <StatPill
+            label="Restante"
+            value={formatearCantidadVencimiento(rest, item.cantidad_unidades)}
+            emphasize
+          />
           <StatPill label="Vendido" value={vendHist.toFixed(0)} emphasize />
           <StatPill
             label="Monto"
@@ -216,7 +227,9 @@ function ItemCard({
             variant="outline"
             className="min-h-10 w-full"
             disabled={liquidado}
-            onClick={() => onVendido(item.id, Number(item.cantidad ?? 0))}
+            onClick={() =>
+              onVendido(item.id, Number(item.cantidad ?? 0), Number(item.cantidad_unidades ?? 0))
+            }
           >
             Vendido
           </Button>

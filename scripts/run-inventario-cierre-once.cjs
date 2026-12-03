@@ -13,10 +13,10 @@ async function main() {
     process.exit(1);
   }
 
-  const horas = parseInt(process.env.INVENTARIO_CIERRE_HORAS || '168', 10);
+  const horas = parseInt(process.env.INVENTARIO_CIERRE_HORAS || '72', 10);
   const admin = createClient(url, key);
   const res = await ejecutarCierreInventariosVencidos(admin, {
-    horasAbiertas: Number.isFinite(horas) && horas > 0 ? horas : 168,
+    horasAbiertas: Number.isFinite(horas) && horas > 0 ? horas : 72,
   });
 
   console.log(JSON.stringify(res, null, 2));

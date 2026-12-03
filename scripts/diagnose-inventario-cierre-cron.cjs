@@ -25,7 +25,7 @@ console.log(
   process.env.INVENTARIO_CIERRE_CRON ?? `(no definido → "${expr}" = 00:00 todos los días)`
 );
 console.log('INVENTARIO_CIERRE_CRON_DISABLED:', process.env.INVENTARIO_CIERRE_CRON_DISABLED ?? '(no definido)');
-console.log('INVENTARIO_CIERRE_HORAS:', process.env.INVENTARIO_CIERRE_HORAS ?? '(no definido → 168)');
+console.log('INVENTARIO_CIERRE_HORAS:', process.env.INVENTARIO_CIERRE_HORAS ?? '(no definido → 72)');
 console.log('TZ:', TZ);
 console.log(
   'Hora Argentina:',

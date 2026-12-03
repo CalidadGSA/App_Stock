@@ -1,6 +1,7 @@
 'use client';
 
 import { formatDate, formatDateTime, formatMoneda } from '@/lib/utils';
+import { formatearCantidadVencimiento } from '@/lib/vencimientos/cantidad-vencimiento';
 
 export type FilaImpresionVencimientoCompacta = {
   id: string;
@@ -11,6 +12,8 @@ export type FilaImpresionVencimientoCompacta = {
   fecha_vencimiento: string;
   fecha_registro?: string | null;
   cantidad: number;
+  /** Unidades sueltas (fraccionables). */
+  cantidad_unidades?: number | null;
   cantidad_vendida_acumulada?: number;
   monto?: number | null;
 };
@@ -51,7 +54,7 @@ export function TablaImpresionVencimientosCompacta({
               {r.fecha_registro ? formatDateTime(r.fecha_registro) : '—'}
             </td>
             <td className="px-1 py-0.5 align-middle text-right tabular-nums whitespace-nowrap">
-              {Number(r.cantidad ?? 0).toFixed(0)}
+              {formatearCantidadVencimiento(r.cantidad, r.cantidad_unidades)}
             </td>
             <td className="px-1 py-0.5 align-middle text-right tabular-nums whitespace-nowrap">
               {Number(r.cantidad_vendida_acumulada ?? 0).toFixed(0)}

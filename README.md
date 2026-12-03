@@ -101,12 +101,20 @@ PADRON_DB_SSL_CA=
 
 ### Sync de `padron_final` (botón en Padrón productos)
 
-Dispara el cron de **abastecimiento-gsa** (`/api/abastecimiento/cron/padron-sync`). En `.env.local`:
+El botón **Sincronizar padrón** corre el sync en esta app, con la misma lógica que Abastecimiento GSA
+(`src/lib/padron-sync/padron-sync.ts`):
 
-```
-PADRON_SYNC_BASE_URL=https://compras.farmagsa.com.ar
-PADRON_SYNC_CRON_SECRET=mismo_valor_que_CRON_SECRET_de_abastecimiento
-```
+1. **plexdr** (`productos`, `productoscodebars`, `laboratorios`, con la conexión `QUANTIO_DB_*`): actualiza los
+   datos del producto e inserta los nuevos, en una transacción. Mantiene el `nombrelab` completo cuando plexdr lo
+   trae cortado a 15 caracteres, y al final actualiza `padron_barcodes`.
+2. **proveedores** (`onze_center.medicamentos` + `proveedores`, conexión `ONZE_DB_*`): solo `proveedormarrone`.
+
+No toca las columnas que se cargan a mano (categoría, `categoriastock`, `cat_macro`, `exhibido`, etc.). Las corridas
+quedan en `cron_refresh_runs` con el mismo `job_name` que Abastecimiento, así nunca corren dos syncs a la vez entre
+las dos apps (el segundo recibe 409 y puede forzar). El cron diario de la 1:00 sigue corriendo en Abastecimiento.
+
+Tamaños de página/lote opcionales: `PADRON_SYNC_MYSQL_BATCH_SIZE` (1000), `PADRON_SYNC_PG_BATCH_SIZE` (150),
+`PADRON_PROVEEDOR_SYNC_MYSQL_BATCH_SIZE` (5000), `PADRON_PROVEEDOR_SYNC_PG_BATCH_SIZE` (500).
 
 ## KPIs mensuales
 
@@ -118,7 +126,7 @@ en el cron diario de cierre de inventarios (a las 00:00 del día 1 fija el valor
 
 ## Cron de cierre / snapshot KPIs
 
-El cierre automático de inventarios abiertos (> `INVENTARIO_CIERRE_HORAS`, default 168 h) y el snapshot mensual
+El cierre automático de inventarios abiertos (> `INVENTARIO_CIERRE_HORAS`, default 72 h) y el snapshot mensual
 del stock valorizado corren juntos, todos los días a las 00:00 Argentina (`INVENTARIO_CIERRE_CRON`, default `0 0 * * *`).
 **No es una tarea del sistema operativo**: es `node-cron` dentro del proceso de la app.
 
@@ -129,6 +137,30 @@ del stock valorizado corren juntos, todos los días a las 00:00 Argentina (`INVE
   - Windows: `powershell -ExecutionPolicy Bypass -File scripts\registrar-tarea-cierre-windows.ps1` (como administrador; log en `logs\cierre-inventarios.log`).
   - Linux: `crontab -e` → `0 0 * * * cd /ruta/gestionstock && npm run inventario:cierre >> logs/cierre.log 2>&1`.
 - Diagnóstico: `npm run inventario:cierre:diagnose`. Corrida manual inmediata: `npm run inventario:cierre`.
+
+## Informe de auditoría → SharePoint y correo
+
+Al generar el informe (`Generar informe`), además de descargarse se sube a SharePoint
+(`<carpeta de auditorías>/<año>/<mes>`, creando las carpetas que falten y reemplazando el archivo si se
+regenera el mismo día) y se envía por correo a la sucursal de la sesión: al correo cargado en
+`Administración → Correos de sucursales` (`sucursales.email_informes`, migración 048) o, si está vacío, al
+`email` del ERP (que pisa la sincronización). Se hace con Microsoft Graph (`src/lib/microsoft/`); cada
+publicación queda en `informes_publicados` (migración 047).
+
+El mes es el **auditado**, no el de la fecha: en el informe se elige entre el mes de la fecha y el anterior.
+Hasta el día 10 se sugiere el anterior si la sucursal todavía no tiene informe de ese mes.
+
+La publicación recibe el archivo ya generado, así que cambiar el formato del informe (PDF, Excel, Word)
+no la afecta. Sin estas variables el PDF solo se descarga.
+
+| Variable | Ejemplo | Para qué |
+|---|---|---|
+| `MS_TENANT_ID`, `MS_CLIENT_ID`, `MS_CLIENT_SECRET` | | Registro de aplicación en Entra ID con permisos de **aplicación** `Sites.Selected` (escritura en el sitio) o `Sites.ReadWrite.All`, y `Mail.Send`, con consentimiento del administrador |
+| `INFORMES_SP_AUDITORIAS_URL` | `https://x.sharepoint.com/sites/Calidad/Shared%20Documents/Forms/AllItems.aspx?id=...` | Enlace de la carpeta que tiene las carpetas de cada año, copiado de la barra del navegador. También acepta «Copiar vínculo» (`/:f:/s/...`), pero eso necesita `Sites.ReadWrite.All` |
+| `INFORMES_SP_FORMATO_ANIO` | `{yyyy}` → `2026` | Nombre de la carpeta del año |
+| `INFORMES_SP_FORMATO_MES` | `{Mes}` → `Noviembre` | Nombre de la carpeta del mes. Marcadores: `{yyyy}` `{yy}` `{mm}` `{m}` `{Mes}` `{mes}` `{MES}` |
+| `INFORMES_CORREO_REMITENTE` | `calidad@empresa.com.ar` | Buzón que envía (siempre el mismo; los enviados quedan en su carpeta de Enviados) (conviene limitar `Mail.Send` a este buzón con una Application Access Policy) |
+| `INFORMES_CORREO_CC` | `calidad@empresa.com.ar` | Copia (opcional, separadas por coma) |
 
 ## Sesión y seguridad
 

@@ -26,6 +26,7 @@ export type DetalleParaDevolver = {
   laboratorio: string | null;
   fecha_vencimiento: string;
   cantidad: number;
+  cantidad_unidades: number;
   accion_observacion: string | null;
   categoria_macro: string | null;
   sucursal_id: number;
@@ -41,6 +42,7 @@ type DetalleRow = {
   laboratorio: string | null;
   fecha_vencimiento: string;
   cantidad: number;
+  cantidad_unidades?: number | null;
   vendido: number;
   accion_observacion: string | null;
   controles_vencimientos: { sucursal_id: number; categoria_macro?: string | null };
@@ -60,14 +62,15 @@ async function cargarDetallesCandidatos(
     const { data: batch, error } = await admin
       .from('controles_vencimientos_detalle')
       .select(
-        'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, cantidad, vendido, accion_observacion, controles_vencimientos!inner(sucursal_id, categoria_macro)'
+        'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, cantidad, cantidad_unidades, vendido, accion_observacion, controles_vencimientos!inner(sucursal_id, categoria_macro)'
       )
       .eq('controles_vencimientos.sucursal_id', sucursalId)
       .gte('fecha_vencimiento', desdeStr)
       .lte('fecha_vencimiento', hastaStr)
       .eq('devuelto', 0)
       .eq('eliminado', 0)
-      .gt('cantidad', 0)
+      // Con cajas o con unidades sueltas (una línea puede tener solo unidades).
+      .or('cantidad.gt.0,cantidad_unidades.gt.0')
       .order('fecha_vencimiento', { ascending: true })
       .range(from, from + chunkSize - 1);
 
@@ -97,7 +100,12 @@ export async function listarDetallesParaDevolverPorSucursal(
 
   const padronPorProducto = new Map<
     string,
-    { cat_macro: string | null; categoria: string | null; subrubro: string | null }
+    {
+      cat_macro: string | null;
+      categoria: string | null;
+      subrubro: string | null;
+      categoriastock: string | null;
+    }
   >();
   const chunkSize = 800;
   for (let i = 0; i < productoIds.length; i += chunkSize) {
@@ -167,6 +175,7 @@ export async function listarDetallesParaDevolverPorSucursal(
       laboratorio: r.laboratorio ?? null,
       fecha_vencimiento: fechaVencStr,
       cantidad: Number(r.cantidad ?? 0),
+      cantidad_unidades: Number(r.cantidad_unidades ?? 0),
       accion_observacion:
         r.accion_observacion != null && String(r.accion_observacion).trim() !== ''
           ? String(r.accion_observacion)
@@ -232,6 +241,7 @@ export async function registrarDevolucionMasiva(
     laboratorio: d.laboratorio,
     fecha_vencimiento: d.fecha_vencimiento,
     cantidad: d.cantidad,
+    cantidad_unidades: d.cantidad_unidades,
     categoria_macro: d.categoria_macro,
     accion_observacion: d.accion_observacion,
   }));

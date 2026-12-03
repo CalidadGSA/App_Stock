@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
@@ -10,7 +10,9 @@ import { Button } from '@/components/ui/button';
 import { PageSpinner } from '@/components/ui/spinner';
 import { formatDateTime } from '@/lib/utils';
 import type { ControlVencimiento } from '@/types';
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, X } from 'lucide-react';
+import { useAppNotify } from '@/components/notifications/AppNotificationProvider';
+import { guardarFiltrosEnUrl, paginaDesdeUrl } from '@/lib/ui/filtros-en-url';
 import {
   CollapsibleFiltrosPanel,
   FiltrosToggleButton,
@@ -18,17 +20,28 @@ import {
 
 type OperadorOpcion = { id: number; nombre: string };
 
+type EstadoFiltro = 'todos' | 'en_progreso' | 'cerrado';
+
+function estadoDesdeUrl(valor: string | null): EstadoFiltro {
+  return valor === 'en_progreso' || valor === 'cerrado' ? valor : 'todos';
+}
+
 export default function VencimientosListPage() {
   const router = useRouter();
+  const notify = useAppNotify();
+  // Los filtros y la página viven en la URL: al volver desde un control se conservan.
+  const searchParams = useSearchParams();
   const [items, setItems] = useState<ControlVencimiento[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [page, setPage] = useState(1);
+  const [page, setPage] = useState(() => paginaDesdeUrl(searchParams.get('page')));
   const [hasMore, setHasMore] = useState(false);
-  const [desde, setDesde] = useState('');
-  const [hasta, setHasta] = useState('');
-  const [estado, setEstado] = useState<'todos' | 'en_progreso' | 'cerrado'>('todos');
-  const [operador, setOperador] = useState('');
+  const [desde, setDesde] = useState(() => searchParams.get('desde') ?? '');
+  const [hasta, setHasta] = useState(() => searchParams.get('hasta') ?? '');
+  const [estado, setEstado] = useState<EstadoFiltro>(() => estadoDesdeUrl(searchParams.get('estado')));
+  const [operador, setOperador] = useState(() => searchParams.get('operador') ?? '');
+  const [puedeEliminar, setPuedeEliminar] = useState(false);
+  const [eliminandoId, setEliminandoId] = useState<string | null>(null);
   const [operadoresOpciones, setOperadoresOpciones] = useState<OperadorOpcion[]>([]);
   const [filtrosAbiertos, setFiltrosAbiertos] = useState(false);
 
@@ -51,12 +64,21 @@ export default function VencimientosListPage() {
         total?: number;
         pageSize?: number;
         operadores?: OperadorOpcion[];
+        puede_eliminar?: boolean;
       };
       if (!res.ok) {
         setError(json.error ?? 'Error al cargar controles de vencimientos');
         return;
       }
       setItems(json.data ?? []);
+      setPuedeEliminar(json.puede_eliminar === true);
+      guardarFiltrosEnUrl({
+        desde,
+        hasta,
+        estado: estado !== 'todos' ? estado : null,
+        operador,
+        page: p > 1 ? p : null,
+      });
       if (Array.isArray(json.operadores)) {
         setOperadoresOpciones(json.operadores);
       }
@@ -72,9 +94,37 @@ export default function VencimientosListPage() {
   }
 
   useEffect(() => {
-    void cargar(1);
+    void cargar(page);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  async function eliminarControl(c: ControlVencimiento) {
+    const ok = await notify.confirm({
+      title: 'Eliminar control de vencimientos',
+      message: `Se va a eliminar el control del ${formatDateTime(c.fecha_inicio)} con todos sus productos. No se puede deshacer.`,
+      confirmLabel: 'Eliminar',
+      cancelLabel: 'Cancelar',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    setEliminandoId(c.id);
+    try {
+      const res = await fetch(`/api/vencimientos/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
+      const json = (await res.json().catch(() => ({}))) as { error?: string; productos?: number };
+      if (!res.ok) {
+        notify.error(json.error ?? 'No se pudo eliminar el control');
+        return;
+      }
+      notify.success(
+        `Control eliminado (${json.productos ?? 0} producto${json.productos === 1 ? '' : 's'})`
+      );
+      setItems((prev) => prev.filter((x) => x.id !== c.id));
+    } catch {
+      notify.error('No se pudo eliminar el control');
+    } finally {
+      setEliminandoId(null);
+    }
+  }
 
   function handleAplicarFiltros() {
     setFiltrosAbiertos(false);
@@ -136,9 +186,7 @@ export default function VencimientosListPage() {
                 <label className="text-sm font-medium text-gray-700">Estado</label>
                 <select
                   value={estado}
-                  onChange={(e) =>
-                    setEstado(e.target.value as 'todos' | 'en_progreso' | 'cerrado')
-                  }
+                  onChange={(e) => setEstado(estadoDesdeUrl(e.target.value))}
                   className="rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm text-gray-900
                     focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                 >
@@ -181,10 +229,10 @@ export default function VencimientosListPage() {
           ) : (
             <ul className="divide-y divide-gray-100">
               {items.map((c) => (
-                <li key={c.id}>
+                <li key={c.id} className="flex items-center">
                   <Link
                     href={`/vencimientos/${c.id}`}
-                    className="flex items-center justify-between px-5 py-3 hover:bg-gray-50 transition-colors"
+                    className="flex min-w-0 flex-1 items-center justify-between px-5 py-3 hover:bg-gray-50 transition-colors"
                   >
                     <div className="flex flex-col gap-0.5">
                       <p className="text-sm font-medium text-gray-800">
@@ -230,6 +278,18 @@ export default function VencimientosListPage() {
                       </Badge>
                     </div>
                   </Link>
+                  {puedeEliminar && (
+                    <button
+                      type="button"
+                      onClick={() => void eliminarControl(c)}
+                      disabled={eliminandoId === c.id}
+                      aria-label="Eliminar control"
+                      title="Eliminar control y sus productos"
+                      className="mr-3 shrink-0 rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>

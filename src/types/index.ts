@@ -2,6 +2,8 @@
 // TIPOS GLOBALES - GestionStock Farmacia
 // ============================================================
 
+import type { LineaAjusteProducto } from '@/lib/inventario/ajustes-producto-sucursal';
+
 export type RolUsuario = 'superadmin' | 'admin' | 'operador_sucursal';
 export type EstadoControl = 'en_progreso' | 'cerrado';
 export type TipoControlInventario =
@@ -9,7 +11,9 @@ export type TipoControlInventario =
   | 'ocasional_sucursal'
   | 'ocasional_auditoria'
   | 'auditoria'
-  | 'auditoria_integral';
+  | 'auditoria_integral'
+  | 'laboratorio'
+  | 'stock_negativo';
 
 // ------------------------------------------------------------
 // Entidades de la base de datos
@@ -88,6 +92,8 @@ export interface ControlInventario {
   /** Categoría macro del inventario: FARMA / BIENESTAR / PSICOTROPICOS */
   categoria_macro?: 'FARMA' | 'BIENESTAR' | 'PSICOTROPICOS' | null;
   descripcion: string | null;
+  /** Motivo predefinido del inventario ocasional (migración 050). */
+  motivo?: string | null;
   created_at: string;
   updated_at: string;
   sucursales?: Pick<Sucursal, 'nombre' | 'codigo_interno'>;
@@ -119,10 +125,21 @@ export interface ControlInventarioDetalle {
   /** Diferencia que marcó la sucursal al ajustar (solo auditoría, enriquecido por API). */
   diferencia_sucursal_cajas?: number | null;
   diferencia_sucursal_unidades?: number | null;
+  /** Operador que contó la línea de sucursal ajustada (solo auditoría, enriquecido por API). */
+  diferencia_sucursal_operador?: string | null;
   /** Marcado manual como revisado en pantalla de recuento */
   verificado?: number | null;
   diferencia: number;
   fecha_registro: string;
+  /** Última corrección de la línea (migración 049); la fecha de conteo sigue en fecha_registro. */
+  editado_por?: number | null;
+  editado_at?: string | null;
+  /** Nombre de quien la corrigió (enriquecido por API). */
+  editado_por_nombre?: string | null;
+  /** Producto refrigerado según padrón (enriquecido por GET /api/inventario/[id]). */
+  refrigerado?: boolean;
+  /** Último ajuste exportado del producto en la sucursal (GET /api/inventario/[id]?ultimo_ajuste=1). */
+  ultimo_ajuste?: LineaAjusteProducto | null;
 }
 
 // ------------------------------------------------------------
@@ -154,7 +171,10 @@ export interface ControlVencimientoDetalle {
   presentacion: string | null;
   laboratorio: string | null;
   fecha_vencimiento: string;
+  /** Cajas (envases cerrados). */
   cantidad: number;
+  /** Unidades sueltas (solo fraccionables; migración 038). */
+  cantidad_unidades?: number;
   fecha_registro: string;
   /** 1 = línea anulada (error de carga), no lista operativa */
   eliminado?: number;
@@ -194,7 +214,7 @@ export interface DashboardStats {
   }>;
   ultimos_inventarios: Pick<
     ControlInventario,
-    'id' | 'fecha_inicio' | 'estado' | 'descripcion' | 'categoria_macro' | 'sucursales'
+    'id' | 'fecha_inicio' | 'estado' | 'descripcion' | 'motivo' | 'categoria_macro' | 'sucursales'
   >[];
   ultimos_vencimientos: Pick<ControlVencimiento, 'id' | 'fecha_inicio' | 'estado' | 'observaciones' | 'categoria_macro' | 'sucursales'>[];
 }

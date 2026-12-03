@@ -333,6 +333,14 @@ export default function DashboardPage() {
                                   {inv.categoria_macro}
                                 </Badge>
                               )}
+                              {inv.motivo && (
+                                <Badge
+                                  variant="outline"
+                                  className="text-[10px] px-1.5 py-0 border-amber-300 text-amber-800"
+                                >
+                                  {inv.motivo}
+                                </Badge>
+                              )}
                               {inv.descripcion && (
                                 <p className="text-xs text-gray-500 truncate max-w-[180px]">
                                   {inv.descripcion}

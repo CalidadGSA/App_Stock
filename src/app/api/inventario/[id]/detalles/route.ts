@@ -17,6 +17,9 @@ import { bloquearCampoUnidadesInventario } from '@/lib/inventario/fraccionable';
 import { getProductoPadronById } from '@/lib/padron-productos-lookup';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
+import { valorizarYGuardarControl } from '@/lib/inventario/valorizar-control';
+import { cargarPeriodosAjustados, periodoYaAjustado } from '@/lib/inventario/periodos-ajustados';
+import { ymdDesdeIsoArgentina } from '@/lib/utils';
 
 interface DetalleBody {
   producto_id_sistema: string;
@@ -196,7 +199,7 @@ export async function PATCH(
 
   const { data: control } = await admin
     .from('controles_inventario')
-    .select('estado, sucursal_id, origen, tipo, categoria_macro, descripcion')
+    .select('estado, sucursal_id, origen, tipo, categoria_macro, descripcion, fecha_fin')
     .eq('id', controlId)
     .single();
 
@@ -256,7 +259,7 @@ export async function PATCH(
   const { data: detalleActual } = await admin
     .from('controles_inventario_detalle')
     .select(
-      'stock_sist_cajas, stock_sist_unidades, stock_sistema, verificado, estado, ajustado, producto_id_sistema, codigo_barras'
+      'stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, stock_sistema, verificado, estado, ajustado, producto_id_sistema, codigo_barras'
     )
     .eq('id', body.detalle_id)
     // El detalle debe pertenecer al control validado arriba (evita editar líneas de otro control/sucursal).
@@ -289,6 +292,36 @@ export async function PATCH(
         { error: 'Este ítem ya fue ajustado y no puede editarse.' },
         { status: 400 }
       );
+    }
+    const actual = detalleActual as {
+      stock_real_cajas?: number | null;
+      stock_real_unidades?: number | null;
+    };
+    const sinDiferencia =
+      (actual.stock_real_cajas ?? 0) === (detalleActual.stock_sist_cajas ?? 0) &&
+      (actual.stock_real_unidades ?? 0) === (detalleActual.stock_sist_unidades ?? 0);
+    if (sinDiferencia && control.estado === 'cerrado' && control.fecha_fin) {
+      const dia = ymdDesdeIsoArgentina(control.fecha_fin);
+      const periodos = await cargarPeriodosAjustados(admin, {
+        sucursalId: control.sucursal_id,
+        desde: dia,
+        hasta: dia,
+      });
+      if (
+        periodoYaAjustado(periodos, {
+          sucursalId: control.sucursal_id,
+          fechaFinControl: control.fecha_fin,
+          origenControl: control.origen,
+        })
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              'El período de este control ya fue ajustado: las líneas sin diferencia ya no se pueden modificar.',
+          },
+          { status: 400 }
+        );
+      }
     }
   }
 
@@ -388,29 +421,45 @@ export async function PATCH(
           ? (verificadoSolicitado ? 1 : 0)
           : (detalleActual?.verificado === 1 ? 1 : 0));
 
-  const { data, error } = await admin
-    .from('controles_inventario_detalle')
-    .update({
-      stock_sistema: stockSistemaRecalculado,
-      stock_sist_cajas: sistCajas,
-      stock_sist_unidades: sistUnidades,
-      stock_real_cajas: cajas,
-      stock_real_unidades: unidadesSueltasFinal,
-      stock_real: stockRealRecalculado,
-      estado,
-      con_diferencias: conDiferencias,
-      auditado,
-      verificado: verificadoFinal,
-    })
-    .eq('id', body.detalle_id)
-    .eq('control_id', controlId)
-    .select()
-    .single();
+  const ahora = new Date().toISOString();
+  const cambios = {
+    stock_sistema: stockSistemaRecalculado,
+    stock_sist_cajas: sistCajas,
+    stock_sist_unidades: sistUnidades,
+    stock_real_cajas: cajas,
+    stock_real_unidades: unidadesSueltasFinal,
+    stock_real: stockRealRecalculado,
+    estado,
+    con_diferencias: conDiferencias,
+    auditado,
+    verificado: verificadoFinal,
+  };
+  const actualizar = (valores: Record<string, unknown>) =>
+    admin
+      .from('controles_inventario_detalle')
+      .update(valores)
+      .eq('id', body.detalle_id)
+      .eq('control_id', controlId)
+      .select()
+      .single();
+
+  // Quién y cuándo corrigió la línea (la fecha de conteo no se toca). Sin la migración 049 se guarda
+  // la corrección igual, sin esos datos.
+  let { data, error } = await actualizar({
+    ...cambios,
+    editado_por: rbac.operador.idoperador ?? null,
+    editado_at: ahora,
+  });
+  if (error?.message?.includes('editado_')) ({ data, error } = await actualizar(cambios));
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
 
   // Actualizar updated_at del control
-  await admin.from('controles_inventario').update({ updated_at: new Date().toISOString() }).eq('id', controlId);
+  await admin.from('controles_inventario').update({ updated_at: ahora }).eq('id', controlId);
+
+  // Control ya cerrado: los KPIs y el tablero usan la valorización guardada al cerrarlo, así que
+  // se recalcula con la línea corregida (si no, quedaba la diferencia de antes de la edición).
+  if (control.estado === 'cerrado') await valorizarYGuardarControl(admin, controlId, ahora);
 
   return NextResponse.json({ data });
 }

@@ -1,6 +1,14 @@
 ﻿'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -12,7 +20,6 @@ import {
   RefreshCw,
   Wand2,
   Table2,
-  FileSpreadsheet,
   X,
   DatabaseZap,
 } from 'lucide-react';
@@ -23,6 +30,11 @@ import PadronProductoEditor from '@/components/padron/PadronProductoEditor';
 import PadronEdicionMasiva from '@/components/padron/PadronEdicionMasiva';
 import PadronListMobile from '@/components/padron/PadronListMobile';
 import PadronFiltroColumna from '@/components/padron/PadronFiltroColumna';
+import PadronMenuExcel from '@/components/padron/PadronMenuExcel';
+import {
+  PadronImportarModificaciones,
+  PadronPlantillaExportar,
+} from '@/components/padron/PadronPlantillaModificacion';
 import {
   COLUMNAS_PADRON_CON_CATALOGO,
   evaluarValor,
@@ -43,9 +55,18 @@ import {
   type TamPaginaDatatable,
   TAM_PAGINA_DATATABLE_DEFAULT,
 } from '@/components/list/datatable-pagination';
+import { useVentanaVirtual } from '@/components/list/use-ventana-virtual';
+import { useMediaQuery } from '@/lib/ui/use-media-query';
 import type { PadronFiltrosColumna, PadronMeta, PadronSortDir } from '@/lib/padron-final-crud';
 
 type Row = Record<string, unknown>;
+
+/** Con "Todos" el padrón se pide de a bloques, a medida que se scrollea. */
+const TAM_BLOQUE_TODOS = 500;
+/** Bloques que se guardan como máximo con "Todos"; se descartan los más lejanos. */
+const MAX_BLOQUES_EN_MEMORIA = 60;
+/** Alto de una fila de la tabla hasta medir la primera que se dibuja. */
+const ALTURA_FILA_INICIAL = 51;
 
 function formatCell(value: unknown, max = 48): string {
   if (value === null || value === undefined) return '—';
@@ -54,22 +75,65 @@ function formatCell(value: unknown, max = 48): string {
   return `${s.slice(0, max)}…`;
 }
 
+type CorridaSync = {
+  runId: number;
+  status: string;
+  startedAt: string;
+  finishedAt: string | null;
+  triggerSource: string | null;
+  requestedBy: string | null;
+};
+
+/** Último sync del padrón (de esta app, de Abastecimiento o del cron de la 1:00). */
+function IndicadorUltimoSync({ corrida }: { corrida: CorridaSync }) {
+  const cuando = new Date(corrida.finishedAt ?? corrida.startedAt);
+  const hoy = new Date().toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' });
+  const dia = cuando.toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' });
+  const hora = cuando.toLocaleTimeString('es-AR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'America/Argentina/Buenos_Aires',
+  });
+  const quien = corrida.triggerSource === 'scheduled_01am' ? 'cron diario' : corrida.requestedBy || 'manual';
+  const ok = corrida.status === 'ok';
+  return (
+    <p className={`mt-0.5 text-xs ${ok ? 'text-gray-500 dark:text-gray-400' : 'text-red-600 dark:text-red-400'}`}>
+      Último sync: {dia === hoy ? 'hoy' : dia} {hora} · {quien} · {ok ? 'OK' : 'con error'} (#{corrida.runId})
+    </p>
+  );
+}
+
 export default function PadronProductosPage() {
   const router = useRouter();
   const notify = useAppNotify();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [meta, setMeta] = useState<PadronMeta | null>(null);
+  /** Último `meta` aplicado, para comparar sin depender del estado (evita recargas en bucle). */
+  const metaRef = useRef<PadronMeta | null>(null);
+  /** Filas de la página actual (con 20/50/100 por página). */
   const [rows, setRows] = useState<Row[]>([]);
+  /**
+   * Con "Todos": filas por número de bloque (el bloque `b` arranca en la fila
+   * `b * TAM_BLOQUE_TODOS`). Solo están los bloques que se vieron, no todo el padrón.
+   */
+  const [bloques, setBloques] = useState<Map<number, Row[]>>(() => new Map());
+  const bloquesRef = useRef(bloques);
+  const bloquesEnCursoRef = useRef(new Set<number>());
+  /** Sube con cada recarga: las respuestas de pedidos anteriores se descartan. */
+  const generacionRef = useRef(0);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [tamPagina, setTamPagina] = useState<TamPaginaDatatable>(TAM_PAGINA_DATATABLE_DEFAULT);
-  const pageSize = tamPagina === 'all' ? 100_000 : tamPagina;
+  const modoTodos = tamPagina === 'all';
+  const pageSize = modoTodos ? TAM_BLOQUE_TODOS : tamPagina;
+  /** Parámetros del último listado que llegó; si cambian, se muestra el spinner. */
+  const [claveMostrada, setClaveMostrada] = useState('');
   const [q, setQ] = useState('');
   /** Vacío = búsqueda amplia en varias columnas. */
   const [searchColumn, setSearchColumn] = useState('');
   const [visibleCols, setVisibleCols] = useState<string[]>([]);
-  const [todasLasColumnas, setTodasLasColumnas] = useState(false);
   const [showColPicker, setShowColPicker] = useState(false);
   const [sortBy, setSortBy] = useState('producto');
   const [sortDir, setSortDir] = useState<PadronSortDir>('asc');
@@ -83,33 +147,35 @@ export default function PadronProductosPage() {
   const [saving, setSaving] = useState(false);
   const [exportando, setExportando] = useState(false);
   const [sincronizando, setSincronizando] = useState(false);
+  const [ultimoSync, setUltimoSync] = useState<CorridaSync | null>(null);
   /** PKs tildados para la edición masiva (se mantienen al paginar). */
   const [seleccionados, setSeleccionados] = useState<string[]>([]);
   const [masivaOpen, setMasivaOpen] = useState(false);
+  const [plantillaOpen, setPlantillaOpen] = useState(false);
+  const [importarOpen, setImportarOpen] = useState(false);
   /** Valores ya cargados en categoria / sub_categoria, para autocompletar y validar. */
   const [catalogos, setCatalogos] = useState<Record<string, ValorCatalogo[]>>({});
 
-  const pksPagina = useMemo(
-    () => (meta ? rows.map((r) => String(r[meta.primaryKey] ?? '')).filter(Boolean) : []),
-    [rows, meta]
+  const cantFilas = modoTodos ? total : rows.length;
+  const filaEn = useCallback(
+    (indice: number): Row | undefined =>
+      modoTodos
+        ? bloques.get(Math.floor(indice / TAM_BLOQUE_TODOS))?.[indice % TAM_BLOQUE_TODOS]
+        : rows[indice],
+    [modoTodos, bloques, rows]
   );
-  const seleccionadosSet = useMemo(() => new Set(seleccionados), [seleccionados]);
-  const todosLaPaginaTildados =
-    pksPagina.length > 0 && pksPagina.every((pk) => seleccionadosSet.has(pk));
 
-  function toggleSeleccion(pk: string) {
-    setSeleccionados((prev) =>
-      prev.includes(pk) ? prev.filter((x) => x !== pk) : [...prev, pk]
-    );
-  }
+  const guardarBloques = useCallback((next: Map<number, Row[]>) => {
+    bloquesRef.current = next;
+    setBloques(next);
+  }, []);
 
-  function toggleSeleccionPagina(checked: boolean) {
-    setSeleccionados((prev) => {
-      if (checked) return Array.from(new Set([...prev, ...pksPagina]));
-      const enPagina = new Set(pksPagina);
-      return prev.filter((pk) => !enPagina.has(pk));
-    });
-  }
+  /** Se deduce de las columnas tildadas: tildarlas una por una también cuenta como "todas". */
+  const todasLasColumnas = useMemo(() => {
+    if (!meta) return false;
+    const visibles = new Set(visibleCols);
+    return meta.columns.every((c) => c.name === meta.primaryKey || visibles.has(c.name));
+  }, [meta, visibleCols]);
 
   const tableColumns = useMemo(() => {
     if (!meta) return visibleCols;
@@ -148,19 +214,144 @@ export default function PadronProductosPage() {
     setPage(1);
   }
 
+  /**
+   * Las columnas como texto: un arreglo nuevo con las mismas columnas no tiene que volver a
+   * pedir el listado (con "todas las columnas" el arreglo se rearma en cada render de `meta`).
+   */
+  const columnasParam = tableColumns.join(',');
+
+  /** Mismos parámetros para la página, cada bloque de "Todos" y la recarga. */
+  const paramsListado = useCallback(
+    (pagina: number) => {
+      const params = new URLSearchParams({
+        page: String(pagina),
+        pageSize: String(pageSize),
+      });
+      if (q.trim()) params.set('q', q.trim());
+      if (searchColumn) params.set('searchColumn', searchColumn);
+      if (filtrosJson) params.set('filters', filtrosJson);
+      if (columnasParam) params.set('columns', columnasParam);
+      // Sin `sortBy` el backend usa su columna por defecto (no hace falta leer `meta` acá).
+      if (sortBy) params.set('sortBy', sortBy);
+      params.set('sortDir', sortDir);
+      return params;
+    },
+    [pageSize, q, searchColumn, filtrosJson, columnasParam, sortBy, sortDir]
+  );
+  /** Identifica el listado sin la página: si cambia, se vuelve arriba de todo. */
+  const claveListado = useMemo(() => paramsListado(1).toString(), [paramsListado]);
+  const claveActual = modoTodos ? claveListado : paramsListado(page).toString();
+
+  /** Con "Todos": claves de todo el listado filtrado, pedidas al tildar el encabezado. */
+  const [pksDelListado, setPksDelListado] = useState<{ clave: string; pks: string[] } | null>(
+    null
+  );
+  const pksListado = pksDelListado?.clave === claveListado ? pksDelListado.pks : null;
+
+  const pksPagina = useMemo(() => {
+    if (modoTodos) return pksListado ?? [];
+    return meta ? rows.map((r) => String(r[meta.primaryKey] ?? '')).filter(Boolean) : [];
+  }, [modoTodos, pksListado, rows, meta]);
+  const seleccionadosSet = useMemo(() => new Set(seleccionados), [seleccionados]);
+  const todosLaPaginaTildados =
+    pksPagina.length > 0 && pksPagina.every((pk) => seleccionadosSet.has(pk));
+
+  function toggleSeleccion(pk: string) {
+    setSeleccionados((prev) =>
+      prev.includes(pk) ? prev.filter((x) => x !== pk) : [...prev, pk]
+    );
+  }
+
+  async function pedirPksListado(): Promise<string[] | null> {
+    const params = new URLSearchParams({ soloPks: '1' });
+    if (q.trim()) params.set('q', q.trim());
+    if (searchColumn) params.set('searchColumn', searchColumn);
+    if (filtrosJson) params.set('filters', filtrosJson);
+    try {
+      const res = await fetch(`/api/admin/padron-productos?${params.toString()}`);
+      const json = (await res.json()) as { pks?: string[]; truncado?: boolean; error?: string };
+      if (!res.ok) {
+        setError(json.error ?? 'Error al seleccionar los productos');
+        return null;
+      }
+      if (json.truncado) {
+        notify.error('Se seleccionaron solo los primeros 100.000 productos del listado.');
+      }
+      return json.pks ?? [];
+    } catch {
+      setError('Error al seleccionar los productos');
+      return null;
+    }
+  }
+
+  async function toggleSeleccionPagina(checked: boolean) {
+    let pks = pksPagina;
+    if (checked && modoTodos && !pksListado) {
+      const pedidos = await pedirPksListado();
+      if (!pedidos) return;
+      setPksDelListado({ clave: claveListado, pks: pedidos });
+      pks = pedidos;
+    }
+    setSeleccionados((prev) => {
+      if (checked) return Array.from(new Set([...prev, ...pks]));
+      const enPagina = new Set(pks);
+      return prev.filter((pk) => !enPagina.has(pk));
+    });
+  }
+
+  const esDesktop = useMediaQuery('(min-width: 768px)', true);
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+  const [alturaFila, setAlturaFila] = useState(ALTURA_FILA_INICIAL);
+  const ventana = useVentanaVirtual(scrollEl, cantFilas, alturaFila);
+  const indicesVisibles = useMemo(
+    () => Array.from({ length: ventana.fin - ventana.inicio }, (_, i) => ventana.inicio + i),
+    [ventana.inicio, ventana.fin]
+  );
+
+  // El alto real de la fila depende de la fuente y del botón "Editar": se mide la primera.
+  useLayoutEffect(() => {
+    const h = scrollEl?.querySelector('tbody tr[data-fila]')?.getBoundingClientRect().height;
+    if (h && Math.abs(h - alturaFila) > 0.5) setAlturaFila(h);
+  }, [scrollEl, alturaFila, filaEn, tableColumns]);
+
+  // Otro filtro, orden o columnas: el listado vuelve arriba de todo.
+  useEffect(() => {
+    scrollEl?.scrollTo({ top: 0 });
+  }, [claveListado, scrollEl]);
+
   const checkHeaderRef = useRef<HTMLInputElement>(null);
-  const checkFilaRefs = useRef<Array<HTMLInputElement | null>>([]);
+  /** Casilleros dibujados, por número de fila (con la tabla virtual no están todos). */
+  const checkFilaRefs = useRef(new Map<number, HTMLInputElement>());
+  /** Fila a enfocar cuando termine de dibujarse (estaba fuera de la parte visible). */
+  const focoPendienteRef = useRef<number | null>(null);
 
   function enfocarCheck(indice: number) {
     if (indice < 0) {
       checkHeaderRef.current?.focus();
+      scrollEl?.scrollTo({ top: 0 });
       return;
     }
-    const el = checkFilaRefs.current[Math.min(indice, rows.length - 1)];
-    if (!el) return;
-    el.focus({ preventScroll: true });
-    el.closest('tr')?.scrollIntoView({ block: 'nearest' });
+    const destino = Math.min(indice, cantFilas - 1);
+    const el = checkFilaRefs.current.get(destino);
+    if (el) {
+      el.focus({ preventScroll: true });
+      el.closest('tr')?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    focoPendienteRef.current = destino;
+    if (scrollEl) {
+      scrollEl.scrollTop = Math.max(0, destino * alturaFila - scrollEl.clientHeight / 2);
+    }
   }
+
+  useEffect(() => {
+    const pendiente = focoPendienteRef.current;
+    if (pendiente === null) return;
+    const el = checkFilaRefs.current.get(pendiente);
+    if (!el) return;
+    focoPendienteRef.current = null;
+    el.focus({ preventScroll: true });
+  });
 
   /**
    * Flechas para moverse entre casilleros (Espacio tilda, nativo del checkbox).
@@ -168,7 +359,7 @@ export default function PadronProductosPage() {
    * `indice` -1 es el casillero del encabezado.
    */
   function onKeyDownCheck(e: KeyboardEvent<HTMLInputElement>, indice: number) {
-    const ultimo = rows.length - 1;
+    const ultimo = cantFilas - 1;
     let destino: number | null = null;
     if (e.key === 'ArrowDown') destino = Math.min(indice + 1, ultimo);
     else if (e.key === 'ArrowUp') destino = Math.max(indice - 1, -1);
@@ -180,7 +371,7 @@ export default function PadronProductosPage() {
     if (e.shiftKey && destino >= 0 && meta) {
       const pks = [indice, destino]
         .filter((i) => i >= 0)
-        .map((i) => String(rows[i]?.[meta.primaryKey] ?? ''))
+        .map((i) => String(filaEn(i)?.[meta.primaryKey] ?? ''))
         .filter(Boolean);
       setSeleccionados((prev) => Array.from(new Set([...prev, ...pks])));
     }
@@ -202,51 +393,146 @@ export default function PadronProductosPage() {
     return opts;
   }, [columnasSeleccionables]);
 
-  const cargar = useCallback(async () => {
+  /**
+   * Las columnas salen de la tabla en la base: si se agrega o se quita una, se acomodan las
+   * visibles. Quien veía todas pasa a ver también la nueva; al resto le aparece para tildar.
+   */
+  const aplicarMeta = useCallback(
+    (m: PadronMeta) => {
+      const anterior = metaRef.current;
+      // Cada respuesta trae un objeto nuevo con lo mismo: reemplazarlo cambiaría las
+      // columnas derivadas y volvería a disparar la carga, en bucle.
+      if (anterior && JSON.stringify(anterior) === JSON.stringify(m)) return;
+      metaRef.current = m;
+      setMeta(m);
+
+      const existentes = new Set(m.columns.map((c) => c.name));
+      const nuevas = anterior
+        ? m.columns.map((c) => c.name).filter((n) => !anterior.columns.some((c) => c.name === n))
+        : [];
+      setVisibleCols((prev) => {
+        if (prev.length === 0) return m.listDefaults;
+        const veiaTodas =
+          anterior !== null &&
+          anterior.columns.every((c) => c.name === anterior.primaryKey || prev.includes(c.name));
+        const next = [...prev.filter((c) => existentes.has(c)), ...(veiaTodas ? nuevas : [])];
+        return next.length === prev.length && next.every((c, i) => c === prev[i]) ? prev : next;
+      });
+      if (nuevas.length > 0) {
+        notify.success(
+          nuevas.length === 1
+            ? `Nueva columna en el padrón: ${nuevas[0]}`
+            : `Nuevas columnas en el padrón: ${nuevas.join(', ')}`
+        );
+      }
+    },
+    [notify]
+  );
+
+  /**
+   * Página actual o, con "Todos", el primer bloque (trae el total y los metadatos; el resto
+   * de los bloques los pide `cargarBloque` según lo que esté a la vista).
+   */
+  const cargar = useCallback(async (opts?: { refrescarEsquema?: boolean }) => {
+    const generacion = ++generacionRef.current;
+    bloquesEnCursoRef.current = new Set();
+    const clave = paramsListado(modoTodos ? 1 : page).toString();
     setLoading(true);
     setError('');
     try {
-      const params = new URLSearchParams({
-        page: String(page),
-        pageSize: String(pageSize),
-      });
-      if (q.trim()) params.set('q', q.trim());
-      if (searchColumn) params.set('searchColumn', searchColumn);
-      if (filtrosJson) params.set('filters', filtrosJson);
-      if (tableColumns.length > 0) {
-        params.set('columns', tableColumns.join(','));
-      }
-      // Sin `sortBy` el backend usa su columna por defecto (no hace falta leer `meta` acá).
-      if (sortBy) params.set('sortBy', sortBy);
-      params.set('sortDir', sortDir);
-
-      const res = await fetch(`/api/admin/padron-productos?${params.toString()}`);
+      const extra = opts?.refrescarEsquema ? '&refrescarEsquema=1' : '';
+      const res = await fetch(`/api/admin/padron-productos?${clave}${extra}`);
       if (res.status === 403) {
         router.replace('/dashboard');
         return;
       }
       const json = await res.json();
+      if (generacion !== generacionRef.current) return;
+      setClaveMostrada(clave);
       if (!res.ok) {
         setError(json.error ?? 'Error al cargar padrón');
         setRows([]);
+        guardarBloques(new Map());
+        setTotal(0);
         return;
       }
 
-      setRows(json.data ?? []);
+      const data: Row[] = json.data ?? [];
+      if (modoTodos) guardarBloques(new Map([[0, data]]));
+      else setRows(data);
       setTotal(json.total ?? 0);
       if (json.meta) {
-        const m = json.meta as PadronMeta;
-        setMeta(m);
-        if (visibleCols.length === 0 && m.listDefaults) {
-          setVisibleCols(m.listDefaults);
-        }
+        aplicarMeta(json.meta as PadronMeta);
       }
     } catch {
-      setError('Error al cargar padrón');
+      if (generacion === generacionRef.current) setError('Error al cargar padrón');
     } finally {
-      setLoading(false);
+      if (generacion === generacionRef.current) setLoading(false);
     }
-  }, [page, pageSize, q, searchColumn, filtrosJson, tableColumns, sortBy, sortDir, router, visibleCols.length]);
+  }, [paramsListado, modoTodos, page, router, guardarBloques, aplicarMeta]);
+
+  /** Con "Todos": trae un bloque si no está y descarta los más lejanos si sobran. */
+  const cargarBloque = useCallback(
+    async (bloque: number) => {
+      const enCurso = bloquesEnCursoRef.current;
+      if (bloquesRef.current.has(bloque) || enCurso.has(bloque)) return;
+      enCurso.add(bloque);
+      const generacion = generacionRef.current;
+      try {
+        const res = await fetch(`/api/admin/padron-productos?${paramsListado(bloque + 1)}`);
+        const json = await res.json();
+        if (generacion !== generacionRef.current) return;
+        if (!res.ok) {
+          setError(json.error ?? 'Error al cargar padrón');
+          return;
+        }
+        const next = new Map(bloquesRef.current);
+        next.set(bloque, json.data ?? []);
+        if (next.size > MAX_BLOQUES_EN_MEMORIA) {
+          const lejanos = [...next.keys()].sort(
+            (a, b) => Math.abs(b - bloque) - Math.abs(a - bloque)
+          );
+          for (const b of lejanos.slice(0, next.size - MAX_BLOQUES_EN_MEMORIA)) next.delete(b);
+        }
+        guardarBloques(next);
+        setTotal(json.total ?? 0);
+      } catch {
+        if (generacion === generacionRef.current) setError('Error al cargar padrón');
+      } finally {
+        enCurso.delete(bloque);
+      }
+    },
+    [paramsListado, guardarBloques]
+  );
+
+  // Pide los bloques de la parte visible. La espera evita pedir todo lo que se cruza
+  // al arrastrar la barra de scroll.
+  useEffect(() => {
+    if (!modoTodos || loading || ventana.fin <= ventana.inicio) return;
+    const timer = setTimeout(() => {
+      const desde = Math.floor(ventana.inicio / TAM_BLOQUE_TODOS);
+      const hasta = Math.floor((ventana.fin - 1) / TAM_BLOQUE_TODOS);
+      for (let b = desde; b <= hasta; b++) void cargarBloque(b);
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [modoTodos, loading, ventana.inicio, ventana.fin, bloques, cargarBloque]);
+
+  /** En el celular (cards, sin virtualizar): los bloques seguidos ya cargados y "Cargar más". */
+  const listadoMovil = useMemo(() => {
+    if (!modoTodos) return { filas: rows, siguienteBloque: null as number | null };
+    const claves = [...bloques.keys()].sort((a, b) => a - b);
+    const filas: Row[] = [];
+    let siguiente = claves[0] ?? 0;
+    for (const b of claves) {
+      if (b !== siguiente) break;
+      filas.push(...(bloques.get(b) ?? []));
+      siguiente++;
+    }
+    return {
+      filas,
+      siguienteBloque: siguiente * TAM_BLOQUE_TODOS < total ? siguiente : null,
+    };
+  }, [modoTodos, rows, bloques, total]);
 
   const recargarCatalogos = useCallback(() => {
     fetch('/api/admin/padron-productos/valores', { cache: 'no-store' })
@@ -372,7 +658,6 @@ export default function PadronProductosPage() {
   }
 
   function toggleVisibleCol(name: string) {
-    setTodasLasColumnas(false);
     setVisibleCols((prev) => {
       if (prev.includes(name)) return prev.filter((c) => c !== name);
       return [...prev, name];
@@ -382,7 +667,6 @@ export default function PadronProductosPage() {
 
   function toggleTodasLasColumnas(checked: boolean) {
     if (!meta) return;
-    setTodasLasColumnas(checked);
     setVisibleCols(
       checked ? meta.columns.map((c) => c.name) : meta.listDefaults
     );
@@ -414,20 +698,58 @@ export default function PadronProductosPage() {
     );
   }
 
-  async function sincronizarPadron(force = false) {
-    setError('');
-    if (!force) {
-      const ok = await notify.confirm({
-        title: 'Sincronizar padrón',
-        message:
-          'Se actualizará padron_final desde plexdr (productos) y proveedores Onze. Puede tardar varios minutos.',
-        confirmLabel: 'Sincronizar',
-        cancelLabel: 'Cancelar',
-        variant: 'warning',
-      });
-      if (!ok) return;
-    }
+  useEffect(() => {
+    if (!sincronizando) return;
+    const avisar = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('beforeunload', avisar);
+    return () => window.removeEventListener('beforeunload', avisar);
+  }, [sincronizando]);
 
+  const refrescarEstadoSync = useCallback(async (): Promise<CorridaSync | null> => {
+    try {
+      const res = await fetch('/api/admin/padron-productos/sync', { cache: 'no-store' });
+      const json = (await res.json()) as { enCurso?: CorridaSync | null; ultima?: CorridaSync | null };
+      setUltimoSync(json.ultima ?? null);
+      return json.enCurso ?? null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void refrescarEstadoSync();
+  }, [refrescarEstadoSync]);
+
+  async function sincronizarPadron() {
+    setError('');
+    const enCurso = await refrescarEstadoSync();
+    const ok = await notify.confirm(
+      enCurso
+        ? {
+            title: 'Ya hay un sync en curso',
+            message: `Ya hay un sync en curso (#${enCurso.runId}${
+              enCurso.requestedBy ? `, de ${enCurso.requestedBy}` : ''
+            }). Si continuás, se cancelará esa corrida y arrancará una nueva.`,
+            confirmLabel: 'Cancelar la anterior y empezar',
+            cancelLabel: 'Volver',
+            variant: 'warning',
+          }
+        : {
+            title: 'Sincronizar padrón ahora',
+            message:
+              'Actualiza padron_final desde plexdr (productos) y proveedores Onze. Puede tardar varios minutos. No cierres esta pestaña. Un fallo no afecta pedidos.',
+            confirmLabel: 'Sincronizar',
+            cancelLabel: 'Volver',
+            variant: 'warning',
+          }
+    );
+    if (!ok) return;
+    await ejecutarSync(Boolean(enCurso));
+  }
+
+  async function ejecutarSync(force: boolean) {
     setSincronizando(true);
     try {
       const res = await fetch('/api/admin/padron-productos/sync', {
@@ -441,75 +763,77 @@ export default function PadronProductosPage() {
         error?: string;
         message?: string;
         runId?: number;
-        plexdr?: { productosLeidos?: number; actualizados?: number };
-        proveedoresOnze?: { medicamentosLeidos?: number; actualizados?: number };
+        plexdr?: { productosLeidos?: number; actualizados?: number; insertados?: number } | null;
+        proveedoresOnze?: { medicamentosLeidos?: number; actualizados?: number } | null;
         failures?: Array<{ phase?: string; error?: string }>;
+        partial?: boolean;
       };
 
       if (res.status === 409 || json.code === 'ALREADY_RUNNING') {
         const forzar = await notify.confirm({
           title: 'Sync ya en curso',
           message:
-            json.message ??
-            json.error ??
-            'Ya hay un sync de padrón corriendo. ¿Cancelar el anterior y empezar uno nuevo?',
-          confirmLabel: 'Forzar nuevo',
-          cancelLabel: 'Esperar',
+            (json.message ?? 'Ya hay un sync de padrón corriendo.') +
+            ' Podés esperar a que termine o forzar uno nuevo, que cancela el anterior.',
+          confirmLabel: 'Cancelar la anterior y empezar',
+          cancelLabel: 'Volver',
           variant: 'warning',
         });
-        if (forzar) {
-          await sincronizarPadron(true);
-        }
+        if (forzar) await ejecutarSync(true);
         return;
       }
 
       if (!res.ok || json.ok === false) {
-        const detail =
-          json.failures?.map((f) => `${f.phase}: ${f.error}`).filter(Boolean).join(' · ') ||
+        const nombreFase = (f?: string) => (f === 'plexdr' ? 'Productos (plexdr)' : f === 'proveedores' ? 'Proveedores (Onze)' : f);
+        const detalle =
+          json.failures?.map((f) => `${nombreFase(f.phase)}: ${f.error}`).filter(Boolean).join(' · ') ||
           json.error ||
           json.message ||
           'No se pudo sincronizar el padrón';
-        notify.error(detail);
-        setError(detail);
+        const msg = json.partial ? `${detalle}. La otra fase sí terminó.` : detalle;
+        notify.error(msg, 'Falló el sync del padrón');
+        setError(msg);
         return;
       }
 
-      const plexdr = json.plexdr;
-      const prov = json.proveedoresOnze;
+      const n = (x?: number) => (x ?? 0).toLocaleString('es-AR');
       const partes = [
-        json.runId != null ? `run #${json.runId}` : null,
-        plexdr
-          ? `plexdr ${plexdr.actualizados ?? 0}/${plexdr.productosLeidos ?? 0}`
+        json.plexdr
+          ? `Productos leídos ${n(json.plexdr.productosLeidos)} · actualizados ${n(json.plexdr.actualizados)}` +
+            `${json.plexdr.insertados ? ` · nuevos ${n(json.plexdr.insertados)}` : ''} · fuente MySQL plexdr`
           : null,
-        prov
-          ? `proveedores ${prov.actualizados ?? 0}/${prov.medicamentosLeidos ?? 0}`
+        json.proveedoresOnze
+          ? `Proveedores: leídos ${n(json.proveedoresOnze.medicamentosLeidos)} · actualizados ${n(json.proveedoresOnze.actualizados)}`
           : null,
       ].filter(Boolean);
-      notify.success(
-        partes.length > 0
-          ? `Padrón sincronizado (${partes.join(' · ')})`
-          : 'Padrón sincronizado correctamente'
-      );
-      await cargar();
+      notify.success(partes.join('. '), `Padrón sincronizado — Corrida #${json.runId ?? ''}`);
+      await cargar({ refrescarEsquema: true });
     } catch {
-      notify.error('Error al sincronizar el padrón');
-      setError('Error al sincronizar el padrón');
+      notify.error('Error de red al sincronizar el padrón');
+      setError('Error de red al sincronizar el padrón');
     } finally {
       setSincronizando(false);
+      void refrescarEstadoSync();
     }
+  }
+
+  /** Búsqueda, filtros, columnas y orden de la tabla para exportar. */
+  function paramsExportacion(): URLSearchParams {
+    const params = new URLSearchParams({ sortBy, sortDir });
+    if (q.trim()) params.set('q', q.trim());
+    if (searchColumn) params.set('searchColumn', searchColumn);
+    if (filtrosJson) params.set('filters', filtrosJson);
+    if (tableColumns.length > 0) {
+      params.set('columns', tableColumns.join(','));
+    }
+    return params;
   }
 
   async function exportarExcel() {
     setExportando(true);
     setError('');
     try {
-      const params = new URLSearchParams({ sortBy, sortDir });
-      if (q.trim()) params.set('q', q.trim());
-      if (searchColumn) params.set('searchColumn', searchColumn);
-      if (filtrosJson) params.set('filters', filtrosJson);
-      if (tableColumns.length > 0) {
-        params.set('columns', tableColumns.join(','));
-      }
+      const params = paramsExportacion();
       const res = await fetch(`/api/admin/padron-productos/export?${params.toString()}`);
       if (res.status === 403) {
         router.replace('/dashboard');
@@ -535,7 +859,7 @@ export default function PadronProductosPage() {
       URL.revokeObjectURL(url);
       if (truncated) {
         setError(
-          'Se exportó un máximo de 100.000 filas. Acotá la búsqueda si necesitás el resto.'
+          'Se exportaron 1.048.575 filas, el máximo que admite una hoja de Excel. Acotá la búsqueda si necesitás el resto.'
         );
       }
     } catch {
@@ -547,6 +871,23 @@ export default function PadronProductosPage() {
 
   return (
     <div className={DATATABLE_PAGE_ROOT}>
+      {sincronizando && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="Sincronizando padrón"
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 px-4"
+        >
+          <div className="w-full max-w-sm rounded-xl bg-white p-6 text-center shadow-xl dark:bg-gray-900">
+            <DatabaseZap className="mx-auto h-8 w-8 animate-pulse text-blue-600" />
+            <p className="mt-3 font-semibold text-gray-900 dark:text-gray-100">Sincronizando padrón…</p>
+            <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
+              No cierres esta pestaña: si se cierra, el sync se cancela y el padrón queda como estaba. Puede tardar
+              varios minutos.
+            </p>
+          </div>
+        </div>
+      )}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2">
           <Link
@@ -561,6 +902,7 @@ export default function PadronProductosPage() {
               <Table2 className="h-5 w-5 text-blue-600" />
               Padrón productos
             </h1>
+            {ultimoSync && <IndicadorUltimoSync corrida={ultimoSync} />}
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -570,21 +912,18 @@ export default function PadronProductosPage() {
             onClick={() => void sincronizarPadron()}
             disabled={loading || sincronizando || exportando}
             loading={sincronizando}
-            title="Actualiza padron_final desde plexdr y proveedores Onze"
+            title="Sincronizar padrón: actualiza padron_final desde plexdr y proveedores Onze"
+            aria-label="Sincronizar padrón"
           >
-            <DatabaseZap className="h-4 w-4 mr-1" />
-            Sincronizar padrón
+            <DatabaseZap className="h-4 w-4" />
           </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => void exportarExcel()}
-            disabled={loading || exportando || sincronizando || !meta}
-            loading={exportando}
-          >
-            <FileSpreadsheet className="h-4 w-4 mr-1" />
-            Exportar Excel
-          </Button>
+          <PadronMenuExcel
+            disabled={!meta || loading || exportando || sincronizando}
+            exportando={exportando}
+            onExportar={() => void exportarExcel()}
+            onPlantilla={() => setPlantillaOpen(true)}
+            onImportar={() => setImportarOpen(true)}
+          />
           <Button
             size="sm"
             variant="outline"
@@ -599,11 +938,12 @@ export default function PadronProductosPage() {
           <Button
             size="sm"
             variant="outline"
-            onClick={() => void cargar()}
+            onClick={() => void cargar({ refrescarEsquema: true })}
+            title="Actualizar: recarga los datos y las columnas de la tabla (por si se agregó alguna)"
+            aria-label="Actualizar"
             disabled={loading || sincronizando}
           >
-            <RefreshCw className="h-4 w-4 mr-1" />
-            Actualizar
+            <RefreshCw className="h-4 w-4" />
           </Button>
         </div>
       </div>
@@ -689,13 +1029,12 @@ export default function PadronProductosPage() {
                       <input
                         type="checkbox"
                         checked={
-                          todasLasColumnas ||
                           c.name === meta.primaryKey ||
                           visibleCols.includes(c.name) ||
                           (visibleCols.length === 0 &&
                             meta.listDefaults.includes(c.name))
                         }
-                        disabled={c.name === meta.primaryKey || todasLasColumnas}
+                        disabled={c.name === meta.primaryKey}
                         onChange={() => toggleVisibleCol(c.name)}
                       />
                       {c.name}
@@ -734,17 +1073,20 @@ export default function PadronProductosPage() {
                 : 'Código, producto, categoría…'
             }
           />
-          {loading ? (
+          {/* Al recargar el mismo listado (Actualizar, después de editar) la tabla queda a la vista. */}
+          {loading && claveMostrada !== claveActual ? (
             <div className="flex flex-1 items-center justify-center py-8">
               <PageSpinner />
             </div>
-          ) : rows.length === 0 ? (
+          ) : cantFilas === 0 ? (
             <p className="px-5 py-6 text-sm text-gray-500">Sin registros.</p>
           ) : (
             <>
-            <div className="datatable-rows-scroll row-start-2 min-h-0 overflow-auto overscroll-contain md:hidden print:hidden">
+            {/* Solo una de las dos vistas: la oculta con `hidden` igual crearía todos sus nodos. */}
+            {!esDesktop ? (
+            <div className="datatable-rows-scroll row-start-2 min-h-0 overflow-auto overscroll-contain print:hidden">
               <PadronListMobile
-                rows={rows}
+                rows={listadoMovil.filas}
                 columns={tableColumns}
                 primaryKey={meta?.primaryKey ?? ''}
                 seleccionados={seleccionadosSet}
@@ -752,8 +1094,20 @@ export default function PadronProductosPage() {
                 onEditar={(pk) => void abrirEditar(pk)}
                 formatCell={formatCell}
               />
+              {listadoMovil.siguienteBloque !== null && (
+                <div className="flex justify-center p-3">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void cargarBloque(listadoMovil.siguienteBloque ?? 0)}
+                  >
+                    Cargar más ({listadoMovil.filas.length} de {total})
+                  </Button>
+                </div>
+              )}
             </div>
-            <DatatableScrollArea fill className="row-start-2 hidden min-h-0 md:block">
+            ) : (
+            <DatatableScrollArea ref={setScrollEl} fill className="row-start-2 min-h-0">
               <table className="w-full min-w-max text-sm">
                 <thead className={DATATABLE_STICKY_THEAD}>
                   <tr>
@@ -761,8 +1115,16 @@ export default function PadronProductosPage() {
                       <input
                         ref={checkHeaderRef}
                         type="checkbox"
-                        aria-label="Seleccionar todos los de esta página"
-                        title="Seleccionar todos los de esta página (flechas para moverse, Espacio para tildar)"
+                        aria-label={
+                          modoTodos
+                            ? `Seleccionar los ${total} productos del listado`
+                            : 'Seleccionar todos los de esta página'
+                        }
+                        title={`${
+                          modoTodos
+                            ? `Seleccionar los ${total} productos del listado`
+                            : 'Seleccionar todos los de esta página'
+                        } (flechas para moverse, Espacio para tildar)`}
                         checked={todosLaPaginaTildados}
                         onChange={(e) => toggleSeleccionPagina(e.target.checked)}
                         onKeyDown={(e) => onKeyDownCheck(e, -1)}
@@ -800,12 +1162,30 @@ export default function PadronProductosPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {rows.map((row, indice) => {
+                  {/* Tabla virtual: solo se dibujan las filas cerca de la parte visible. */}
+                  {ventana.rellenoArriba > 0 && (
+                    <tr aria-hidden style={{ height: ventana.rellenoArriba }} />
+                  )}
+                  {indicesVisibles.map((indice) => {
+                    const row = filaEn(indice);
+                    if (!row) {
+                      return (
+                        <tr key={indice} style={{ height: alturaFila }}>
+                          <td
+                            colSpan={tableColumns.length + 2}
+                            className="px-3 text-xs text-gray-400"
+                          >
+                            Cargando…
+                          </td>
+                        </tr>
+                      );
+                    }
                     const pk = meta ? String(row[meta.primaryKey] ?? '') : '';
                     const tildado = seleccionadosSet.has(pk);
                     return (
                       <tr
-                        key={pk}
+                        key={indice}
+                        data-fila
                         className={`scroll-mt-10 focus-within:shadow-[inset_3px_0_0_0_#2563eb] ${
                           tildado ? 'bg-blue-50/60' : 'hover:bg-gray-50'
                         }`}
@@ -813,7 +1193,12 @@ export default function PadronProductosPage() {
                         <td className="px-3 py-2">
                           <input
                             ref={(el) => {
-                              checkFilaRefs.current[indice] = el;
+                              if (!el) return;
+                              const refs = checkFilaRefs.current;
+                              refs.set(indice, el);
+                              return () => {
+                                if (refs.get(indice) === el) refs.delete(indice);
+                              };
                             }}
                             type="checkbox"
                             aria-label={`Seleccionar ${pk}`}
@@ -843,9 +1228,13 @@ export default function PadronProductosPage() {
                       </tr>
                     );
                   })}
+                  {ventana.rellenoAbajo > 0 && (
+                    <tr aria-hidden style={{ height: ventana.rellenoAbajo }} />
+                  )}
                 </tbody>
               </table>
             </DatatableScrollArea>
+            )}
             <DatatableFooter
               paginaActual={page}
               onPaginaChange={setPage}
@@ -884,6 +1273,43 @@ export default function PadronProductosPage() {
               `${r.actualizados} producto${r.actualizados === 1 ? '' : 's'} actualizado${
                 r.actualizados === 1 ? '' : 's'
               } (${r.columnas.join(', ')})`
+            );
+            void cargar();
+            recargarCatalogos();
+          }}
+        />
+      )}
+
+      {plantillaOpen && meta && (
+        <PadronPlantillaExportar
+          meta={meta}
+          columnasTabla={tableColumns}
+          totalTabla={total}
+          paramsTabla={paramsExportacion()}
+          onCerrar={() => setPlantillaOpen(false)}
+        />
+      )}
+
+      {importarOpen && meta && (
+        <PadronImportarModificaciones
+          catalogos={catalogos}
+          confirmar={({ title, message, confirmLabel }) =>
+            notify.confirm({
+              title,
+              message,
+              confirmLabel,
+              cancelLabel: 'Cancelar',
+              variant: 'warning',
+            })
+          }
+          onCerrar={() => setImportarOpen(false)}
+          onAplicado={(r) => {
+            setImportarOpen(false);
+            notify.success(
+              `${r.actualizados} producto${r.actualizados === 1 ? '' : 's'} actualizado${
+                r.actualizados === 1 ? '' : 's'
+              } (${Object.keys(r.cambiosPorColumna).join(', ')})`,
+              'Modificaciones importadas'
             );
             void cargar();
             recargarCatalogos();

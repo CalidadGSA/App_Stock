@@ -6,6 +6,10 @@ import {
 } from '@/lib/inventario/detalle-diferencias-mes';
 import { valorDiferencia } from '@/lib/inventario/diferencia-valorizada';
 import { getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
+import {
+  excluidoDeMetricasDiferencias,
+  productosExcluidosDeMetricasDiferencias,
+} from '@/lib/inventario/exclusion-metricas-diferencias';
 
 export type DiferenciasValorAgregado = {
   /** Suma de diferencias en valor cuando la diferencia en unidades es &gt; 0. */
@@ -70,7 +74,10 @@ export async function cargarDiferenciasValorInventarioPorSucursal(
 ): Promise<Map<number, DiferenciasValorAgregado>> {
   const porSucursal = new Map<number, DiferenciasValorAgregado>();
 
-  const controles = await cargarControlesCerradosDelMes(admin, year, month1_12);
+  const [controles, excluidos] = await Promise.all([
+    cargarControlesCerradosDelMes(admin, year, month1_12),
+    productosExcluidosDeMetricasDiferencias(),
+  ]);
   if (controles.length === 0) return porSucursal;
   const sucursalPorControl = new Map(controles.map((c) => [c.id, c.sucursal_id]));
 
@@ -106,6 +113,7 @@ export async function cargarDiferenciasValorInventarioPorSucursal(
         if (diffCajas === 0 && diffUnidades === 0) continue;
 
         const pid = String(r.producto_id_sistema ?? '').trim();
+        if (excluidoDeMetricasDiferencias(excluidos, pid)) continue;
         const valor = valorDiferencia(
           diffCajas,
           diffUnidades,

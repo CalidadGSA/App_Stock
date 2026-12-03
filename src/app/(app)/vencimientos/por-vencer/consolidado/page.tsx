@@ -44,6 +44,8 @@ import {
   usePaginacionServidor,
 } from '@/components/list/datatable-pagination';
 import { tamPaginaToPageSizeParam } from '@/lib/api/pagination';
+import { formatearCantidadVencimiento } from '@/lib/vencimientos/cantidad-vencimiento';
+import { cargarDrogasProductos } from '@/lib/productos/drogas-client';
 
 interface ConsolidadoItem {
   id: string;
@@ -55,7 +57,11 @@ interface ConsolidadoItem {
   laboratorio: string | null;
   fecha_vencimiento: string;
   fecha_registro?: string;
+  /** Operador que cargó la línea. */
+  cargado_por?: string | null;
   cantidad: number;
+  /** Unidades sueltas (fraccionables). */
+  cantidad_unidades?: number | null;
   /** Unidades vendidas registradas (suma histórica vía por-vencer) */
   cantidad_vendida_acumulada?: number;
   vendido?: number;
@@ -208,10 +214,12 @@ export default function PorVencerConsolidadoPage() {
   async function exportarExcelFiltrado() {
     if (total === 0) return;
     const exportItems = await fetchTodosFiltrados();
+    const drogas = await cargarDrogasProductos(exportItems.map((r) => r.producto_id_sistema));
     const headers = [
       'Sucursal',
       'Producto',
       'Presentacion',
+      'Droga',
       'Laboratorio',
       'Codigo barras',
       'Cat. padron',
@@ -219,7 +227,8 @@ export default function PorVencerConsolidadoPage() {
       'Carga',
       'Vencimiento',
       'Dias',
-      'Restante',
+      'Restante (cajas)',
+      'Unidades',
       'Vendido',
       'Monto',
       'Descuento',
@@ -230,6 +239,7 @@ export default function PorVencerConsolidadoPage() {
         r.sucursal_nombre || `Sucursal ${r.sucursal_id}`,
         r.descripcion,
         r.presentacion ?? '',
+        drogas[String(r.producto_id_sistema ?? '').trim()] ?? '',
         r.laboratorio ?? '',
         r.codigo_barras,
         r.cat_macro ?? '',
@@ -238,6 +248,7 @@ export default function PorVencerConsolidadoPage() {
         formatDate(r.fecha_vencimiento),
         dias,
         Number(r.cantidad ?? 0).toFixed(0),
+        Number(r.cantidad_unidades ?? 0).toFixed(0),
         Number(r.cantidad_vendida_acumulada ?? 0).toFixed(0),
         r.monto != null ? Number(r.monto).toFixed(2) : '',
         typeof r.descuento_aplicado === 'number' ? `-${Math.abs(r.descuento_aplicado)}%` : '',
@@ -286,7 +297,7 @@ export default function PorVencerConsolidadoPage() {
         r.presentacion ?? '',
         r.codigo_barras,
         formatDate(r.fecha_vencimiento),
-        Number(r.cantidad ?? 0).toFixed(0),
+        formatearCantidadVencimiento(r.cantidad, r.cantidad_unidades),
         Number(r.cantidad_vendida_acumulada ?? 0).toFixed(0),
         r.monto != null ? formatMoneda(r.monto) : '—',
         typeof r.descuento_aplicado === 'number' ? `-${Math.abs(r.descuento_aplicado)}%` : '—',
@@ -602,7 +613,7 @@ export default function PorVencerConsolidadoPage() {
                     const color = colorVencimiento(dias);
                     const vendHist = Number(r.cantidad_vendida_acumulada) || 0;
                     const rest = Number(r.cantidad) || 0;
-                    const liquidado = rest <= 0;
+                    const liquidado = rest <= 0 && !(Number(r.cantidad_unidades) > 0);
                     return (
                       <tr
                         key={r.id}
@@ -636,6 +647,11 @@ export default function PorVencerConsolidadoPage() {
                         </td>
                         <td className="px-4 py-2 align-top text-xs whitespace-nowrap text-gray-700 dark:text-gray-300">
                           {formatDateTime(r.fecha_registro)}
+                          {r.cargado_por ? (
+                            <span className="block whitespace-normal text-[10px] leading-tight text-gray-500 dark:text-gray-400">
+                              {r.cargado_por}
+                            </span>
+                          ) : null}
                         </td>
                         <td className="px-4 py-2 align-top text-xs">
                           <div className="flex flex-col gap-0.5">
@@ -650,7 +666,7 @@ export default function PorVencerConsolidadoPage() {
                           </div>
                         </td>
                         <td className="px-4 py-2 align-top text-right text-xs text-gray-800 dark:text-gray-200">
-                          {Number(r.cantidad ?? 0).toFixed(0)}
+                          {formatearCantidadVencimiento(r.cantidad, r.cantidad_unidades)}
                         </td>
                         <td className="px-4 py-2 align-top text-right text-xs text-gray-800 dark:text-gray-200">
                           {Number(r.cantidad_vendida_acumulada ?? 0).toFixed(0)}

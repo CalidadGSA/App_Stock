@@ -3,7 +3,11 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 export type DiferenciaSucursalCajasUnidades = {
   cajas: number;
   unidades: number;
+  /** Operador del control de sucursal donde se contó la línea (solo en el mapa de auditoría). */
+  operador?: string | null;
 };
+
+type NombreOperador = { nombrecompleto?: string | null };
 
 function clavesProductoId(id: string | number | null | undefined): string[] {
   const s = String(id ?? '').trim();
@@ -45,7 +49,19 @@ type FilaOrigenSucursal = {
   stock_real_cajas: number | null;
   stock_real_unidades: number | null;
   fecha_registro: string | null;
+  controles_inventario?:
+    | { operadores?: NombreOperador | NombreOperador[] | null }
+    | Array<{ operadores?: NombreOperador | NombreOperador[] | null }>
+    | null;
 };
+
+function operadorDeFila(row: FilaOrigenSucursal): string | null {
+  const cab = Array.isArray(row.controles_inventario)
+    ? row.controles_inventario[0]
+    : row.controles_inventario;
+  const op = Array.isArray(cab?.operadores) ? cab?.operadores[0] : cab?.operadores;
+  return String(op?.nombrecompleto ?? '').trim() || null;
+}
 
 /**
  * Diferencia que la sucursal marcó al ajustar (línea origen con `auditado = 1`).
@@ -69,7 +85,7 @@ export async function cargarDiferenciasSucursalPorProducto(
     const { data, error } = await admin
       .from('controles_inventario_detalle')
       .select(
-        'producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, fecha_registro, controles_inventario!inner(sucursal_id)'
+        'producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, fecha_registro, controles_inventario!inner(sucursal_id, operadores(nombrecompleto))'
       )
       .eq('controles_inventario.sucursal_id', sucursalId)
       .eq('auditado', 1)
@@ -96,8 +112,9 @@ export async function cargarDiferenciasSucursalPorProducto(
       row.stock_real_unidades
     );
     if (!dif) continue;
+    const conOperador = { ...dif, operador: operadorDeFila(row) };
     for (const k of clavesProductoId(pid)) {
-      out.set(k, dif);
+      out.set(k, conOperador);
     }
   }
 

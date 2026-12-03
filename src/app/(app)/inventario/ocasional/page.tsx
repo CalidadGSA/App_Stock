@@ -6,7 +6,12 @@ import Link from 'next/link';
 import { ArrowLeft, AlertTriangle } from 'lucide-react';
 import { PageSpinner } from '@/components/ui/spinner';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import {
+  MAX_DESCRIPCION_OCASIONAL,
+  MOTIVO_OCASIONAL_OTRO,
+  MOTIVOS_INVENTARIO_OCASIONAL,
+  validarMotivoOcasional,
+} from '@/lib/inventario/motivos-ocasional';
 import { useMaintenanceStatus } from '@/components/MaintenanceGuard';
 import { useAppNotify } from '@/components/notifications/AppNotificationProvider';
 
@@ -15,15 +20,18 @@ export default function NuevoInventarioOcasionalPage() {
   const notify = useAppNotify();
   const { maintenance } = useMaintenanceStatus();
   const [motivo, setMotivo] = useState('');
+  const [descripcion, setDescripcion] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const descripcionObligatoria = motivo === MOTIVO_OCASIONAL_OTRO;
 
   async function crearInventario(confirmOverride = false) {
     return fetch('/api/inventario/ocasional', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        motivo: motivo.trim(),
+        motivo,
+        descripcion: descripcion.trim() || undefined,
         confirm_override: confirmOverride || undefined,
       }),
     });
@@ -31,8 +39,9 @@ export default function NuevoInventarioOcasionalPage() {
 
   async function handleCrear() {
     setError('');
-    if (!motivo.trim()) {
-      setError('El motivo es obligatorio.');
+    const errorMotivo = validarMotivoOcasional(motivo, descripcion);
+    if (errorMotivo) {
+      setError(errorMotivo);
       return;
     }
     setLoading(true);
@@ -107,7 +116,7 @@ export default function NuevoInventarioOcasionalPage() {
         <div className="border-b border-gray-100 px-6 py-4">
           <h2 className="text-sm font-semibold text-gray-900">Inventario ocasional</h2>
           <p className="text-xs text-gray-500 mt-1">
-            Ingresá el motivo de este inventario ocasional.
+            Elegí el motivo de este inventario ocasional. La descripción es opcional, salvo con «Otro».
           </p>
         </div>
         <div className="px-6 py-5">
@@ -118,13 +127,55 @@ export default function NuevoInventarioOcasionalPage() {
             }}
             className="flex flex-col gap-4"
           >
-            <Input
-              label="Motivo"
-              value={motivo}
-              onChange={(e) => setMotivo(e.target.value)}
-              placeholder="Ej: Recuento góndola perfumería"
-              required
-            />
+            <div className="flex flex-col gap-1">
+              <label htmlFor="motivo-ocasional" className="text-sm font-medium text-gray-700">
+                Motivo <span className="text-red-600">*</span>
+              </label>
+              <select
+                id="motivo-ocasional"
+                value={motivo}
+                onChange={(e) => setMotivo(e.target.value)}
+                required
+                className="rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm text-gray-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+              >
+                <option value="" disabled>
+                  Elegí un motivo…
+                </option>
+                {MOTIVOS_INVENTARIO_OCASIONAL.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label htmlFor="descripcion-ocasional" className="text-sm font-medium text-gray-700">
+                Descripción{' '}
+                {descripcionObligatoria ? (
+                  <span className="text-red-600">*</span>
+                ) : (
+                  <span className="font-normal text-gray-400">(opcional)</span>
+                )}
+              </label>
+              <textarea
+                id="descripcion-ocasional"
+                value={descripcion}
+                onChange={(e) => setDescripcion(e.target.value)}
+                required={descripcionObligatoria}
+                maxLength={MAX_DESCRIPCION_OCASIONAL}
+                rows={3}
+                placeholder={
+                  descripcionObligatoria
+                    ? 'Contá cuál es el motivo'
+                    : 'Ej: Recuento góndola perfumería'
+                }
+                className="resize-y rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+              />
+              <p className="text-right text-xs text-gray-400">
+                {descripcion.length}/{MAX_DESCRIPCION_OCASIONAL}
+              </p>
+            </div>
 
             {maintenance && (
               <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800">

@@ -11,6 +11,10 @@ import {
 } from '@/lib/inventario/base-productos-drogueria';
 import { esSucursalDrogueria } from '@/lib/sucursales/drogueria';
 import { ymdAddDays, rangoFechasArgentinaIso } from '@/lib/utils';
+import {
+  excluidoDeMetricasDiferencias,
+  productosExcluidosDeMetricasDiferencias,
+} from '@/lib/inventario/exclusion-metricas-diferencias';
 import { rangoIsoRegistroTrimestre } from '@/lib/inventario/trimestre-periodo';
 import { sumarCantidadVendidaPorDetalle } from '@/lib/vencimientos-detalle-ventas';
 
@@ -289,6 +293,10 @@ async function idsProductosInventarioTrimestrePorOrigen(
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(fechaInicio, fechaFin);
   const ids = new Set<string>();
   let offset = 0;
+  // Las diferencias de productos baratos no cuentan en los informes; lo inventariado sí.
+  const excluidos = opts.soloConDiferencia
+    ? await productosExcluidosDeMetricasDiferencias()
+    : new Set<string>();
 
   while (true) {
     let q = admin
@@ -303,7 +311,8 @@ async function idsProductosInventarioTrimestrePorOrigen(
       .range(offset, offset + DIFERENCIA_INVENTARIO_CHUNK - 1);
 
     if (opts.soloConDiferencia) {
-      q = q.eq('con_diferencias', 1);
+      // Sin las diferencias marcadas como no imputables a la sucursal (migración 044).
+      q = q.eq('con_diferencias', 1).eq('excluida_metricas', false);
     }
     if (opts.sucId != null) {
       q = q.eq('controles_inventario.sucursal_id', opts.sucId);
@@ -336,7 +345,7 @@ async function idsProductosInventarioTrimestrePorOrigen(
       if (opts.origen === 'cadena' && esAud) continue;
       if (opts.origen === 'auditoria' && !esAud) continue;
       const pid = String(raw.producto_id_sistema ?? '').trim();
-      if (pid) ids.add(pid);
+      if (pid && !excluidoDeMetricasDiferencias(excluidos, pid)) ids.add(pid);
     }
     if (batch.length < DIFERENCIA_INVENTARIO_CHUNK) break;
     offset += DIFERENCIA_INVENTARIO_CHUNK;

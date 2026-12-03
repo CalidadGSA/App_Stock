@@ -60,6 +60,61 @@ export const MANUAL_NAV_CONTENT: Record<string, ManualPageDef> = {
       },
     ],
   },
+  estado: {
+    id: 'estado',
+    label: 'Estado',
+    eyebrow: 'Panel principal',
+    title: 'Estado de la sucursal',
+    blocks: [
+      {
+        type: 'paragraph',
+        text: 'Lo que la sucursal tiene pendiente hoy, en una sola pantalla. Cada sección muestra la cantidad y se despliega para ver el detalle.',
+      },
+      {
+        type: 'list',
+        items: [
+          'Envíos interfarmacia sin recibir: lo que otra sucursal envió y todavía no se confirmó como recibido.',
+          'Pendientes de entrega: vales generados por la sucursal que todavía no se entregaron.',
+          'Facturas sin cargar en el ERP: facturas de droguería con 2 días o más que todavía no se cargaron.',
+          'Facturas cargadas con diferencia: facturas cargadas con cantidades distintas a las de la droguería.',
+          'Quiebres: productos con mínimo que están en 0 según el pedido diario de Abastecimiento, con las unidades sugeridas y el costo estimado. Se puede buscar y filtrar por macro categoría (según la categoría de stock del padrón, la misma regla que inventarios) y por clase ABC, e imprimir en PDF lo que se está mostrando.',
+        ],
+      },
+      {
+        type: 'callout',
+        title: 'Descartar una factura cargada con diferencia',
+        text: 'Si la factura está bien cargada aunque tenga diferencia (por ejemplo, la droguería mandó un reemplazo), usá «Descartar» e indicá el motivo, que es obligatorio. Deja de contar en esta pantalla y se puede restaurar después.',
+        variant: 'tip',
+        permission: 'estado.descartar_cargadas_diferencia',
+      },
+      {
+        type: 'callout',
+        title: 'Otras sucursales',
+        text: 'Arriba podés elegir otra sucursal. Además se ven los resúmenes de todas las sucursales: facturas atrasadas por cargar y quiebres por sucursal (comparados con el pedido más completo de cada una en los últimos 7 días).',
+        variant: 'info',
+        soloAdmin: true,
+      },
+    ],
+  },
+  'stock-psicotropicos': {
+    id: 'stock-psicotropicos',
+    label: 'Psicotrópicos en stock',
+    eyebrow: 'Panel principal',
+    title: 'Psicotrópicos en stock',
+    blocks: [
+      {
+        type: 'paragraph',
+        text: 'Listado de los psicotrópicos con existencia en la sucursal, con su laboratorio y stock actual.',
+      },
+      {
+        type: 'list',
+        items: [
+          'Buscá por producto, laboratorio o código.',
+          'Descargá el listado en PDF para imprimirlo: lleva la sucursal, la fecha y el operador en el encabezado.',
+        ],
+      },
+    ],
+  },
   'inventario-nuevo': {
     id: 'inventario-nuevo',
     label: 'Inventario diario',
@@ -125,6 +180,41 @@ export const MANUAL_NAV_CONTENT: Record<string, ManualPageDef> = {
       },
     ],
   },
+  'inventario-stock-negativo': {
+    id: 'inventario-stock-negativo',
+    label: 'Inventario stock negativo',
+    eyebrow: 'Inventario',
+    title: 'Inventario stock negativo',
+    blocks: [
+      {
+        type: 'paragraph',
+        text: 'Abre un inventario con los productos de la sucursal que tienen stock negativo en el sistema, para contarlos y corregirlos.',
+      },
+      {
+        type: 'steps',
+        steps: [
+          {
+            title: 'Elegir la categoría',
+            text: 'Elegí la categoría macro. Cada opción muestra cuántos productos tienen stock negativo; si no hay ninguno, no se puede elegir.',
+          },
+          {
+            title: 'Abrir el inventario',
+            text: 'Se traen hasta 50 productos, del más negativo al menos negativo. Podés agregar una descripción opcional (por ejemplo, «góndola 3»).',
+          },
+          {
+            title: 'Contar y cerrar',
+            text: 'El stock de sistema se consulta al abrir cada producto. Se cuenta y se cierra como cualquier inventario.',
+          },
+        ],
+      },
+      {
+        type: 'callout',
+        title: 'Productos que ya se contaron',
+        text: 'Los productos que ya están en otro inventario abierto o que se contaron y esperan el ajuste no se vuelven a traer: aparecen como «esperan ajuste».',
+        variant: 'info',
+      },
+    ],
+  },
   'inventario-auditoria': {
     id: 'inventario-auditoria',
     label: 'Auditoría de stock',
@@ -162,6 +252,97 @@ export const MANUAL_NAV_CONTENT: Record<string, ManualPageDef> = {
           { title: 'Contar', text: 'Los productos pendientes quedan arriba; los ya contados, abajo.' },
           { title: 'Cerrar', text: 'Revisá diferencias antes de dar por finalizada la auditoría.' },
         ],
+      },
+    ],
+  },
+  'generar-informe': {
+    id: 'generar-informe',
+    label: 'Generar informe',
+    eyebrow: 'Inventario',
+    title: 'Informe de auditoría',
+    blocks: [
+      {
+        type: 'paragraph',
+        text: 'Arma el informe de auditoría de stock y cumplimiento de procedimientos de la sucursal en la que estás. El puntaje arranca en 100 y se actualiza mientras completás.',
+      },
+      {
+        type: 'steps',
+        steps: [
+          {
+            title: 'Datos generales',
+            text: 'Fecha, auditor/a y responsable presente en la sucursal. La sucursal es la de la sesión.',
+          },
+          {
+            title: 'Resultado del conteo y pendientes',
+            text: 'Cargá bien contados, mal recontados, mal facturados y los de origen no detectado (los productos auditados son la suma; todos menos los bien contados cuentan como diferencia). Cargá también los pendientes de entrega por antigüedad y los envíos interfarmacia sin recepcionar: debajo se muestran los de hoy según Onze y «Usar estos datos» los completa.',
+          },
+          {
+            title: 'Atraso del inventario diario',
+            text: 'Se calcula solo: avance real contra el esperado hasta ayer.',
+          },
+          {
+            title: 'Checklist de procedimientos',
+            text: 'Marcá «Cumple» o «No cumple» en cada procedimiento, con un comentario si hace falta. Cada «No cumple» resta 5 puntos.',
+          },
+          {
+            title: 'Anotaciones finales',
+            text: 'Observaciones, compromisos o acciones correctivas acordadas, responsable de las acciones y fecha de seguimiento.',
+          },
+          {
+            title: 'Generar',
+            text: '«Generar PDF» descarga el informe.',
+          },
+        ],
+      },
+      {
+        type: 'callout',
+        title: 'SharePoint y correo',
+        text: 'Si está configurado, al generar el informe también se sube a SharePoint, en la carpeta del año y del mes auditado, y se envía por correo a la sucursal con el PDF adjunto. Debajo del botón se ve a qué correo va y en qué carpeta queda. Si algo falla, «Reintentar» lo vuelve a enviar sin generar el informe de nuevo. Si lo regenerás el mismo día, el archivo de SharePoint se reemplaza y la sucursal recibe otro correo.',
+        variant: 'info',
+      },
+      {
+        type: 'callout',
+        title: 'Auditoría de un mes anterior',
+        text: 'Si auditás un mes a principios del siguiente (por ejemplo, noviembre en los primeros días de diciembre), elegí ese mes en «Carpeta del mes auditado». Hasta el día 10 se sugiere solo el mes anterior cuando la sucursal todavía no tiene informe de ese mes.',
+        variant: 'tip',
+      },
+      {
+        type: 'callout',
+        title: 'Lo cargado no se pierde',
+        text: 'Lo que vas completando queda guardado en el navegador hasta que generes otro informe o cambie el día. «Empezar un informe nuevo» lo borra.',
+        variant: 'info',
+      },
+    ],
+  },
+  'inventario-laboratorio': {
+    id: 'inventario-laboratorio',
+    label: 'Inventario por laboratorio',
+    eyebrow: 'Inventario',
+    title: 'Inventario por laboratorio',
+    blocks: [
+      {
+        type: 'paragraph',
+        text: 'Abre un inventario con todos los productos activos de Farma de un laboratorio, en orden alfabético, en la sucursal en la que estás.',
+      },
+      {
+        type: 'steps',
+        steps: [
+          { title: 'Elegir el laboratorio', text: 'Buscalo por nombre (por ejemplo, «BAGO») y seleccionalo.' },
+          {
+            title: 'Abrir el inventario',
+            text: 'Podés agregar una descripción opcional, por ejemplo el motivo del control.',
+          },
+          {
+            title: 'Contar y cerrar',
+            text: 'El stock de sistema se consulta al abrir cada producto. Se cuenta y se cierra como cualquier inventario.',
+          },
+        ],
+      },
+      {
+        type: 'callout',
+        title: 'Lo hace auditoría',
+        text: 'Es un control de auditoría: sus diferencias no vuelven a aparecer en la auditoría de stock.',
+        variant: 'info',
       },
     ],
   },
@@ -214,6 +395,19 @@ export const MANUAL_NAV_CONTENT: Record<string, ManualPageDef> = {
           'Se puede filtrar por fecha, operador y tipo de inventario de origen.',
           'Se pueden exportar las diferencias en un PDF.',
         ],
+      },
+      {
+        type: 'callout',
+        title: 'Corregir un conteo',
+        text: 'Con «Editar» en la línea se cambia el stock real contado. Se puede mientras la línea no esté ajustada; para corregir una que no dio diferencia, elegí «Todas (contadas)» en los filtros. Las líneas sin diferencia quedan bloqueadas (marca «Período ajustado») cuando ya se exportó el ajuste del período.',
+        variant: 'info',
+      },
+      {
+        type: 'callout',
+        title: 'Excluir diferencias de los KPIs',
+        text: 'Tildá las diferencias que no son responsabilidad de la sucursal y usá la barra de exclusión: dejan de contar en los KPIs y las métricas, pero siguen en el listado.',
+        variant: 'tip',
+        permission: 'inventario.excluir_diferencias',
       },
     ],
   },
@@ -273,6 +467,13 @@ export const MANUAL_NAV_CONTENT: Record<string, ManualPageDef> = {
           'Podés filtrar por fecha y estado del control.',
         ],
       },
+      {
+        type: 'callout',
+        title: 'Eliminar un control',
+        text: 'Un control cargado por error se puede borrar con todos sus productos. No se puede deshacer.',
+        variant: 'warning',
+        permission: 'vencimientos.eliminar',
+      },
     ],
   },
   'vencimientos-por-vencer': {
@@ -321,7 +522,7 @@ export const MANUAL_NAV_CONTENT: Record<string, ManualPageDef> = {
     blocks: [
       {
         type: 'paragraph',
-        text: 'Productos que cumplen criterios de devolución a droguería según proximidad al vencimiento (BIENESTAR: menos de 10 días; FARMA/PSICO: mes anterior al vencimiento).',
+        text: 'Productos que cumplen criterios de devolución a droguería según proximidad al vencimiento (según la categoría de stock del padrón: BIENESTAR 10 días antes de vencer; FARMA y PSICOTRÓPICOS 40 días antes).',
       },
       {
         type: 'steps',
@@ -371,6 +572,52 @@ export const MANUAL_NAV_CONTENT: Record<string, ManualPageDef> = {
       },
     ],
   },
+  'vueltas-psicos': {
+    id: 'vueltas-psicos',
+    label: 'Vueltas psicotrópicos',
+    eyebrow: 'Administración',
+    title: 'Vueltas de psicotrópicos',
+    blocks: [
+      {
+        type: 'paragraph',
+        text: 'Cuántas veces por trimestre cada sucursal tiene que inventariar los psicotrópicos (entre 1 y 20; si no se configura, 4). Se usa al generar la base del trimestre y para calcular el avance esperado.',
+      },
+      {
+        type: 'list',
+        items: [
+          'Cambiá el número de la sucursal y guardá esa fila, o usá «Guardar cambios» para guardar todas las modificadas.',
+          'La flecha circular deshace el cambio de una fila antes de guardarlo.',
+        ],
+      },
+    ],
+  },
+  'correos-sucursales': {
+    id: 'correos-sucursales',
+    label: 'Correos de sucursales',
+    eyebrow: 'Administración',
+    title: 'Correos de sucursales',
+    blocks: [
+      {
+        type: 'paragraph',
+        text: 'A qué correo se envían los informes de cada sucursal (por ejemplo, el informe de auditoría).',
+      },
+      {
+        type: 'list',
+        items: [
+          'Si dejás el campo vacío se usa el correo del ERP; la marca «en uso» indica cuál se está usando.',
+          'Podés poner varios correos separados por coma.',
+          'Arriba se avisa cuántas sucursales no tienen ningún correo: a esas no se les puede enviar el informe.',
+          'Enter o «Guardar» guarda la fila.',
+        ],
+      },
+      {
+        type: 'callout',
+        title: 'Por qué no se edita el correo del ERP',
+        text: 'La sincronización con el ERP reescribe ese correo. El que cargás acá es propio de la app y no se pisa.',
+        variant: 'info',
+      },
+    ],
+  },
   'informe-mensual': {
     id: 'informe-mensual',
     label: 'Informe mensual',
@@ -407,10 +654,12 @@ export const MANUAL_NAV_CONTENT: Record<string, ManualPageDef> = {
       },
       {
         type: 'list',
-        items: [
-          'Revisá cada línea antes de exportar.',
-          'El historial de ajustes queda en «Historial de ajustes».',
-        ],
+        items: ['Revisá cada línea antes de exportar.'],
+      },
+      {
+        type: 'paragraph',
+        text: 'Cada exportación queda registrada en «Historial de ajustes», desde donde se puede volver a descargar.',
+        permission: 'admin.ajustes_historial',
       },
     ],
   },
@@ -468,7 +717,7 @@ export const MANUAL_NAV_CONTENT: Record<string, ManualPageDef> = {
       {
         type: 'callout',
         title: 'De dónde sale el PVP',
-        text: 'Los montos en pesos que muestra la app (resumen de diferencias, por vencer, vencidos y consolidado) usan el PVP vigente de Plex: la lista de precios más reciente de cada producto (PrecioAlfabeta). Si ese dato no está disponible se usa el precio del catálogo como respaldo.',
+        text: 'Los montos a PVP salen de las listas de precios de Plex (PrecioAlfabeta). En los resúmenes de diferencias (sucursal, auditoría y consolidado) cada diferencia se valoriza con el PVP del día del control, así el monto no cambia con los aumentos posteriores. En «Por vencer» se usa el PVP de hoy, porque es mercadería que todavía se vende. Si un producto no tiene precio en Plex, su monto queda vacío y no suma al total. Los KPIs, el tablero y los informes no usan el PVP: valorizan a costo.',
         variant: 'info',
       },
       {
@@ -509,6 +758,144 @@ export const MANUAL_NAV_CONTENT: Record<string, ManualPageDef> = {
     ],
   },
 };
+
+MANUAL_NAV_CONTENT['tablero-sucursales'] = {
+  id: 'tablero-sucursales',
+  label: 'Tablero sucursales',
+  eyebrow: 'Administración',
+  title: 'Tablero de sucursales',
+  blocks: [
+    {
+      type: 'paragraph',
+      text: 'Resumen del mes elegido de todas las sucursales en una tabla. Arriba se ve el trimestre, el día hábil y el avance esperado a la fecha. Si elegís un mes pasado, avance y stock total salen de las fotos de cierre (igual que en KPIs); si falta alguna foto, se avisa y se muestra el dato de hoy como aproximado.',
+    },
+    {
+      type: 'list',
+      items: [
+        'Avance y desvío: productos inventariados sobre la base del trimestre, y la diferencia en puntos con el esperado (negativo = atrasada).',
+        'Faltantes: a costo, de los controles cerrados del mes, y su porcentaje sobre el stock controlado (en gris, sobre el stock total del mes).',
+        'Bajas: pérdidas efectivas a PVP (vencidos, roturas, uso interno, egreso de mercadería) y su porcentaje sobre la facturación neta. Las devoluciones recuperables no cuentan.',
+        'Vales generados en el mes.',
+      ],
+    },
+    {
+      type: 'callout',
+      title: 'Ordenar y profundizar',
+      text: 'Hacé clic en el encabezado de una columna para ordenar. El nombre de la sucursal abre sus KPIs mensuales de ese mes.',
+      variant: 'tip',
+      permission: 'kpis.mensuales',
+    },
+  ],
+};
+
+MANUAL_NAV_CONTENT.incidencias = {
+  id: 'incidencias',
+  label: 'Incidencias',
+  eyebrow: 'Administración',
+  title: 'Incidencias',
+  blocks: [
+    {
+      type: 'paragraph',
+      text: 'Ranking de los productos que más veces aparecieron con diferencia en controles cerrados, para detectar los que se repiten.',
+    },
+    {
+      type: 'list',
+      items: [
+        'Filtrá por sucursal (o todas), rango de fechas y cuántos mostrar (top 10 a 500).',
+        'Por producto se ve cuántas veces tuvo diferencia, faltantes, sobrantes, la diferencia acumulada, el monto y la fecha de la última.',
+        'Al abrir un producto se ve su historial de diferencias, control por control.',
+      ],
+    },
+  ],
+};
+
+MANUAL_NAV_CONTENT['base-productos'] = {
+  id: 'base-productos',
+  label: 'Generar bases',
+  eyebrow: 'Administración',
+  title: 'Generar bases de inventario',
+  blocks: [
+    {
+      type: 'paragraph',
+      text: 'Genera la base de productos que cada sucursal tiene que inventariar en el trimestre, que es la que usan el inventario diario y el avance.',
+    },
+    {
+      type: 'steps',
+      steps: [
+        { title: 'Elegir el trimestre', text: 'Año y trimestre (Q1 a Q4).' },
+        {
+          title: 'Elegir las sucursales',
+          text: 'Tildá las sucursales o usá «Todas» / «Ninguna».',
+        },
+        {
+          title: 'Generar',
+          text: 'Tarda entre 3 y 5 minutos y sigue corriendo aunque cierres la pantalla. Al terminar muestra cuántos productos entraron y cuántos quedaron afuera (hospitalarios y por precio mínimo).',
+        },
+      ],
+    },
+    {
+      type: 'callout',
+      title: 'Si ya hay una base cargada',
+      text: 'La pantalla avisa. Generar de nuevo la borra y la reemplaza, incluido el avance de lo ya inventariado. Si la generación falla antes de escribir, no se toca nada.',
+      variant: 'warning',
+    },
+    {
+      type: 'callout',
+      title: 'Reclasificar por categoría de stock',
+      text: 'Si cambiaste la categoría de stock de algunos productos en el padrón, «Reclasificar» los mueve en la base del trimestre actual (por ejemplo, de Bienestar a Farma) sin perder lo ya inventariado. Tarda uno o dos minutos.',
+      variant: 'tip',
+    },
+  ],
+};
+
+/** Opciones de la sección Sistema del menú lateral: `permiso` o 'superadmin', como en el menú. */
+export const MANUAL_SISTEMA_PAGES: { permiso: string; page: ManualPageDef }[] = [
+  {
+    permiso: 'superadmin',
+    page: {
+      id: 'sistema',
+      label: 'Mantenimiento',
+      eyebrow: 'Sistema',
+      title: 'Modo mantenimiento',
+      blocks: [
+        {
+          type: 'paragraph',
+          text: 'Desde la sección Sistema del menú lateral podés activar el modo mantenimiento. Mientras esté activo, los operadores de sucursal no pueden hacer inventarios diarios, ocasionales, por laboratorio ni de stock negativo.',
+        },
+      ],
+    },
+  },
+  {
+    permiso: 'sesiones.revocar',
+    page: {
+      id: 'sesiones',
+      label: 'Sesiones',
+      eyebrow: 'Sistema',
+      title: 'Cerrar sesión en otros dispositivos',
+      blocks: [
+        {
+          type: 'paragraph',
+          text: 'En la sección Sistema del menú lateral, «Cerrar sesión en otros dispositivos» cierra tu sesión en todos los demás equipos y deja abierta solo la actual. Usalo si te olvidaste la sesión abierta en otra computadora.',
+        },
+      ],
+    },
+  },
+  {
+    permiso: 'sistema.diccionario_datos',
+    page: {
+      id: 'diccionario-datos',
+      label: 'Diccionario de datos',
+      eyebrow: 'Sistema',
+      title: 'Diccionario de datos',
+      blocks: [
+        {
+          type: 'paragraph',
+          text: 'Explica de dónde sale cada indicador de los informes y KPIs: su definición, las tablas que usa y la consulta. Sirve para entender o validar un número antes de compararlo con otra fuente.',
+        },
+      ],
+    },
+  },
+];
 
 export const MANUAL_STATIC_PAGES: Record<string, Omit<ManualPageDef, 'id'> & { id: string }> = {
   portada: {
@@ -563,6 +950,7 @@ export const MANUAL_STATIC_PAGES: Record<string, Omit<ManualPageDef, 'id'> & { i
         title: 'Administradores',
         text: 'Los perfiles admin y superadmin pueden operar sin sucursal fija o cambiar de sucursal según la función que estén ejecutando.',
         variant: 'info',
+        soloAdmin: true,
       },
     ],
   },
@@ -598,14 +986,21 @@ export const MANUAL_STATIC_PAGES: Record<string, Omit<ManualPageDef, 'id'> & { i
           {
             q: '¿Por qué no puedo iniciar un inventario diario?',
             a: 'Puede estar activo el modo mantenimiento mientras se sincroniza la base de datos de Plex.',
+            permission: 'inventario.diario',
           },
           {
             q: '¿El producto no aparece al escanear en inventario diario?',
             a: 'Solo están habilitados los productos de la macro del control. Verificá que el código corresponda a un ítem de la lista.',
+            permission: 'inventario.diario',
           },
           {
             q: '¿Cuándo es obligatoria la observación en devoluciones?',
             a: 'Cuando se vendió menos del 50 % de la cantidad original cargada en el control de vencimientos.',
+            permission: 'vencimientos.vencidos',
+          },
+          {
+            q: '¿Por qué no veo una opción que usa un compañero?',
+            a: 'El menú y este manual muestran solo lo que tu rol tiene habilitado. Si necesitás otra pantalla, pedíselo a un administrador.',
           },
         ],
       },

@@ -3,6 +3,10 @@
 import { formatDateTime } from '@/lib/utils';
 import { etiquetaTipoControlInventario } from '@/lib/inventario/tipo-control';
 import type { TipoControlInventario } from '@/lib/inventario/tipo-control';
+import {
+  ETIQUETA_ESTADO_AJUSTE,
+  estadoAjusteDiferencia,
+} from '@/lib/inventario/estado-ajuste-diferencia';
 
 export type FilaImpresionDiferenciaCompacta = {
   detalle_id: string;
@@ -80,7 +84,7 @@ export function TablaImpresionDiferenciasConsolidado({
               {r.diffUnidades}
             </td>
             <td className="px-1 py-0.5 align-middle whitespace-nowrap">
-              {r.ajustado ? 'Ajustado' : 'Pendiente'}
+              {ETIQUETA_ESTADO_AJUSTE[estadoAjusteDiferencia(r)]}
             </td>
             <td className="px-1 py-0.5 align-middle whitespace-nowrap">
               {r.fecha_control ? formatDateTime(r.fecha_control) : '—'}

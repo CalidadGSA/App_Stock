@@ -2,13 +2,26 @@
 
 import { Suspense, useCallback, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { AlertTriangle, ClipboardList, Gauge, Receipt, Scale, Target, TrendingDown } from 'lucide-react';
+import { AlertTriangle, Gauge, Receipt, Scale, Target, TrendingDown } from 'lucide-react';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { PageSpinner } from '@/components/ui/spinner';
 import { formatDateTime, formatMoneda, formatPorcentaje } from '@/lib/utils';
-import { calendarioActualArgentina, clampYmNoFuturo } from '@/lib/vencimientos-mes-anio-filtro';
+import {
+  calendarioActualArgentina,
+  clampAnioMes,
+  clampYmNoFuturo,
+  mesesCalendarioSeleccionables,
+  opcionesAnioHastaActual,
+} from '@/lib/vencimientos-mes-anio-filtro';
+
+/** YYYY-MM sin pasarse del mes en curso (al cambiar al año actual, el mes se ajusta). */
+function ymDe(anio: number, mes: number): string {
+  const c = clampAnioMes(anio, mes);
+  return `${c.anio}-${String(c.mes).padStart(2, '0')}`;
+}
 import type { KpisMensualesSucursal } from '@/lib/kpis/kpis-mensuales';
+import { etiquetaClaseMotivo } from '@/lib/legacy-db/motivos-baja';
 
 type Respuesta = KpisMensualesSucursal & {
   sucursal_nombre: string;
@@ -242,14 +255,34 @@ function KpisMensualesContenido() {
             <label htmlFor="kpi-mes" className="text-xs font-medium text-gray-700 dark:text-gray-300">
               Mes
             </label>
-            <input
-              id="kpi-mes"
-              type="month"
-              value={mes}
-              max={mesMaximo}
-              onChange={(e) => setMes(clampYmNoFuturo(e.target.value, mesMaximo))}
-              className={INPUT_CLASS}
-            />
+            {/* Listas en lugar de <input type="month">: Firefox de escritorio lo muestra como texto. */}
+            <div className="flex gap-2">
+              <select
+                id="kpi-mes"
+                aria-label="Mes"
+                value={Number(mes.slice(5, 7))}
+                onChange={(e) => setMes(ymDe(Number(mes.slice(0, 4)), Number(e.target.value)))}
+                className={INPUT_CLASS}
+              >
+                {mesesCalendarioSeleccionables(Number(mes.slice(0, 4))).map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Año"
+                value={Number(mes.slice(0, 4))}
+                onChange={(e) => setMes(ymDe(Number(e.target.value), Number(mes.slice(5, 7))))}
+                className={INPUT_CLASS}
+              >
+                {opcionesAnioHastaActual(4).map((a) => (
+                  <option key={a} value={a}>
+                    {a}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
       </div>
@@ -351,8 +384,10 @@ function KpisMensualesContenido() {
                 {d.stock_valorizado.estado === 'ok' && (
                   <p className="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
                     {d.stock_valorizado.productos.toLocaleString('es-AR')} productos ·{' '}
-                    {d.stock_valorizado.cajas.toLocaleString('es-AR')} cajas · a costo PPP{' '}
-                    {formatMoneda(d.stock_valorizado.valor_ppp)}
+                    {d.stock_valorizado.cajas.toLocaleString('es-AR')} cajas
+                    {d.stock_valorizado.sin_ppp
+                      ? ' · a costo de Quantio (sin costo PPP)'
+                      : ` · a costo PPP ${formatMoneda(d.stock_valorizado.valor_ppp)}`}
                     {d.stock_valorizado.tomado_at ? ` · ${formatDateTime(d.stock_valorizado.tomado_at)}` : ''}
                   </p>
                 )}
@@ -376,7 +411,9 @@ function KpisMensualesContenido() {
               <div>
                 <h2 className="font-semibold text-gray-900 dark:text-gray-100">Bajas y altas de stock</h2>
                 <p className="text-xs text-gray-500 dark:text-gray-400">
-                  Operaciones de stock Onze por motivo · {d.bajas.lineas} líneas en {d.bajas.operaciones} operaciones
+                  {d.fuente_bajas === 'quantio'
+                    ? `Bajas de stock de Quantio por motivo (a costo y precio actuales) · ${d.bajas.lineas} líneas`
+                    : `Operaciones de stock Onze por motivo · ${d.bajas.lineas} líneas en ${d.bajas.operaciones} operaciones`}
                 </p>
               </div>
             </CardHeader>
@@ -408,11 +445,36 @@ function KpisMensualesContenido() {
                 />
               </div>
 
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {/* Mismo número que «Pérdidas $» del tablero: bajas sin las devoluciones recuperables. */}
+              <div className="rounded-lg border border-rose-200 bg-rose-50/60 px-3 py-2 dark:border-rose-900 dark:bg-rose-950/30">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-rose-900 dark:text-rose-200">Pérdida efectiva</p>
+                    <p className="text-[11px] text-rose-800/80 dark:text-rose-300/80">
+                      Vencidos, roturas, uso interno y egreso de mercadería.
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-lg font-bold tabular-nums text-rose-700 dark:text-rose-300">
+                      −{formatMoneda(d.bajas.pvp_por_clase.perdida)}
+                    </p>
+                    <p className="text-[11px] tabular-nums text-rose-800/80 dark:text-rose-300/80">
+                      a costo −{formatMoneda(d.bajas.costo_por_clase.perdida)}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <Ratio
+                  label="Pérdidas / facturación"
+                  value={d.ratios.perdidas_sobre_facturacion_pct}
+                  hint="pérdida efectiva a PVP (como el tablero)"
+                />
                 <Ratio
                   label="Bajas / facturación"
                   value={d.ratios.bajas_sobre_facturacion_pct}
-                  hint="bajas a PVP sobre facturación neta"
+                  hint="todas las bajas a PVP, con devoluciones"
                 />
                 <Ratio
                   label="Neto / facturación"
@@ -466,6 +528,11 @@ function KpisMensualesContenido() {
                                 {esBaja ? 'B' : 'A'}
                               </span>
                               {m.descripcion}
+                              {esBaja && m.clase !== 'perdida' ? (
+                                <span className="ml-1.5 rounded bg-gray-100 px-1 py-px text-[10px] text-gray-600 dark:bg-gray-800 dark:text-gray-300">
+                                  {etiquetaClaseMotivo(m.clase)}
+                                </span>
+                              ) : null}
                             </td>
                             <td className="py-1.5 text-right tabular-nums">{m.lineas}</td>
                             <td className="py-1.5 text-right tabular-nums">{m.cajas.toLocaleString('es-AR')}</td>
@@ -491,7 +558,7 @@ function KpisMensualesContenido() {
           </Card>
 
           {/* KPI 3: avance de inventario esperado vs real */}
-          <Card className="flex flex-col">
+          <Card className="flex flex-col xl:col-span-2">
             <CardHeader className="flex items-center gap-3">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white">
                 <Target className="h-5 w-5" />
@@ -566,77 +633,6 @@ function KpisMensualesContenido() {
             </CardContent>
           </Card>
 
-          {/* KPI 4: vales generados en el mes */}
-          <Card className="flex flex-col">
-            <CardHeader className="flex items-center gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
-                <ClipboardList className="h-5 w-5" />
-              </div>
-              <div>
-                <h2 className="font-semibold text-gray-900 dark:text-gray-100">Vales generados</h2>
-                <p className="text-xs text-gray-500 dark:text-gray-400">
-                  Pendientes de entrega generados por la sucursal en el mes
-                </p>
-              </div>
-            </CardHeader>
-            <CardContent className="flex flex-col gap-4">
-              <AvisoFuente estado={d.vales.estado} error={d.vales.error} />
-
-              {d.vales.estado === 'ok' && (
-                <>
-                  <div className="flex items-baseline justify-between gap-3">
-                    <p className="text-4xl font-bold text-gray-900 dark:text-gray-100">
-                      {d.vales.vales.toLocaleString('es-AR')}
-                    </p>
-                    <p className="text-sm text-gray-500 dark:text-gray-400">
-                      {d.vales.lineas.toLocaleString('es-AR')} productos ·{' '}
-                      {d.vales.unidades.toLocaleString('es-AR')} unidades
-                    </p>
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-2 text-center">
-                    <div className="rounded-lg bg-green-50 px-2 py-2 dark:bg-green-950/30">
-                      <p className="text-[11px] uppercase tracking-wide text-green-700 dark:text-green-300">
-                        Entregados
-                      </p>
-                      <p className="text-sm font-semibold text-green-800 dark:text-green-200">
-                        {d.vales.lineas_entregadas.toLocaleString('es-AR')}
-                      </p>
-                    </div>
-                    <div className="rounded-lg bg-amber-50 px-2 py-2 dark:bg-amber-950/30">
-                      <p className="text-[11px] uppercase tracking-wide text-amber-700 dark:text-amber-300">
-                        Pendientes
-                      </p>
-                      <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">
-                        {d.vales.lineas_pendientes.toLocaleString('es-AR')}
-                      </p>
-                    </div>
-                    <div className="rounded-lg bg-gray-100 px-2 py-2 dark:bg-gray-800">
-                      <p className="text-[11px] uppercase tracking-wide text-gray-600 dark:text-gray-300">
-                        Cancelados
-                      </p>
-                      <p className="text-sm font-semibold text-gray-900 dark:text-gray-100">
-                        {d.vales.lineas_canceladas.toLocaleString('es-AR')}
-                      </p>
-                    </div>
-                  </div>
-
-                  {d.vales.vales_pendientes > 0 && (
-                    <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                      {d.vales.vales_pendientes.toLocaleString('es-AR')} vale
-                      {d.vales.vales_pendientes === 1 ? '' : 's'} del mes todavía con productos sin entregar.
-                    </p>
-                  )}
-
-                  {d.vales.vales === 0 && (
-                    <p className="text-sm text-gray-500 dark:text-gray-400">
-                      No se generaron vales este mes.
-                    </p>
-                  )}
-                </>
-              )}
-            </CardContent>
-          </Card>
         </div>
       )}
 
@@ -649,7 +645,6 @@ function KpisMensualesContenido() {
           (las NC a obras sociales no descuentan). Avance de inventario: el esperado es la fracción de días
           hábiles del trimestre ya transcurridos, así que arranca en 0 % y llega a 100 % el último día; el
           real cuenta productos inventariados, y en psicotrópicos las vueltas completas de la sucursal.
-          Vales: comprobantes con productos pendientes de entrega generados por la sucursal en el mes.
         </p>
       )}
     </div>

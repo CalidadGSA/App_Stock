@@ -3,16 +3,19 @@
  *
  *  1. Diferencias de inventario valorizadas (todos los orígenes/tipos de control) vs stock valorizado.
  *  2. Bajas/altas de stock por motivo (onze_center) vs facturación neta del mes.
- *  3. Vales (pendientes de entrega) generados en el mes.
+ *  (Los vales pendientes de entrega pasaron a la vista «Estado»: `src/lib/estado`.)
  *  4. Avance de inventario del trimestre: real vs esperado según días hábiles transcurridos.
  *
  * Criterios (ver también `mysql-kpis-mensuales.ts`):
  *  - Diferencias: líneas con diferencia de controles cerrados cuya `fecha_fin` cae en el mes
  *    (mismo criterio que Informe mensual). Valor = (cajas + unidades sueltas / unidades por caja)
- *    × costo de lista. Positivo = sobrante, negativo = faltante.
+ *    × costo de lista. Positivo = sobrante, negativo = faltante. Los montos son los que se guardaron
+ *    en cada control al cerrarlo (costo del momento del conteo, igual que el tablero y que el
+ *    valorizado de lo inventariado); solo los controles sin valorizar se calculan con el costo actual.
  *  - Stock valorizado: onze_center.stock a costo de lista (misma base que las diferencias). Como
  *    Onze solo guarda el stock actual, para meses pasados se usa el snapshot de
  *    `kpi_stock_valorizado_mensual`; si no existe, el stock actual marcado como aproximado.
+ *    Droguería: el stock sale de Quantio (quantio-stock-valorizado), sin valor PPP.
  *  - Bajas: altas (A) suman, bajas (B) restan; a costo y a PVP por línea de operación.
  *  - Facturación: FV/TF/TK − NC vinculadas a esas ventas.
  */
@@ -28,16 +31,18 @@ import {
   rangoMesCalendarioYm,
 } from '@/lib/inventario/informe-mensual-metricas';
 import { valorDiferencia } from '@/lib/inventario/diferencia-valorizada';
+import {
+  excluidoDeMetricasDiferencias,
+  productosExcluidosDeMetricasDiferencias,
+} from '@/lib/inventario/exclusion-metricas-diferencias';
 import { getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
 import {
   queryBajasPorMotivo,
   queryFacturacionMes,
   queryStockValorizado,
-  queryValesMes,
   type BajaPorMotivo,
   type FacturacionMes,
   type StockValorizado,
-  type ValesMes,
 } from '@/lib/legacy-db/mysql-kpis-mensuales';
 import {
   cargarAvanceInventario,
@@ -45,10 +50,16 @@ import {
 } from '@/lib/kpis/avance-inventario';
 import { claseMotivoBaja, type ClaseMotivoBaja } from '@/lib/legacy-db/motivos-baja';
 import {
+  queryBajasQuantio,
+  type BajaQuantioPorReferencia,
+} from '@/lib/legacy-db/quantio-bajas-stock';
+import {
   sumarValorizacionPorSucursal,
   valorizacionVacia,
   type ValorizacionSucursalMes,
 } from '@/lib/inventario/valorizar-control';
+import { queryStockValorizadoQuantio } from '@/lib/legacy-db/quantio-stock-valorizado';
+import { esSucursalDrogueriaPorId } from '@/lib/sucursales/drogueria';
 import { calendarioActualArgentina } from '@/lib/vencimientos-mes-anio-filtro';
 import { fechaHoyArgentinaYmd, parseYm, rangoFechasArgentinaIso, ymdAddDays } from '@/lib/utils';
 
@@ -76,6 +87,8 @@ export interface StockValorizadoKpi {
   /** 'actual' = stock de hoy (mes en curso); 'snapshot' = guardado ese mes; 'aproximado' = mes pasado sin snapshot (usa el stock de hoy). */
   fuente: 'actual' | 'snapshot' | 'aproximado';
   tomado_at: string | null;
+  /** Droguería: Quantio no tiene un costo PPP confiable; `valor_ppp` queda en 0 y no se muestra. */
+  sin_ppp?: boolean;
 }
 
 export interface BajasPorClase {
@@ -110,19 +123,15 @@ export interface FacturacionKpi extends FacturacionMes {
   error?: string;
 }
 
-export interface ValesKpi extends ValesMes {
-  estado: EstadoFuente;
-  error?: string;
-}
-
 export interface KpisMensualesSucursal {
   ym: string;
   sucursal_id: number;
   diferencias: DiferenciasKpi;
   stock_valorizado: StockValorizadoKpi;
   bajas: BajasKpi;
+  /** De dónde salen las bajas: onze_center (farmacias) o Quantio (droguería). */
+  fuente_bajas: 'onze' | 'quantio';
   facturacion: FacturacionKpi;
-  vales: ValesKpi;
   avance_inventario: AvanceInventarioKpi;
   /**
    * Stock teórico a costo de los productos efectivamente inventariados en el mes, sumado de
@@ -162,7 +171,14 @@ function pct(numerador: number, denominador: number): number | null {
 
 const DETALLE_CHUNK = 1000;
 
-type ControlMes = { id: string; tipo: string | null; origen: string | null };
+type ControlMes = {
+  id: string;
+  tipo: string | null;
+  origen: string | null;
+  valorizado_at: string | null;
+  dif_negativa_costo: number | string | null;
+  dif_positiva_costo: number | string | null;
+};
 
 /** Controles cerrados de la sucursal cuya fecha de cierre cae en el mes (consulta chica, con índice). */
 async function controlesCerradosDelMes(
@@ -175,7 +191,7 @@ async function controlesCerradosDelMes(
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(fecha_inicio, fecha_fin);
   const { data, error } = await admin
     .from('controles_inventario')
-    .select('id, tipo, origen')
+    .select('id, tipo, origen, valorizado_at, dif_negativa_costo, dif_positiva_costo')
     .eq('sucursal_id', sucursalId)
     .eq('estado', 'cerrado')
     .gte('fecha_fin', desdeIso)
@@ -188,7 +204,12 @@ async function controlesCerradosDelMes(
 }
 
 /**
- * Diferencias en cajas × costo de lista, agrupadas por tipo de control.
+ * Diferencias en cajas × costo de lista, agrupadas por tipo de control. Sin los productos
+ * baratos (ver `exclusion-metricas-diferencias`).
+ *
+ * Los montos salen de la valorización guardada en cada control al cerrarlo, para que coincidan
+ * con el tablero y usen el mismo costo que el denominador (valorizado de lo inventariado). El
+ * detalle se recorre igual para contar las líneas y para valorizar los controles que no la tienen.
  * Se consulta primero la cabecera y después el detalle por `control_id` (índice idx_cid_control):
  * el join `controles_inventario!inner(...)` sobre el detalle completo se pasaba del statement_timeout.
  */
@@ -199,11 +220,14 @@ async function cargarDiferencias(
   month: number
 ): Promise<DiferenciasKpi> {
   const total = signo();
-  const controlesConDif = new Set<string>();
   const porTipo = new Map<TipoControlInventario, MontoSigno & { lineas: number }>();
-  let lineas = 0;
+  /** Por control: líneas con diferencia y montos con el costo actual. */
+  const vivo = new Map<string, { lineas: number; positivo: number; negativo: number }>();
 
-  const controles = await controlesCerradosDelMes(admin, sucursalId, year, month);
+  const [controles, excluidos] = await Promise.all([
+    controlesCerradosDelMes(admin, sucursalId, year, month),
+    productosExcluidosDeMetricasDiferencias(),
+  ]);
   if (controles.length === 0) {
     return { ...cerrarSigno(total), lineas: 0, controles: 0, por_origen: [] };
   }
@@ -245,6 +269,8 @@ async function cargarDiferencias(
       )
       .in('control_id', lote.ids)
       .eq('con_diferencias', 1)
+      // Diferencias marcadas como no imputables a la sucursal (ver migración 044).
+      .eq('excluida_metricas', false)
       .order('id', { ascending: true })
       .range(lote.offset, lote.offset + DETALLE_CHUNK - 1);
     if (error) {
@@ -266,6 +292,7 @@ async function cargarDiferencias(
 
     for (const r of batch) {
       const pid = String(r.producto_id_sistema ?? '').trim();
+      if (excluidoDeMetricasDiferencias(excluidos, pid)) continue;
       const diffCajas = Number(r.stock_real_cajas ?? 0) - Number(r.stock_sist_cajas ?? 0);
       const diffUnidades =
         Number(r.stock_real_unidades ?? 0) - Number(r.stock_sist_unidades ?? 0);
@@ -278,20 +305,33 @@ async function cargarDiferencias(
       );
       if (!Number.isFinite(v) || v === 0) continue;
 
-      lineas += 1;
-      controlesConDif.add(r.control_id);
-      const tipo = tipoPorControl.get(r.control_id) ?? 'ocasional_sucursal';
-      const bucket = porTipo.get(tipo) ?? { ...signo(), lineas: 0 };
-      bucket.lineas += 1;
-      if (v > 0) {
-        bucket.positivo += v;
-        total.positivo += v;
-      } else {
-        bucket.negativo += Math.abs(v);
-        total.negativo += Math.abs(v);
-      }
-      porTipo.set(tipo, bucket);
+      const c = vivo.get(r.control_id) ?? { lineas: 0, positivo: 0, negativo: 0 };
+      c.lineas += 1;
+      if (v > 0) c.positivo += v;
+      else c.negativo += Math.abs(v);
+      vivo.set(r.control_id, c);
     }
+  }
+
+  let lineas = 0;
+  let controlesConDif = 0;
+  for (const control of controles) {
+    const v = vivo.get(control.id) ?? { lineas: 0, positivo: 0, negativo: 0 };
+    const guardado = Boolean(control.valorizado_at);
+    const positivo = guardado ? Number(control.dif_positiva_costo ?? 0) || 0 : v.positivo;
+    const negativo = guardado ? Number(control.dif_negativa_costo ?? 0) || 0 : v.negativo;
+    if (v.lineas === 0 && positivo === 0 && negativo === 0) continue;
+
+    lineas += v.lineas;
+    controlesConDif += 1;
+    const tipo = tipoPorControl.get(control.id) ?? 'ocasional_sucursal';
+    const bucket = porTipo.get(tipo) ?? { ...signo(), lineas: 0 };
+    bucket.lineas += v.lineas;
+    bucket.positivo += positivo;
+    bucket.negativo += negativo;
+    total.positivo += positivo;
+    total.negativo += negativo;
+    porTipo.set(tipo, bucket);
   }
 
   const por_origen = Array.from(porTipo.entries())
@@ -306,7 +346,7 @@ async function cargarDiferencias(
   return {
     ...cerrarSigno(total),
     lineas,
-    controles: controlesConDif.size,
+    controles: controlesConDif,
     por_origen,
   };
 }
@@ -325,22 +365,67 @@ function tablaSnapshotAusente(msg: string | undefined): boolean {
   return /kpi_stock_valorizado_mensual/i.test(String(msg ?? ''));
 }
 
+/**
+ * Fotos de stock valorizado de un mes para varias sucursales.
+ * `null` = no se pudo leer la tabla; mapa vacío = no hay filas para ese mes.
+ */
+export async function leerSnapshotsStockValorizadoMensual(
+  admin: SupabaseClient,
+  ym: string,
+  sucursalIds: number[]
+): Promise<Map<number, StockValorizado> | null> {
+  const lote = await leerSnapshotsStockValorizadoMensualCompleto(admin, ym, sucursalIds);
+  if (!lote) return null;
+  const out = new Map<number, StockValorizado>();
+  for (const [id, snap] of lote) {
+    out.set(id, {
+      valor_costo: Number(snap.valor_costo),
+      valor_ppp: Number(snap.valor_ppp),
+      cajas: Number(snap.cajas),
+      productos: Number(snap.productos),
+    });
+  }
+  return out;
+}
+
+async function leerSnapshotsStockValorizadoMensualCompleto(
+  admin: SupabaseClient,
+  ym: string,
+  sucursalIds: number[]
+): Promise<Map<number, SnapshotRow> | null> {
+  const out = new Map<number, SnapshotRow>();
+  if (sucursalIds.length === 0) return out;
+
+  const { data, error } = await admin
+    .from('kpi_stock_valorizado_mensual')
+    .select('sucursal_id, ym, valor_costo, valor_ppp, cajas, productos, tomado_at')
+    .eq('ym', ym)
+    .in('sucursal_id', sucursalIds);
+
+  if (error) {
+    if (!tablaSnapshotAusente(error.message)) {
+      console.warn('kpi snapshot read lote:', error.message);
+    }
+    return null;
+  }
+
+  for (const raw of data ?? []) {
+    const row = raw as SnapshotRow;
+    const id = Number(row.sucursal_id);
+    if (!Number.isFinite(id)) continue;
+    out.set(id, row);
+  }
+  return out;
+}
+
 async function leerSnapshot(
   admin: SupabaseClient,
   sucursalId: number,
   ym: string
 ): Promise<SnapshotRow | null> {
-  const { data, error } = await admin
-    .from('kpi_stock_valorizado_mensual')
-    .select('sucursal_id, ym, valor_costo, valor_ppp, cajas, productos, tomado_at')
-    .eq('sucursal_id', sucursalId)
-    .eq('ym', ym)
-    .maybeSingle();
-  if (error) {
-    if (!tablaSnapshotAusente(error.message)) console.warn('kpi snapshot read:', error.message);
-    return null;
-  }
-  return (data as SnapshotRow | null) ?? null;
+  const lote = await leerSnapshotsStockValorizadoMensualCompleto(admin, ym, [sucursalId]);
+  if (!lote) return null;
+  return lote.get(sucursalId) ?? null;
 }
 
 /** Guarda/actualiza el snapshot del mes para las sucursales indicadas (ignora si la migración 028 no corrió). */
@@ -378,18 +463,33 @@ export async function tomarSnapshotStockValorizadoDiario(
   sucursalIds: number[]
 ): Promise<{ ym: string; guardados: number; error: string | null }> {
   const ym = ymdAddDays(fechaHoyArgentinaYmd(), -1).slice(0, 7);
-  const res = await queryStockValorizado(sucursalIds);
-  if (!res.ok) return { ym, guardados: 0, error: res.error };
-  const out = await guardarSnapshotStockValorizado(admin, ym, res.data);
-  return { ym, ...out };
+  const idsFarmacia = sucursalIds.filter((id) => !esSucursalDrogueriaPorId(id));
+  const idsDrogueria = sucursalIds.filter((id) => esSucursalDrogueriaPorId(id));
+  const valores = new Map<number, StockValorizado>();
+  const errores: string[] = [];
+  const [res, resDrog] = await Promise.all([
+    queryStockValorizado(idsFarmacia),
+    idsDrogueria.length > 0 ? queryStockValorizadoQuantio() : null,
+  ]);
+  if (res.ok) for (const [id, v] of res.data) valores.set(id, v);
+  else errores.push(res.error);
+  if (resDrog) {
+    if (resDrog.ok) for (const id of idsDrogueria) valores.set(id, resDrog.data);
+    else errores.push(`Quantio: ${resDrog.error}`);
+  }
+  const out = await guardarSnapshotStockValorizado(admin, ym, valores);
+  const error = [out.error, ...errores].filter(Boolean).join(' · ') || null;
+  return { ym, guardados: out.guardados, error };
 }
 
 async function cargarStockValorizado(
   admin: SupabaseClient,
   sucursalId: number,
   ym: string,
-  esMesActual: boolean
+  esMesActual: boolean,
+  esDrogueria: boolean
 ): Promise<StockValorizadoKpi> {
+  const sinPpp = esDrogueria ? { sin_ppp: true } : {};
   const vacio = (estado: EstadoFuente, error?: string): StockValorizadoKpi => ({
     estado,
     error,
@@ -412,13 +512,21 @@ async function cargarStockValorizado(
         productos: Number(snap.productos),
         fuente: 'snapshot',
         tomado_at: snap.tomado_at,
+        ...sinPpp,
       };
     }
   }
 
-  const live = await queryStockValorizado([sucursalId]);
-  if (!live.ok) return vacio('unavailable', live.error);
-  const v = live.data.get(sucursalId) ?? { productos: 0, cajas: 0, valor_costo: 0, valor_ppp: 0 };
+  let v: StockValorizado;
+  if (esDrogueria) {
+    const live = await queryStockValorizadoQuantio();
+    if (!live.ok) return vacio('unavailable', live.error);
+    v = live.data;
+  } else {
+    const live = await queryStockValorizado([sucursalId]);
+    if (!live.ok) return vacio('unavailable', live.error);
+    v = live.data.get(sucursalId) ?? { productos: 0, cajas: 0, valor_costo: 0, valor_ppp: 0 };
+  }
 
   if (esMesActual) {
     // Último valor visto del mes en curso: queda como snapshot cuando el mes cierre.
@@ -430,6 +538,7 @@ async function cargarStockValorizado(
     ...v,
     fuente: esMesActual ? 'actual' : 'aproximado',
     tomado_at: new Date().toISOString(),
+    ...sinPpp,
   };
 }
 
@@ -477,6 +586,51 @@ function agregarBajas(rows: BajaPorMotivo[]): BajasKpi {
   };
 }
 
+/**
+ * Bajas de la droguería (Quantio) con el mismo formato que las de onze. En Quantio el motivo es
+ * texto libre: cada fila es una referencia agrupada y la clase ya viene calculada. Solo hay bajas
+ * (los movimientos positivos no se leen) y se valorizan a costo y precio actuales.
+ */
+function agregarBajasQuantio(filas: BajaQuantioPorReferencia[]): BajasKpi {
+  const costo = signo();
+  const pvp = signo();
+  const pvpPorClase = clasesVacias();
+  const costoPorClase = clasesVacias();
+  let lineas = 0;
+
+  const porMotivo = filas.map((f, i) => {
+    lineas += f.lineas;
+    costo.negativo += f.valor_costo;
+    pvp.negativo += f.valor_pvp;
+    pvpPorClase[f.clase] += f.valor_pvp;
+    costoPorClase[f.clase] += f.valor_costo;
+    return {
+      // Id sintético (negativo) para no chocar con los ids de motivos de onze.
+      motivo_id: -(i + 1),
+      descripcion: f.referencia,
+      alta_baja: 'B' as const,
+      operaciones: f.lineas,
+      lineas: f.lineas,
+      cajas: f.cajas,
+      unidades: 0,
+      valor_costo: f.valor_costo,
+      valor_pvp: f.valor_pvp,
+      clase: f.clase,
+    };
+  });
+
+  return {
+    estado: 'ok',
+    costo: cerrarSigno(costo),
+    pvp: cerrarSigno(pvp),
+    lineas,
+    operaciones: lineas,
+    por_motivo: porMotivo,
+    pvp_por_clase: pvpPorClase,
+    costo_por_clase: costoPorClase,
+  };
+}
+
 export async function cargarKpisMensualesSucursal(
   admin: SupabaseClient,
   params: { sucursalId: number; ym: string; esDrogueria: boolean }
@@ -491,30 +645,20 @@ export async function cargarKpisMensualesSucursal(
 
   const noAplica = 'La sucursal droguería opera con Quantio; estos datos salen de onze_center.';
 
-  const [diferencias, stock, bajasRes, factRes, valesRes, avanceInventario, valorizacion] =
+  const [diferencias, stock, bajasRes, factRes, avanceInventario, valorizacion] =
     await Promise.all([
     cargarDiferencias(admin, params.sucursalId, year, month),
+    // Droguería: su stock sale de Quantio (ver quantio-stock-valorizado).
+    cargarStockValorizado(admin, params.sucursalId, ym, esMesActual, params.esDrogueria),
+    // Droguería: sus bajas salen de Quantio (ver quantio-bajas-stock).
     params.esDrogueria
-      ? Promise.resolve<StockValorizadoKpi>({
-          estado: 'no_aplica',
-          error: noAplica,
-          valor_costo: 0,
-          valor_ppp: 0,
-          cajas: 0,
-          productos: 0,
-          fuente: 'actual',
-          tomado_at: null,
-        })
-      : cargarStockValorizado(admin, params.sucursalId, ym, esMesActual),
-    params.esDrogueria
-      ? Promise.resolve(null)
+      ? queryBajasQuantio(fecha_inicio, hastaExclusivo).then((r) =>
+          r.ok ? { ok: true as const, quantio: r.data } : r
+        )
       : queryBajasPorMotivo(params.sucursalId, fecha_inicio, hastaExclusivo),
     params.esDrogueria
       ? Promise.resolve(null)
       : queryFacturacionMes(params.sucursalId, fecha_inicio, hastaExclusivo),
-    params.esDrogueria
-      ? Promise.resolve(null)
-      : queryValesMes(params.sucursalId, fecha_inicio, hastaExclusivo),
     cargarAvanceInventario(admin, {
       sucursalId: params.sucursalId,
       year,
@@ -534,12 +678,11 @@ export async function cargarKpisMensualesSucursal(
     disponible: valorizacion !== null,
   };
 
-  const bajas: BajasKpi =
-    bajasRes == null
-      ? { ...agregarBajas([]), estado: 'no_aplica', error: noAplica }
-      : bajasRes.ok
-        ? agregarBajas(bajasRes.data)
-        : { ...agregarBajas([]), estado: 'unavailable', error: bajasRes.error };
+  const bajas: BajasKpi = !bajasRes.ok
+    ? { ...agregarBajas([]), estado: 'unavailable', error: bajasRes.error }
+    : 'quantio' in bajasRes
+      ? agregarBajasQuantio(bajasRes.quantio)
+      : agregarBajas(bajasRes.data);
 
   const factVacia: FacturacionMes = {
     ventas_brutas: 0,
@@ -555,21 +698,6 @@ export async function cargarKpisMensualesSucursal(
         ? { ...factRes.data, estado: 'ok' }
         : { ...factVacia, estado: 'unavailable', error: factRes.error };
 
-  const valesVacios: ValesMes = {
-    vales: 0,
-    lineas: 0,
-    unidades: 0,
-    vales_pendientes: 0,
-    lineas_entregadas: 0,
-    lineas_pendientes: 0,
-    lineas_canceladas: 0,
-  };
-  const vales: ValesKpi =
-    valesRes == null
-      ? { ...valesVacios, estado: 'no_aplica', error: noAplica }
-      : valesRes.ok
-        ? { ...valesRes.data, estado: 'ok' }
-        : { ...valesVacios, estado: 'unavailable', error: valesRes.error };
 
   const controladoOk = controlado.disponible ? controlado.stock_controlado_costo : 0;
   const stockOk = stock.estado === 'ok' ? stock.valor_costo : 0;
@@ -581,8 +709,8 @@ export async function cargarKpisMensualesSucursal(
     diferencias,
     stock_valorizado: stock,
     bajas,
+    fuente_bajas: params.esDrogueria ? 'quantio' : 'onze',
     facturacion,
-    vales,
     avance_inventario: avanceInventario,
     controlado,
     ratios: {

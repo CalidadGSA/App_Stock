@@ -1,4 +1,5 @@
 import { ymdAddDays } from '@/lib/utils';
+import { macroDesdeCategoriaStock } from '@/lib/inventario/generar-base/padron';
 import {
   esProductoOtcPadron,
   macroBultoParaProducto,
@@ -9,11 +10,11 @@ import {
 
 export type MacroParaDevolver = 'FARMA' | 'BIENESTAR' | 'PSICOTROPICOS';
 
-/** BIENESTAR: entra en lista si faltan menos de N días para vencer. */
+/** BIENESTAR: entra en la lista 10 días antes de vencer. */
 export const DIAS_VENTANA_BIENESTAR = 10;
 
-/** En el mes de devolución FARMA/PSICO: solo si faltan menos de N días para vencer. */
-export const DIAS_VENTANA_FARMA_PSICO_MES_DEVOLUCION = 40;
+/** FARMA / PSICOTROPICOS: entran en la lista 40 días antes de vencer. */
+export const DIAS_VENTANA_FARMA_PSICO = 40;
 
 /** Subrubros que aplican reglas de devolución FARMA aunque el padrón diga otra macro. */
 export const IDSUBRUBROS_REGLA_DEVOLUCION_FARMA = new Set([28]);
@@ -33,10 +34,6 @@ export function mesAnioDesdeYmd(fechaYmd: string): MesAnio | null {
   const [y, m] = String(fechaYmd ?? '').slice(0, 10).split('-').map((n) => parseInt(n, 10));
   if (!Number.isFinite(y) || !Number.isFinite(m) || m < 1 || m > 12) return null;
   return { year: y, month: m };
-}
-
-function mesAnioAIndice({ year, month }: MesAnio): number {
-  return year * 12 + (month - 1);
 }
 
 /** Días calendario entre dos YYYY-MM-DD (hasta − desde). */
@@ -86,50 +83,25 @@ export function ultimoDiaMes(year: number, month: number): string {
 }
 
 /**
- * BIENESTAR: aparece si faltan menos de 10 días para vencer (o ya venció y sigue pendiente).
+ * ¿Entra en la lista para devolver? Desde `dias` días antes del vencimiento (ese día incluido)
+ * y, si ya venció y sigue pendiente, también.
  */
-export function entraEnListaParaDevolverBienestar(
-  fechaVencYmd: string,
-  hoyYmd: string
-): boolean {
+function entraConVentanaDias(fechaVencYmd: string, hoyYmd: string, dias: number): boolean {
   const fv = String(fechaVencYmd ?? '').trim().slice(0, 10);
   const hoy = String(hoyYmd ?? '').trim().slice(0, 10);
   const diasHastaVencer = diasEntreYmd(hoy, fv);
   if (!Number.isFinite(diasHastaVencer)) return false;
-  if (diasHastaVencer < 0) return true;
-  return diasHastaVencer < DIAS_VENTANA_BIENESTAR;
+  return diasHastaVencer <= dias;
 }
 
-/**
- * FARMA / PSICOTROPICOS: devolución a fin del mes anterior al de vencimiento
- * (ej. vence 30/06 → devolver fin de mayo).
- *
- * - Antes del mes de devolución: no aparece.
- * - Durante el mes de devolución: solo si faltan &lt; 40 días para vencer.
- * - Después del mes de devolución: pendiente atrasado (sigue en lista).
- */
-export function entraEnListaParaDevolverFarma(
-  fechaVencYmd: string,
-  hoyYmd: string
-): boolean {
-  const fv = String(fechaVencYmd ?? '').trim().slice(0, 10);
-  const hoy = String(hoyYmd ?? '').trim().slice(0, 10);
-  const v = mesAnioDesdeYmd(fv);
-  const h = mesAnioDesdeYmd(hoy);
-  if (!v || !h) return false;
+/** BIENESTAR: 10 días antes de vencer (o ya vencido y pendiente). */
+export function entraEnListaParaDevolverBienestar(fechaVencYmd: string, hoyYmd: string): boolean {
+  return entraConVentanaDias(fechaVencYmd, hoyYmd, DIAS_VENTANA_BIENESTAR);
+}
 
-  const mesDevolucion = mesAnterior(v.year, v.month);
-  const devIdx = mesAnioAIndice(mesDevolucion);
-  const hoyIdx = mesAnioAIndice(h);
-
-  if (hoyIdx < devIdx) return false;
-  if (hoyIdx > devIdx) return true;
-
-  const diasHastaVencer = diasEntreYmd(hoy, fv);
-  return (
-    Number.isFinite(diasHastaVencer) &&
-    diasHastaVencer < DIAS_VENTANA_FARMA_PSICO_MES_DEVOLUCION
-  );
+/** FARMA / PSICOTROPICOS: 40 días antes de vencer (o ya vencido y pendiente). */
+export function entraEnListaParaDevolverFarma(fechaVencYmd: string, hoyYmd: string): boolean {
+  return entraConVentanaDias(fechaVencYmd, hoyYmd, DIAS_VENTANA_FARMA_PSICO);
 }
 
 export function entraEnListaParaDevolverConMacro(
@@ -147,8 +119,10 @@ export function entraEnListaParaDevolverConMacro(
 }
 
 /**
- * Macro para reglas de devolución: padrón → control → psicofármaco → FARMA por defecto,
- * luego override por idsubrubro (ej. 28).
+ * Macro para reglas de devolución. Manda `categoriastock` del padrón (el mismo cuadro que la base
+ * de inventario: ETICOS → Farma, MAQUILLAJE → Bienestar, etc.). Si el producto no tiene una
+ * categoría de stock reconocida, se sigue con el criterio anterior: padrón → control →
+ * psicofármaco → FARMA por defecto, con el override por idsubrubro (ej. 28).
  */
 export function macroParaReglaDevolucion(
   padron: PadronProductoResumen | undefined,
@@ -157,6 +131,11 @@ export function macroParaReglaDevolucion(
   idsubrubro?: number | null,
   controlCategoriaMacro?: string | null
 ): MacroParaDevolver | null {
+  const porStock = macroDesdeCategoriaStock(padron?.categoriastock);
+  if (porStock === 'Farma') return 'FARMA';
+  if (porStock === 'Bienestar') return 'BIENESTAR';
+  if (porStock === 'Psicotropicos') return 'PSICOTROPICOS';
+
   if (esProductoOtcPadron(padron)) {
     return macroEfectivaParaDevolver('FARMA', idsubrubro);
   }
@@ -176,16 +155,11 @@ export function entraEnListaParaDevolver(
   return entraEnListaParaDevolverConMacro(catEfectiva, fechaVencYmd, hoyYmd);
 }
 
-/** Rango de fechas de vencimiento a traer de BD (incluye atrasados y el mes siguiente). */
+/** Rango de fechas de vencimiento a traer de BD: atrasados (18 meses) hasta la ventana más larga. */
 export function rangoFechasVencimientoQuery(hoyYmd: string): { desde: string; hasta: string } {
+  const hasta = ymdAddDays(hoyYmd, Math.max(DIAS_VENTANA_FARMA_PSICO, DIAS_VENTANA_BIENESTAR));
   const h = mesAnioDesdeYmd(hoyYmd);
-  if (!h) {
-    return { desde: hoyYmd, hasta: ymdAddDays(hoyYmd, 62) };
-  }
+  if (!h) return { desde: hoyYmd, hasta };
   const lookback = mesAnteriorN(h.year, h.month, 18);
-  const limiteSuperior = mesSiguiente(h.year, h.month);
-  return {
-    desde: primerDiaMes(lookback.year, lookback.month),
-    hasta: ultimoDiaMes(limiteSuperior.year, limiteSuperior.month),
-  };
+  return { desde: primerDiaMes(lookback.year, lookback.month), hasta };
 }

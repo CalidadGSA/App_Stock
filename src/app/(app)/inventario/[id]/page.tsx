@@ -3,8 +3,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { ArrowLeft, Check, CheckCircle2, Search, Snowflake, Trash2, TrendingUp, TrendingDown, Minus, Camera, CameraOff } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Check, CheckCircle2, Snowflake, Trash2, Camera, CameraOff } from 'lucide-react';
 import BarcodeScanner from '@/components/BarcodeScanner';
+import BotonImagenProducto from '@/components/inventario/BotonImagenProducto';
+import {
+  CeldaDifCU,
+  CeldaStockCU,
+  TD_INV,
+  TH_INV,
+  textoDifCU,
+} from '@/components/inventario/CeldasCajasUnidades';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardHeader, CardFooter } from '@/components/ui/card';
@@ -40,6 +48,7 @@ import type { ControlInventario, ControlInventarioDetalle, ProductoLegacy } from
 const TIPOS_BLOQUEADOS_MANTENIMIENTO: TipoControlInventario[] = [
   'diario',
   'ocasional_sucursal',
+  'stock_negativo',
 ];
 const MAINTENANCE_REDIRECT_SECONDS = 5;
 
@@ -48,8 +57,15 @@ interface ControlConDetalles extends ControlInventario {
   es_drogueria?: boolean;
 }
 
+/** Compara códigos numéricos sin el 0 inicial: el padrón suele guardarlos así. */
 function normalizeBarcode(value: string | null | undefined) {
-  return (value ?? '').trim();
+  const t = (value ?? '').trim();
+  if (!t) return '';
+  if (/^\d+$/.test(t)) {
+    const sinCeros = t.replace(/^0+/, '');
+    return sinCeros || '0';
+  }
+  return t;
 }
 
 function productoAceptaBarcode(producto: ProductoLegacy | null, barcode: string) {
@@ -132,6 +148,11 @@ export default function InventarioDetailPage() {
 
   // Estado del producto escaneado
   const [productoEscaneado, setProductoEscaneado] = useState<ProductoLegacy | null>(null);
+  /** Diferencia sin ajustar del producto en otro control cerrado de la sucursal (aviso). */
+  const [sinAjustar, setSinAjustar] = useState<{
+    productoId: string;
+    linea: NonNullable<ControlInventarioDetalle['ultimo_ajuste']>;
+  } | null>(null);
   const [buscandoProducto, setBuscandoProducto] = useState(false);
   const [errorProducto, setErrorProducto] = useState('');
   const [stockRealCajas, setStockRealCajas] = useState('');
@@ -156,7 +177,6 @@ export default function InventarioDetailPage() {
     }[]
   >([]);
   const [esDispositivoTactil, setEsDispositivoTactil] = useState(false);
-  const [refrigeradoByBarcode, setRefrigeradoByBarcode] = useState<Record<string, boolean>>({});
   const [editandoCard, setEditandoCard] = useState(false);
   const [cardCameraActive, setCardCameraActive] = useState(false);
   const [cardCameraError, setCardCameraError] = useState('');
@@ -197,36 +217,36 @@ export default function InventarioDetailPage() {
     }));
   }, [control?.controles_inventario_detalle]);
 
+  // Refrigerados: vienen en cada línea desde GET /api/inventario/[id] (una sola consulta al
+  // padrón). Antes se pedía uno por uno desde acá y el bucle se relanzaba en cada recarga del
+  // control, seguía corriendo al salir de la pantalla y demoraba el dashboard.
+  const refrigeradoByBarcode = useMemo(() => {
+    const map: Record<string, boolean> = {};
+    for (const d of control?.controles_inventario_detalle ?? []) {
+      const bc = (d.codigo_barras ?? '').trim();
+      if (bc && d.refrigerado) map[bc] = true;
+    }
+    return map;
+  }, [control?.controles_inventario_detalle]);
+
+  // Aviso: el producto ya tiene una diferencia sin ajustar de otro control de la sucursal.
+  const productoIdEscaneado = productoEscaneado?.producto_id_sistema ?? null;
   useEffect(() => {
-    async function cargarRefrigerados() {
-      const detalles = control?.controles_inventario_detalle ?? [];
-      const barcodes = Array.from(
-        new Set(
-          detalles
-            .map((d) => (d.codigo_barras ?? '').trim())
-            .filter((b) => b.length > 0)
-        )
-      );
-      const faltantes = barcodes.filter((bc) => refrigeradoByBarcode[bc] === undefined);
-      if (faltantes.length === 0) return;
-
-      const nuevos: Record<string, boolean> = {};
-      for (const bc of faltantes) {
-        try {
-          const res = await fetch(`/api/productos/basico/${encodeURIComponent(bc)}`);
-          const json = (await res.json()) as { data?: ProductoLegacy };
-          nuevos[bc] = !!json.data?.refrigerado;
-        } catch {
-          nuevos[bc] = false;
-        }
-      }
-      setRefrigeradoByBarcode((prev) => ({ ...prev, ...nuevos }));
-    }
-
-    if (control) {
-      void cargarRefrigerados();
-    }
-  }, [control, refrigeradoByBarcode]);
+    if (!productoIdEscaneado) return;
+    const ctrl = new AbortController();
+    fetch(
+      `/api/inventario/${id}/sin-ajustar?producto_id=${encodeURIComponent(productoIdEscaneado)}`,
+      { signal: ctrl.signal }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json: { data?: NonNullable<ControlInventarioDetalle['ultimo_ajuste']> | null } | null) => {
+        setSinAjustar(json?.data ? { productoId: productoIdEscaneado, linea: json.data } : null);
+      })
+      .catch(() => {
+        /* solo un aviso: abortado o sin red, se ignora */
+      });
+    return () => ctrl.abort();
+  }, [id, productoIdEscaneado]);
 
   useEffect(() => {
     if (!productoEscaneado) return;
@@ -1730,6 +1750,9 @@ export default function InventarioDetailPage() {
                 Operador: {operadorNombreCompleto}
               </p>
             )}
+            {control.motivo && (
+              <p className="text-sm text-gray-500 mt-0.5">Motivo: {control.motivo}</p>
+            )}
             {control.descripcion && (
               <p className="text-sm text-gray-500 mt-0.5">Descripción: {control.descripcion}</p>
             )}
@@ -1873,26 +1896,11 @@ export default function InventarioDetailPage() {
                   <div>
                     <div className="flex items-center gap-2">
                       <p className="font-semibold text-gray-900 text-lg">{productoEscaneado.descripcion}</p>
-                      <button
-                        type="button"
-                        title="Buscar imagen del producto"
-                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-blue-200 bg-white text-blue-600 hover:bg-blue-50"
-                        onClick={() => {
-                          const partes = [
-                            productoEscaneado.codigo_barras,
-                            productoEscaneado.descripcion,
-                            productoEscaneado.presentacion,
-                          ].filter((p) => p != null && String(p).trim() !== '');
-                          const q = encodeURIComponent(partes.join(' '));
-                          window.open(
-                            `https://www.google.com/search?tbm=isch&q=${q}`,
-                            'img_lookup',
-                            'width=720,height=600,menubar=no,toolbar=no,location=yes,status=no,scrollbars=yes,resizable=yes',
-                          );
-                        }}
-                      >
-                        <Search className="h-4 w-4" />
-                      </button>
+                      <BotonImagenProducto
+                        codigoBarras={productoEscaneado.codigo_barras}
+                        descripcion={productoEscaneado.descripcion}
+                        presentacion={productoEscaneado.presentacion}
+                      />
                       {productoEscaneado.refrigerado && (
                         <div className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-cyan-100 text-cyan-700 border border-cyan-200" title="Producto refrigerado">
                           <Snowflake className="h-3.5 w-3.5" />
@@ -1969,6 +1977,28 @@ export default function InventarioDetailPage() {
                     })()}
                   </div>
                 </div>
+
+                {sinAjustar && sinAjustar.productoId === productoEscaneado.producto_id_sistema ? (
+                  <div
+                    role="alert"
+                    className="mb-4 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <p>
+                      Este producto ya tiene una diferencia <strong>sin ajustar</strong>
+                      {sinAjustar.linea.fecha ? ` del ${formatDateTime(sinAjustar.linea.fecha)}` : ''}
+                      {sinAjustar.linea.origen === 'Auditoria' ? ' (auditoría)' : ''}:{' '}
+                      <strong>
+                        {textoDifCU(
+                          sinAjustar.linea.cajas,
+                          sinAjustar.linea.unidades,
+                          !control?.es_drogueria
+                        )}
+                      </strong>
+                      . Si lo contás de nuevo, va a quedar repetido en el próximo ajuste.
+                    </p>
+                  </div>
+                ) : null}
 
                 <div className="grid grid-cols-2 gap-3 mb-4">
                   {/* Columna izquierda: stock sistema */}
@@ -2170,11 +2200,11 @@ export default function InventarioDetailPage() {
               <table className="w-full text-sm">
                 <thead className="border-b border-gray-100 bg-gray-50">
                   <tr>
-                    <th className="px-4 py-3 text-left font-medium text-gray-500">Producto</th>
-                    <th className="px-4 py-3 text-right font-medium text-gray-500">Sist.</th>
-                    <th className="px-4 py-3 text-right font-medium text-gray-500">Real</th>
-                    <th className="px-4 py-3 text-right font-medium text-gray-500">Dif.</th>
-                    {enProgreso && <th className="px-4 py-3" />}
+                    <th className={`${TH_INV} text-left`}>Producto</th>
+                    <th className={`${TH_INV} text-right`}>Sist.</th>
+                    <th className={`${TH_INV} text-right`}>Real</th>
+                    <th className={`${TH_INV} text-right`}>Dif.</th>
+                    {enProgreso && <th className="w-8 px-1 py-2 sm:px-4 sm:py-3" />}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
@@ -2222,22 +2252,22 @@ export default function InventarioDetailPage() {
                           }
                         }}
                       >
-                        <td className="px-4 py-3">
+                        <td className={`${TD_INV} [overflow-wrap:anywhere]`}>
                           <div className="flex items-center gap-2">
                             <p className="font-medium text-gray-900">{det.descripcion}</p>
                             {refrigeradoByBarcode[(det.codigo_barras ?? '').trim()] && (
-                              <div className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-cyan-100 text-cyan-700 border border-cyan-200" title="Producto refrigerado">
+                              <div className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-cyan-100 text-cyan-700 border border-cyan-200" title="Producto refrigerado">
                                 <Snowflake className="h-3.5 w-3.5" />
                               </div>
                             )}
                           </div>
-                          <p className="text-base text-gray-900">
+                          <p className="text-sm text-gray-900 sm:text-base">
                             {[det.presentacion, det.laboratorio]
                               .map((v) => String(v ?? '').trim())
                               .filter(Boolean)
                               .join(' · ')}
                           </p>
-                          <p className="mt-0.5 font-mono text-sm text-gray-700">
+                          <p className="mt-0.5 font-mono text-xs text-gray-700 sm:text-sm">
                             {det.codigo_barras ?? 'Sin código de barras'}
                           </p>
                           {control.es_drogueria ? (
@@ -2251,60 +2281,35 @@ export default function InventarioDetailPage() {
                             </p>
                           ) : null}
                         </td>
-                        <td className="px-4 py-3 text-right text-gray-700">
-                          <div className="flex flex-col items-end gap-0.5">
-                            <span className="text-[11px] uppercase tracking-wide text-gray-400">Cajas</span>
-                            <span>{det.stock_sist_cajas == null ? '-' : sistCajas}</span>
-                            {!control.es_drogueria ? (
-                              <>
-                                <span className="text-[11px] uppercase tracking-wide text-gray-400 mt-1">Unidades</span>
-                                <span>{det.stock_sist_unidades == null ? '-' : sistUnidades}</span>
-                              </>
-                            ) : null}
-                          </div>
+                        <td className={`${TD_INV} text-right text-gray-700`}>
+                          <CeldaStockCU
+                            cajas={det.stock_sist_cajas == null ? null : sistCajas}
+                            unidades={det.stock_sist_unidades == null ? null : sistUnidades}
+                            mostrarUnidades={!control.es_drogueria}
+                          />
                         </td>
-                        <td className="px-4 py-3 text-right text-gray-700">
-                          <div className="flex flex-col items-end gap-0.5">
-                            <span className="text-[11px] uppercase tracking-wide text-gray-400">Cajas</span>
-                            <span>{det.stock_real_cajas == null ? '-' : realCajas}</span>
-                            {!control.es_drogueria ? (
-                              <>
-                                <span className="text-[11px] uppercase tracking-wide text-gray-400 mt-1">Unidades</span>
-                                <span>{det.stock_real_unidades == null ? '-' : realUnidades}</span>
-                              </>
-                            ) : null}
-                          </div>
+                        <td className={`${TD_INV} text-right text-gray-700`}>
+                          <CeldaStockCU
+                            cajas={det.stock_real_cajas == null ? null : realCajas}
+                            unidades={det.stock_real_unidades == null ? null : realUnidades}
+                            mostrarUnidades={!control.es_drogueria}
+                          />
                         </td>
-                        <td className="px-4 py-3 text-right">
-                          <div className="flex flex-col items-end gap-0.5">
-                            <span className={`inline-flex items-center gap-0.5 font-semibold ${
-                              difCajas === 0 ? 'text-gray-500'
-                              : difCajas > 0 ? 'text-blue-600'
-                              : 'text-red-600'
-                            }`}>
-                              {difCajas > 0 ? <TrendingUp className="h-3 w-3" /> : difCajas < 0 ? <TrendingDown className="h-3 w-3" /> : <Minus className="h-3 w-3" />}
-                              {difCajas > 0 ? '+' : ''}{difCajas}
-                            </span>
-                            {!control.es_drogueria ? (
-                              <span className={`inline-flex items-center gap-0.5 font-semibold ${
-                                difUnidades === 0 ? 'text-gray-500'
-                                : difUnidades > 0 ? 'text-blue-600'
-                                : 'text-red-600'
-                              }`}>
-                                {difUnidades > 0 ? <TrendingUp className="h-3 w-3" /> : difUnidades < 0 ? <TrendingDown className="h-3 w-3" /> : <Minus className="h-3 w-3" />}
-                                {difUnidades > 0 ? '+' : ''}{difUnidades}
-                              </span>
-                            ) : null}
-                          </div>
+                        <td className={`${TD_INV} text-right`}>
+                          <CeldaDifCU
+                            cajas={difCajas}
+                            unidades={difUnidades}
+                            mostrarUnidades={!control.es_drogueria}
+                          />
                         </td>
                         {enProgreso && (
-                          <td className="px-4 py-3">
+                          <td className="px-1 py-2 sm:px-4 sm:py-3">
                             <button
                               onClick={(e) => {
                                 e.stopPropagation();
                                 void handleEliminarLinea(det.id);
                               }}
-                              className="rounded-lg p-1.5 text-gray-400 hover:bg-red-50 hover:text-red-600 transition-colors"
+                              className="rounded-lg p-1 text-gray-400 hover:bg-red-50 hover:text-red-600 transition-colors sm:p-1.5"
                             >
                               <Trash2 className="h-4 w-4" />
                             </button>

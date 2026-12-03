@@ -6,7 +6,7 @@ import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import Link from 'next/link';
-import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, ExternalLink } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, ExternalLink, Lock, Pencil } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
@@ -34,6 +34,7 @@ import {
 import { etiquetaTipoControlInventario } from '@/lib/inventario/tipo-control';
 import type { TipoControlInventario } from '@/lib/inventario/tipo-control';
 import DiferenciasResumenListMobile from '@/components/inventario/DiferenciasResumenListMobile';
+import { BadgeExcluidaMetricas, BarraExclusionDiferencias } from '@/components/inventario/ExclusionDiferencias';
 import {
   DATATABLE_CARD_BODY_CLASS,
   DATATABLE_CARD_CLASS,
@@ -49,6 +50,12 @@ import {
   CollapsibleFiltrosPanel,
   FiltrosToggleButton,
 } from '@/components/list/CollapsibleFiltros';
+import {
+  ETIQUETA_ESTADO_AJUSTE,
+  VARIANTE_BADGE_ESTADO_AJUSTE,
+  estadoAjusteDiferencia,
+} from '@/lib/inventario/estado-ajuste-diferencia';
+import { RevisarLineaInventarioPorId } from '@/components/inventario/RevisarLineaInventarioModal';
 
 export type DiferenciasResumenVariant = 'sucursal' | 'auditoria';
 
@@ -119,7 +126,16 @@ interface ResumenRow {
   precio?: number | null;
   monto?: number | null;
   ajustado?: boolean;
+  excluida_metricas?: boolean;
+  excluida_motivo?: string | null;
+  periodo_ajustado?: boolean;
+  editable?: boolean;
+  operador_original?: string;
+  editado_at?: string | null;
 }
+
+export const TITULO_PERIODO_AJUSTADO =
+  'Ya se exportó el ajuste de este período: la línea no tuvo diferencia y ya no se puede modificar.';
 
 export default function DiferenciasResumenView({
   variant,
@@ -144,13 +160,19 @@ export default function DiferenciasResumenView({
   const [categoriaMacro, setCategoriaMacro] = useState('');
   const [busquedaAplicada, setBusquedaAplicada] = useState('');
   const [puedeConsolidado, setPuedeConsolidado] = useState(false);
+  const [puedeExcluir, setPuedeExcluir] = useState(false);
+  const [seleccion, setSeleccion] = useState<Set<string>>(() => new Set());
+  const [recarga, setRecarga] = useState(0);
   const [filtrosAbiertos, setFiltrosAbiertos] = useState(false);
+  const [edicion, setEdicion] = useState<{ controlId: string; detalleId: string } | null>(null);
 
   const origenFiltro = searchParams.get('origen') ?? '';
   const tipoFiltro = searchParams.get('tipo') ?? '';
   const operadorFiltro = searchParams.get('operador') ?? '';
   /** Por defecto solo diferencias; `solo_diferencias=0` muestra todas las líneas contadas. */
   const soloDiferencias = searchParams.get('solo_diferencias') !== '0';
+  /** '' = todas; 'pendiente' | 'ajustado' filtra por el estado del ajuste. */
+  const ajusteFiltro = searchParams.get('ajuste') ?? '';
   const sortBy = parseOrdenColumnaDiferenciasResumen(
     searchParams.get('sortBy') ?? 'fecha_control'
   );
@@ -171,6 +193,7 @@ export default function DiferenciasResumenView({
     tipoFiltro,
     operadorFiltro,
     soloDiferencias,
+    ajusteFiltro,
     sortBy,
     sortDir,
   ]);
@@ -208,8 +231,10 @@ export default function DiferenciasResumenView({
         const perms = json?.data?.permissions as string[] | undefined;
         const rol = json?.data?.rol as string | undefined;
         setPuedeConsolidado(clientHasPermission(perms, rol, 'inventario.diferencias_consolidado'));
+        setPuedeExcluir(clientHasPermission(perms, rol, 'inventario.excluir_diferencias'));
       } catch {
         setPuedeConsolidado(false);
+        setPuedeExcluir(false);
       }
     })();
   }, []);
@@ -230,6 +255,7 @@ export default function DiferenciasResumenView({
     async function cargar() {
       setLoading(true);
       setError('');
+      setSeleccion(new Set());
       try {
         const desdeAct = desdeUrl;
         const hastaAct = hastaUrl;
@@ -248,6 +274,7 @@ export default function DiferenciasResumenView({
         if (tipoFiltro) params.set('tipo', tipoFiltro);
         if (operadorFiltro) params.set('operador', operadorFiltro);
         if (!soloDiferencias) params.set('solo_diferencias', '0');
+        if (ajusteFiltro) params.set('ajuste', ajusteFiltro);
         params.set('sortBy', sortBy);
         params.set('sortDir', sortDir);
         params.set('page', String(paginaActual));
@@ -299,11 +326,28 @@ export default function DiferenciasResumenView({
     tipoFiltro,
     operadorFiltro,
     soloDiferencias,
+    ajusteFiltro,
     sortBy,
     sortDir,
     paginaActual,
     tamPagina,
+    recarga,
   ]);
+
+  function alternarSeleccion(id: string) {
+    setSeleccion((prev) => {
+      const sig = new Set(prev);
+      if (sig.has(id)) sig.delete(id);
+      else sig.add(id);
+      return sig;
+    });
+  }
+
+  const todasSeleccionadas = items.length > 0 && items.every((r) => seleccion.has(r.detalle_id));
+
+  function alternarSeleccionPagina() {
+    setSeleccion(todasSeleccionadas ? new Set() : new Set(items.map((r) => r.detalle_id)));
+  }
 
   function alternarOrden(col: OrdenColumnaDiferenciasResumen) {
     const nextDir: OrdenDirDiferenciasResumen =
@@ -383,6 +427,7 @@ export default function DiferenciasResumenView({
     if (tipoFiltro) params.set('tipo', tipoFiltro);
     if (operadorFiltro) params.set('operador', operadorFiltro);
     if (!soloDiferencias) params.set('solo_diferencias', '0');
+    if (ajusteFiltro) params.set('ajuste', ajusteFiltro);
     params.set('sortBy', sortBy);
     params.set('sortDir', sortDir);
 
@@ -467,7 +512,7 @@ export default function DiferenciasResumenView({
         r.diffCajas.toFixed(0),
         r.diffUnidades.toFixed(0),
         r.monto != null ? formatMoneda(r.monto) : '-',
-        r.ajustado ? 'Ajustado' : 'Pendiente',
+        ETIQUETA_ESTADO_AJUSTE[estadoAjusteDiferencia(r)],
       ]),
       didDrawPage: () => {
         const pageSize = doc.internal.pageSize;
@@ -563,7 +608,8 @@ export default function DiferenciasResumenView({
                   (variant === 'sucursal' && origenFiltro ? 1 : 0) +
                   (tipoFiltro ? 1 : 0) +
                   (operadorFiltro ? 1 : 0) +
-                  (!soloDiferencias ? 1 : 0)
+                  (!soloDiferencias ? 1 : 0) +
+                  (ajusteFiltro ? 1 : 0)
                 }
               />
               <Button
@@ -668,6 +714,20 @@ export default function DiferenciasResumenView({
                 </select>
               </div>
               <div className="flex flex-col gap-1">
+                <label className="text-xs font-medium text-gray-700">Ajuste</label>
+                <select
+                  value={ajusteFiltro}
+                  onChange={(e) =>
+                    router.push(`${cfg.basePath}?${buildQs({ ajuste: e.target.value }).toString()}`)
+                  }
+                  className="h-8 min-w-[150px] rounded-md border border-input bg-background px-2 text-xs"
+                >
+                  <option value="">Todos</option>
+                  <option value="pendiente">Pendientes de ajuste</option>
+                  <option value="ajustado">Ajustados</option>
+                </select>
+              </div>
+              <div className="flex flex-col gap-1">
                 <label className="text-xs font-medium text-gray-700">Operador</label>
                 <select
                   value={operadorFiltro}
@@ -686,6 +746,15 @@ export default function DiferenciasResumenView({
               </div>
             </div>
           </CollapsibleFiltrosPanel>
+          {puedeExcluir && (
+            <div className="shrink-0 px-1 pb-2">
+              <BarraExclusionDiferencias
+                seleccionadas={items.filter((r) => seleccion.has(r.detalle_id))}
+                onLimpiar={() => setSeleccion(new Set())}
+                onHecho={() => setRecarga((n) => n + 1)}
+              />
+            </div>
+          )}
           <DatatableListSection
             busquedaTexto={busquedaAplicada}
             onBusquedaChange={(v) => setBusquedaAplicada(v.trim())}
@@ -705,6 +774,17 @@ export default function DiferenciasResumenView({
               <table className="w-full text-sm">
                 <thead className={DATATABLE_STICKY_THEAD}>
                   <tr>
+                    {puedeExcluir && (
+                      <th className="w-8 px-2 py-2">
+                        <input
+                          type="checkbox"
+                          aria-label="Seleccionar las diferencias de esta página"
+                          checked={todasSeleccionadas}
+                          onChange={alternarSeleccionPagina}
+                          className="h-4 w-4 cursor-pointer"
+                        />
+                      </th>
+                    )}
                     {encabezadoOrdenable('descripcion', 'Producto', 'left')}
                     {encabezadoOrdenable('codigo_barras', 'Código barras')}
                     {encabezadoOrdenable('control_origen', 'Origen')}
@@ -716,14 +796,29 @@ export default function DiferenciasResumenView({
                     {encabezadoOrdenable('ajustado', 'Ajuste')}
                     {encabezadoOrdenable('fecha_control', 'Fecha control')}
                     {encabezadoOrdenable('operador', 'Operador')}
-                    <th className="px-4 py-2 text-center font-medium text-gray-600">Control</th>
+                    <th className="px-4 py-2 text-center font-medium text-gray-600">Acciones</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {items.map((r) => (
-                      <tr key={`${r.detalle_id}-${r.control_id}`}>
+                      <tr
+                        key={`${r.detalle_id}-${r.control_id}`}
+                        className={r.excluida_metricas ? 'bg-gray-50 opacity-70' : seleccion.has(r.detalle_id) ? 'bg-blue-50/60' : ''}
+                      >
+                        {puedeExcluir && (
+                          <td className="w-8 px-2 py-2 align-middle">
+                            <input
+                              type="checkbox"
+                              aria-label={`Seleccionar ${r.descripcion}`}
+                              checked={seleccion.has(r.detalle_id)}
+                              onChange={() => alternarSeleccion(r.detalle_id)}
+                              className="h-4 w-4 cursor-pointer"
+                            />
+                          </td>
+                        )}
                         <td className="px-4 py-2 align-middle">
                           <p className="font-medium text-gray-900">{r.descripcion}</p>
+                          {r.excluida_metricas && <BadgeExcluidaMetricas motivo={r.excluida_motivo ?? null} />}
                           <p className="text-xs text-gray-500">
                             {r.presentacion} · {r.laboratorio}
                           </p>
@@ -772,10 +867,17 @@ export default function DiferenciasResumenView({
                           {r.monto != null ? formatMoneda(r.monto) : '—'}
                         </td>
                         <td className="px-4 py-2 align-middle text-center">
-                          {r.ajustado ? (
-                            <Badge variant="outline">Ajustado</Badge>
-                          ) : (
-                            <Badge variant="warning">Pendiente</Badge>
+                          <Badge variant={VARIANTE_BADGE_ESTADO_AJUSTE[estadoAjusteDiferencia(r)]}>
+                            {ETIQUETA_ESTADO_AJUSTE[estadoAjusteDiferencia(r)]}
+                          </Badge>
+                          {estadoAjusteDiferencia(r) === 'sin_diferencia' && r.periodo_ajustado && (
+                            <p
+                              className="mt-1 flex items-center justify-center gap-1 text-[11px] text-gray-500"
+                              title={TITULO_PERIODO_AJUSTADO}
+                            >
+                              <Lock className="h-3 w-3" />
+                              Período ajustado
+                            </p>
                           )}
                         </td>
                         <td className="px-4 py-2 align-middle text-center text-xs text-gray-700">
@@ -783,15 +885,38 @@ export default function DiferenciasResumenView({
                         </td>
                         <td className="px-4 py-2 align-middle text-center text-xs text-gray-700">
                           {r.operador || '—'}
+                          {r.editado_at && (
+                            <p className="mt-0.5 text-[11px] text-gray-500">
+                              Editado {formatDateTime(r.editado_at)}
+                              {r.operador_original && r.operador_original !== r.operador && (
+                                <>
+                                  <br />
+                                  Contó: {r.operador_original}
+                                </>
+                              )}
+                            </p>
+                          )}
                         </td>
                         <td className="px-4 py-2 align-middle text-center">
-                          <Link
-                            href={`/inventario/${r.control_id}`}
-                            className="inline-flex items-center gap-1 rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                            Ver control
-                          </Link>
+                          <div className="inline-flex items-center gap-1.5">
+                            {r.editable && (
+                              <button
+                                type="button"
+                                onClick={() => setEdicion({ controlId: r.control_id, detalleId: r.detalle_id })}
+                                className="inline-flex items-center gap-1 rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                                Editar
+                              </button>
+                            )}
+                            <Link
+                              href={`/inventario/${r.control_id}`}
+                              className="inline-flex items-center gap-1 rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              Ver control
+                            </Link>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -802,6 +927,18 @@ export default function DiferenciasResumenView({
           </div>
         </CardContent>
       </Card>
+      {edicion && (
+        <RevisarLineaInventarioPorId
+          key={edicion.detalleId}
+          controlId={edicion.controlId}
+          detalleId={edicion.detalleId}
+          onClose={() => setEdicion(null)}
+          onGuardado={() => {
+            setEdicion(null);
+            setRecarga((n) => n + 1);
+          }}
+        />
+      )}
     </div>
   );
 }

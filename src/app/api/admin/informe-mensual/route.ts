@@ -27,6 +27,8 @@ import {
 } from '@/lib/inventario/informe-mensual-diferencias-valor';
 import { NextRequest, NextResponse } from 'next/server';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { productosExcluidosDeMetricasDiferencias } from '@/lib/inventario/exclusion-metricas-diferencias';
+import { mapWithConcurrency } from '@/lib/map-with-concurrency';
 
 export type { InformeMensualDetalleSucursal, InformeMensualDetalleTotales };
 
@@ -125,6 +127,9 @@ const BAJAS_STOCK_CERO: InformeBajasStockTotales = {
 };
 
 const INVENTARIADOS_MES_CHUNK = 1000;
+
+/** Meses de tendencia que se calculan a la vez (más satura Postgres). */
+const CONCURRENCIA_MESES_TENDENCIA = 2;
 
 /** Productos distintos por sucursal en inventarios cerrados del mes (fecha_fin en [desde, hasta)). */
 async function contarProductosInventariadosPorSucursalMes(
@@ -335,10 +340,23 @@ async function cargarPorRango(admin: SupabaseClient, desdeIso: string, hastaExcI
     inventario_lineas_con_diferencia: string | number | null;
   };
 
-  const { data, error } = await admin.rpc('admin_estadisticas_mensual_sucursal', {
+  // Las líneas con diferencia van sin los productos baratos (migración 037). Sin esa migración
+  // la función no acepta el parámetro: se reintenta sin excluir para no dejar el informe vacío.
+  const excluidos = await productosExcluidosDeMetricasDiferencias();
+  let { data, error } = await admin.rpc('admin_estadisticas_mensual_sucursal', {
     p_desde: desdeIso,
     p_hasta: hastaExcIso,
+    p_excluir_productos: [...excluidos],
   });
+  if (error && /could not find the function|PGRST202|does not exist/i.test(error.message)) {
+    console.warn(
+      'informe mensual: falta la migración 037, las líneas con diferencia incluyen productos baratos'
+    );
+    ({ data, error } = await admin.rpc('admin_estadisticas_mensual_sucursal', {
+      p_desde: desdeIso,
+      p_hasta: hastaExcIso,
+    }));
+  }
 
   if (error) {
     throw new Error(error.message);
@@ -523,6 +541,29 @@ export async function GET(request: NextRequest) {
       conDiferenciasValor: true,
     });
 
+    // 2) Resto de meses (tendencia) de a dos, en paralelo con el detalle del mes elegido.
+    //    Antes iban de a uno porque la RPC con la lista de excluidos saturaba Postgres
+    //    (21 s por mes); desde la migración 051 tarda ~2–5 s y se puede solapar.
+    //    Un mes que falla no tumba el informe: queda en cero.
+    const tendenciaPromise = mapWithConcurrency(
+      mesesACargar.filter((m) => m.ym !== mesSeleccionYm),
+      CONCURRENCIA_MESES_TENDENCIA,
+      async (m): Promise<ResultadoMes> => {
+        try {
+          return await cargarMesAgregados(m.year, m.month, m.ym, { conDiferenciasValor: true });
+        } catch (e) {
+          console.error(`informe-mensual mes ${m.ym}:`, e instanceof Error ? e.message : String(e));
+          return {
+            ym: m.ym,
+            totales: { ...TOTALES_MES_CERO },
+            diferencias_valor: { ...DIFERENCIAS_VALOR_CERO },
+            difValorMap: new Map(),
+            filasSucursal: [],
+          };
+        }
+      }
+    );
+
     let filasDetalle: InformeMensualDetalleSucursal[];
     try {
       filasDetalle = await construirDetalleSucursalInformeMensual(
@@ -585,30 +626,8 @@ export async function GET(request: NextRequest) {
       },
     };
 
-    // 2) Resto de meses en serie; timeout en un mes no tumba el informe.
     const porYm = new Map<string, ResultadoMes>([[mesSel.ym, mesSel]]);
-    for (const m of mesesACargar) {
-      if (m.ym === mesSeleccionYm) continue;
-      try {
-        const r = await cargarMesAgregados(m.year, m.month, m.ym, {
-          conDiferenciasValor: true,
-        });
-        porYm.set(m.ym, r);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        console.error(`informe-mensual mes ${m.ym}:`, msg);
-        porYm.set(m.ym, {
-          ym: m.ym,
-          totales: { ...TOTALES_MES_CERO },
-          diferencias_valor: { ...DIFERENCIAS_VALOR_CERO },
-          difValorMap: new Map(),
-          filasSucursal: [],
-        });
-        if (!esTimeoutPostgres(msg) && !/Error al obtener|could not find function/i.test(msg)) {
-          // Otros errores inesperados: seguir con ceros; no abortar.
-        }
-      }
-    }
+    for (const r of await tendenciaPromise) porYm.set(r.ym, r);
 
     // Vales de toda la serie en una sola consulta a Onze, agrupados por mes.
     const mesesOrdenados = [...mesesACargar].reverse();

@@ -18,7 +18,8 @@ import {
 } from '@/lib/inventario/agregados-informes';
 import { leerVueltasPsicos } from '@/lib/inventario/generar-base/cantidad-inventario';
 import { mapWithConcurrency } from '@/lib/map-with-concurrency';
-import { getCostosMedicamentosOnze } from '@/lib/legacy-db/onze-medicamentos';
+import { getCostosMedicamentosOnze, getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
+import { cajasEquivalentes } from '@/lib/inventario/diferencia-valorizada';
 
 export type MetricasVencimientosInformeMensual = {
   productos_cargados_vencimientos: number;
@@ -125,7 +126,7 @@ async function metricasVencidosEnMes(
     const { data, error } = await admin
       .from('controles_vencimientos_detalle')
       .select(
-        'producto_id_sistema, cantidad, vendido, controles_vencimientos!inner(sucursal_id)'
+        'producto_id_sistema, cantidad, cantidad_unidades, vendido, controles_vencimientos!inner(sucursal_id)'
       )
       .eq('controles_vencimientos.sucursal_id', sucId)
       .gte('fecha_vencimiento', fechaInicio)
@@ -145,21 +146,30 @@ async function metricasVencidosEnMes(
     const codplexList = batch
       .map((r) => String((r as { producto_id_sistema?: string }).producto_id_sistema ?? '').trim())
       .filter(Boolean);
-    const costoByCodplex = await costosMedicamentosPorCodplex(admin, codplexList);
+    const [costoByCodplex, unidadesPorCaja] = await Promise.all([
+      costosMedicamentosPorCodplex(admin, codplexList),
+      getUnidadesPorCajaOnze(codplexList),
+    ]);
 
     for (const row of batch) {
       const raw = row as {
         producto_id_sistema?: string;
         cantidad?: number | null;
+        cantidad_unidades?: number | null;
         vendido?: number | null;
       };
       if (Number(raw.vendido ?? 0) === 1) continue;
       const cant = Number(raw.cantidad ?? 0);
-      if (!Number.isFinite(cant) || cant <= 0) continue;
+      const unidades = Number(raw.cantidad_unidades ?? 0);
+      const cajas = Number.isFinite(cant) && cant > 0 ? cant : 0;
+      const sueltas = Number.isFinite(unidades) && unidades > 0 ? unidades : 0;
+      if (cajas === 0 && sueltas === 0) continue;
 
       const pid = String(raw.producto_id_sistema ?? '').trim();
       if (pid) productos.add(pid);
-      costo += cant * (costoByCodplex.get(pid) ?? 0);
+      // Las unidades sueltas valen su fracción de caja (fraccionables).
+      costo +=
+        cajasEquivalentes(cajas, sueltas, unidadesPorCaja.get(pid)) * (costoByCodplex.get(pid) ?? 0);
     }
 
     if (batch.length < DETALLE_VENC_CHUNK) break;

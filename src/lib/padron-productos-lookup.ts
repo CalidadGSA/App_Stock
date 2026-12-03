@@ -11,7 +11,10 @@ import type { CategoriaMacro } from '@/lib/inventario/categoria-macro';
 import { parseFraccionableValor } from '@/lib/inventario/fraccionable';
 import type { ProductoLegacy } from '@/types';
 import { normalizarTextoBusqueda } from '@/lib/text-normalize';
-import { getPreciosAlfabetaPlexdr } from '@/lib/legacy-db/plexdr-precios';
+import {
+  elegirProductoVigentePlexdr,
+  getPreciosAlfabetaPlexdr,
+} from '@/lib/legacy-db/plexdr-precios';
 import { getFichasMedicamento } from '@/lib/legacy-db/onze-medicamentos';
 
 export type PadronProductoFicha = {
@@ -294,6 +297,72 @@ export async function getProductosPadronByIds(
   return enrichFraccionableDesdeMedicamentos(rows);
 }
 
+/**
+ * IDs (de los pedidos) marcados como refrigerados en el padrón. Una sola consulta liviana:
+ * reemplaza el pedido por código de barras que hacía la pantalla del control por cada línea.
+ */
+export async function getIdsRefrigeradosPadron(
+  ids: Array<string | number>
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!padronProductosDisponible()) return out;
+  const unique = Array.from(
+    new Set(ids.map((x) => String(x).trim()).filter((x) => x.length > 0))
+  );
+  if (unique.length === 0) return out;
+
+  const cols = await getResolvedCols();
+  if (!cols.refrigeracionCol) return out;
+  const res = await getPadronPool().query<{ id: string }>(
+    `
+      select ${quoteIdent(cols.idCol)}::text as id
+      from "padron_final"
+      where ${quoteIdent(cols.idCol)}::text = any($1::text[])
+        and upper(trim(${quoteIdent(cols.refrigeracionCol)}::text)) = 'S'
+    `,
+    [unique]
+  );
+  for (const r of res.rows) out.add(String(r.id).trim());
+  return out;
+}
+
+/**
+ * El padrón suele guardar troquel y codebar sin el 0 inicial (un código escaneado
+ * «041554541427» figura como «41554541427»): se compara sin ceros a la izquierda.
+ * `null` si no es un número.
+ */
+function digitosSinCerosIzquierda(code: string): string | null {
+  if (!/^\d+$/.test(code)) return null;
+  const sinCeros = code.replace(/^0+/, '');
+  return sinCeros || null;
+}
+
+function sqlDigitosSinCerosIgual(col: string, placeholder: string): string {
+  return `ltrim(btrim(${quoteIdent(col)}::text), '0') = ${placeholder}`;
+}
+
+function pushCondicionCodigoBarras(
+  col: string,
+  code: string,
+  conditions: string[],
+  params: unknown[]
+) {
+  const sinCeros = digitosSinCerosIzquierda(code);
+  if (sinCeros) {
+    // Exacto (por si en algún registro quedó con el 0) + sin ceros a la izquierda.
+    params.push(code);
+    const pExact = `$${params.length}`;
+    params.push(sinCeros);
+    const pSin = `$${params.length}`;
+    conditions.push(
+      `(${quoteIdent(col)}::text = ${pExact} or ${sqlDigitosSinCerosIgual(col, pSin)})`
+    );
+    return;
+  }
+  params.push(code);
+  conditions.push(`${quoteIdent(col)}::text = $${params.length}`);
+}
+
 export async function getProductoPadronByBarcode(
   barcode: string
 ): Promise<PadronProductoFicha | null> {
@@ -306,16 +375,15 @@ export async function getProductoPadronByBarcode(
   const params: unknown[] = [];
 
   if (cols.codebarCol) {
-    params.push(code);
-    conditions.push(`${quoteIdent(cols.codebarCol)}::text = $${params.length}`);
+    pushCondicionCodigoBarras(cols.codebarCol, code, conditions, params);
   }
   for (const alt of cols.altCodebarCols) {
-    params.push(code);
-    conditions.push(`${quoteIdent(alt)}::text = $${params.length}`);
+    pushCondicionCodigoBarras(alt, code, conditions, params);
   }
-  if (cols.troquelCol && /^\d+$/.test(code)) {
-    params.push(code);
-    conditions.push(`${quoteIdent(cols.troquelCol)}::text = $${params.length}`);
+  const troquelBuscado = digitosSinCerosIzquierda(code);
+  if (cols.troquelCol && troquelBuscado) {
+    params.push(troquelBuscado);
+    conditions.push(sqlDigitosSinCerosIgual(cols.troquelCol, `$${params.length}`));
   }
 
   if (cols.idCol && /^\d+$/.test(code)) {
@@ -330,10 +398,32 @@ export async function getProductoPadronByBarcode(
     from "padron_final"
     where (${conditions.join(' or ')})
     ${sqlFiltroActivoS(cols)}
-    limit 1
+    limit 20
   `;
   const rows = await queryRows(sql, params);
-  return enrichFraccionableFicha(rows[0] ?? null);
+  return enrichFraccionableFicha(await elegirFichaVigente(rows, code));
+}
+
+/**
+ * Un mismo código de barras puede estar en varios productos activos del padrón (códigos viejos
+ * y el vigente). Antes se tomaba cualquiera y a veces quedaba cargado un código cuya última
+ * lista de precios era de 2013. Se prefieren los que tienen ese código de barras (y no solo el
+ * troquel o el id) y, entre ellos, el de lista de precios más reciente en plexdr.
+ */
+async function elegirFichaVigente(
+  rows: PadronProductoFicha[],
+  code: string
+): Promise<PadronProductoFicha | null> {
+  if (rows.length <= 1) return rows[0] ?? null;
+  const norm = (v: unknown) => String(v ?? '').trim().replace(/^0+/, '');
+  const buscado = norm(code);
+  const porCodebar = rows.filter(
+    (r) => norm(r.codigo_barras) === buscado || r.codigos_secundarios.some((c) => norm(c) === buscado)
+  );
+  const candidatas = porCodebar.length > 0 ? porCodebar : rows;
+  if (candidatas.length === 1) return candidatas[0];
+  const vigente = await elegirProductoVigentePlexdr(candidatas.map((r) => r.producto_id_sistema));
+  return candidatas.find((r) => r.producto_id_sistema === vigente) ?? candidatas[0];
 }
 
 function escapeIlikePattern(term: string): string {
@@ -385,17 +475,16 @@ export async function buscarProductosEnPadron(
     exactParams.push(q);
     exactConds.push(`${quoteIdent(cols.idCol)}::text = $${exactParams.length}`);
   }
-  if (cols.troquelCol) {
-    exactParams.push(q);
-    exactConds.push(`${quoteIdent(cols.troquelCol)}::text = $${exactParams.length}`);
+  const troquelBuscado = digitosSinCerosIzquierda(q);
+  if (cols.troquelCol && troquelBuscado) {
+    exactParams.push(troquelBuscado);
+    exactConds.push(sqlDigitosSinCerosIgual(cols.troquelCol, `$${exactParams.length}`));
   }
   if (cols.codebarCol) {
-    exactParams.push(q);
-    exactConds.push(`${quoteIdent(cols.codebarCol)}::text = $${exactParams.length}`);
+    pushCondicionCodigoBarras(cols.codebarCol, q, exactConds, exactParams);
   }
   for (const alt of cols.altCodebarCols) {
-    exactParams.push(q);
-    exactConds.push(`${quoteIdent(alt)}::text = $${exactParams.length}`);
+    pushCondicionCodigoBarras(alt, q, exactConds, exactParams);
   }
 
   if (exactConds.length > 0) {
@@ -415,6 +504,23 @@ export async function buscarProductosEnPadron(
     if (searchCols.length > 0) {
       const like = escapeIlikePattern(q);
       const parts = searchCols.map((c) => `${quoteIdent(c)}::text ilike $1`);
+      // Troquel/codebar parcial que empieza con 0: también se busca sin el 0.
+      const likeParams: unknown[] = [like, limit * 2];
+      if (cols.troquelCol && troquelBuscado && troquelBuscado !== q) {
+        likeParams.push(escapeIlikePattern(troquelBuscado));
+        parts.push(`${quoteIdent(cols.troquelCol)}::text ilike $${likeParams.length}`);
+      }
+      if (troquelBuscado && troquelBuscado !== q) {
+        const likeSinCeros = escapeIlikePattern(troquelBuscado);
+        likeParams.push(likeSinCeros);
+        const pSin = `$${likeParams.length}`;
+        if (cols.codebarCol) {
+          parts.push(`${quoteIdent(cols.codebarCol)}::text ilike ${pSin}`);
+        }
+        for (const alt of cols.altCodebarCols) {
+          parts.push(`${quoteIdent(alt)}::text ilike ${pSin}`);
+        }
+      }
       const orderCol = cols.productoCol
         ? quoteIdent(cols.productoCol)
         : quoteIdent(cols.idCol);
@@ -426,7 +532,7 @@ export async function buscarProductosEnPadron(
         order by ${orderCol} asc nulls last
         limit $2
       `;
-      const likeRes = await p.query<Record<string, unknown>>(sqlLike, [like, limit * 2]);
+      const likeRes = await p.query<Record<string, unknown>>(sqlLike, likeParams);
       merge(likeRes.rows.map((row) => mapRawRow(row, cols)));
     }
   }

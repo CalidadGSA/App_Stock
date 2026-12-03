@@ -6,7 +6,9 @@
  *  - `stock_controlado_costo`: el stock teórico de **todas** las líneas contadas, a costo.
  *    Es el denominador correcto del KPI de diferencias: los faltantes solo se pueden comparar
  *    contra lo que efectivamente se revisó.
- *  - `dif_negativa_costo` / `dif_positiva_costo`: faltantes y sobrantes a costo.
+ *  - `dif_negativa_costo` / `dif_positiva_costo`: faltantes y sobrantes a costo, sin los
+ *    productos baratos (ver `exclusion-metricas-diferencias`) ni las líneas excluidas a mano
+ *    (`excluida_metricas`), que sí cuentan como controlados.
  *
  * Se calcula una sola vez porque recorrer el detalle de todos los controles de un mes son
  * decenas de miles de líneas. Además queda con el costo del momento del conteo.
@@ -15,6 +17,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getCostosMedicamentosOnze, getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
 import { cajasEquivalentes } from '@/lib/inventario/diferencia-valorizada';
+import {
+  excluidoDeMetricasDiferencias,
+  productosExcluidosDeMetricasDiferencias,
+} from '@/lib/inventario/exclusion-metricas-diferencias';
 
 const DETALLE_CHUNK = 1000;
 
@@ -32,6 +38,7 @@ type FilaDetalle = {
   stock_real_cajas: number | string | null;
   stock_real_unidades: number | string | null;
   con_diferencias: number | null;
+  excluida_metricas?: boolean | null;
 };
 
 function n(v: unknown): number {
@@ -51,7 +58,7 @@ export async function calcularValorizacionControl(
     const { data, error } = await admin
       .from('controles_inventario_detalle')
       .select(
-        'producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias'
+        'producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, excluida_metricas'
       )
       .eq('control_id', controlId)
       .range(offset, offset + DETALLE_CHUNK - 1);
@@ -80,10 +87,14 @@ export async function calcularValorizacionControl(
     )
   );
 
-  const [{ costos }, unidadesPorCaja] = await Promise.all([
+  const [{ costos, ok, error: errorCostos }, unidadesPorCaja, excluidos] = await Promise.all([
     getCostosMedicamentosOnze(ids),
     getUnidadesPorCajaOnze(ids),
+    productosExcluidosDeMetricasDiferencias(),
   ]);
+  // Sin costos (Onze caído) todo daría $0 y quedaría guardado como valorizado: mejor que el control
+  // quede sin valorizar, así los KPIs lo calculan en el momento y se puede recalcular después.
+  if (!ok) throw new Error(`Sin costos de onze_center: ${errorCostos ?? 'error desconocido'}`);
 
   let stockControlado = 0;
   let negativa = 0;
@@ -100,6 +111,9 @@ export async function calcularValorizacionControl(
       cajasEquivalentes(n(f.stock_sist_cajas), n(f.stock_sist_unidades), upc) * costo;
 
     if (Number(f.con_diferencias ?? 0) !== 1) continue;
+    if (excluidoDeMetricasDiferencias(excluidos, id)) continue;
+    // Marcada como no imputable a la sucursal: se controló, pero la diferencia no cuenta.
+    if (f.excluida_metricas) continue;
 
     const dif = cajasEquivalentes(
       n(f.stock_real_cajas) - n(f.stock_sist_cajas),
@@ -152,6 +166,8 @@ export async function valorizarYGuardarControl(
       e instanceof Error ? e.message : String(e),
       { controlId }
     );
+    // Si ya estaba valorizado (recálculo tras editar), no dejar el monto viejo como bueno.
+    await admin.from('controles_inventario').update({ valorizado_at: null }).eq('id', controlId);
     return null;
   }
 }
@@ -180,7 +196,8 @@ export function valorizacionVacia(): ValorizacionSucursalMes {
 /**
  * Suma por sucursal lo valorizado en los controles cerrados del período.
  *
- * Son pocas filas (una por control), así que una consulta alcanza para todas las sucursales.
+ * Una fila por control, pero con todas las sucursales un mes pasa de 1000 controles: se pagina,
+ * porque PostgREST corta en 1000 filas aunque se pida más (`limit` no alcanza).
  * Devuelve `null` si las columnas todavía no existen (migración 033 sin aplicar).
  */
 export async function sumarValorizacionPorSucursal(
@@ -189,24 +206,29 @@ export async function sumarValorizacionPorSucursal(
   hastaIso: string,
   sucursalIds?: number[]
 ): Promise<Map<number, ValorizacionSucursalMes> | null> {
-  let q = admin
-    .from('controles_inventario')
-    .select(
-      'sucursal_id, lineas_controladas, stock_controlado_costo, dif_negativa_costo, dif_positiva_costo, valorizado_at'
-    )
-    .eq('estado', 'cerrado')
-    .gte('fecha_fin', desdeIso)
-    .lte('fecha_fin', hastaIso)
-    .limit(5000);
+  const PAGINA = 1000;
+  const data: unknown[] = [];
+  for (let offset = 0; ; offset += PAGINA) {
+    let q = admin
+      .from('controles_inventario')
+      .select(
+        'id, sucursal_id, lineas_controladas, stock_controlado_costo, dif_negativa_costo, dif_positiva_costo, valorizado_at'
+      )
+      .eq('estado', 'cerrado')
+      .gte('fecha_fin', desdeIso)
+      .lte('fecha_fin', hastaIso);
 
-  if (sucursalIds && sucursalIds.length > 0) q = q.in('sucursal_id', sucursalIds);
+    if (sucursalIds && sucursalIds.length > 0) q = q.in('sucursal_id', sucursalIds);
 
-  const { data, error } = await q;
+    const { data: pagina, error } = await q.order('id', { ascending: true }).range(offset, offset + PAGINA - 1);
 
-  if (error) {
-    if (/stock_controlado_costo|valorizado_at|column/i.test(error.message)) return null;
-    console.warn('sumarValorizacionPorSucursal:', error.message);
-    return null;
+    if (error) {
+      if (/stock_controlado_costo|valorizado_at|column/i.test(error.message)) return null;
+      console.warn('sumarValorizacionPorSucursal:', error.message);
+      return null;
+    }
+    data.push(...(pagina ?? []));
+    if ((pagina ?? []).length < PAGINA) break;
   }
 
   type Fila = {

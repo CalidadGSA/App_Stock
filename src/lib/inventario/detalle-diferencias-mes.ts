@@ -24,6 +24,10 @@ export type ControlMes = {
   origen: string | null;
   fecha_fin: string | null;
   sucursal_nombre: string | null;
+  /** Valorización guardada al cerrar (null si el control no está valorizado). */
+  valorizado_at: string | null;
+  dif_negativa_costo: number;
+  dif_positiva_costo: number;
 };
 
 /** Controles cerrados cuya fecha de cierre cae en el mes (opcionalmente de una sucursal). */
@@ -36,31 +40,45 @@ export async function cargarControlesCerradosDelMes(
   const { fecha_inicio, fecha_fin } = rangoMesCalendarioYm(year, month1_12);
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(fecha_inicio, fecha_fin);
 
-  let q = admin
-    .from('controles_inventario')
-    .select('id, sucursal_id, tipo, origen, fecha_fin, sucursales(nombrefantasia)')
-    .eq('estado', 'cerrado')
-    .gte('fecha_fin', desdeIso)
-    .lte('fecha_fin', hastaIso);
+  // Con todas las sucursales un mes pasa de 1000 controles: se pagina, porque PostgREST corta en
+  // 1000 filas aunque se pida más.
+  const data: unknown[] = [];
+  for (let offset = 0; ; offset += DETALLE_CHUNK) {
+    let q = admin
+      .from('controles_inventario')
+      .select(
+        'id, sucursal_id, tipo, origen, fecha_fin, valorizado_at, dif_negativa_costo, dif_positiva_costo, sucursales(nombrefantasia)'
+      )
+      .eq('estado', 'cerrado')
+      .gte('fecha_fin', desdeIso)
+      .lte('fecha_fin', hastaIso);
 
-  if (opts?.sucursalId != null && Number.isFinite(opts.sucursalId)) {
-    q = q.eq('sucursal_id', opts.sucursalId);
-  }
+    if (opts?.sucursalId != null && Number.isFinite(opts.sucursalId)) {
+      q = q.eq('sucursal_id', opts.sucursalId);
+    }
 
-  const { data, error } = await q;
-  if (error) {
-    console.error('cargarControlesCerradosDelMes:', error.message);
-    return [];
+    const { data: pagina, error } = await q
+      .order('id', { ascending: true })
+      .range(offset, offset + DETALLE_CHUNK - 1);
+    if (error) {
+      console.error('cargarControlesCerradosDelMes:', error.message);
+      return [];
+    }
+    data.push(...(pagina ?? []));
+    if ((pagina ?? []).length < DETALLE_CHUNK) break;
   }
 
   const out: ControlMes[] = [];
-  for (const row of data ?? []) {
+  for (const row of data) {
     const r = row as {
       id: string;
       sucursal_id: number;
       tipo: string | null;
       origen: string | null;
       fecha_fin: string | null;
+      valorizado_at?: string | null;
+      dif_negativa_costo?: number | string | null;
+      dif_positiva_costo?: number | string | null;
       sucursales?: { nombrefantasia?: string | null } | null;
     };
     const sid = Number(r.sucursal_id);
@@ -72,6 +90,9 @@ export async function cargarControlesCerradosDelMes(
       origen: r.origen ?? null,
       fecha_fin: r.fecha_fin ?? null,
       sucursal_nombre: r.sucursales?.nombrefantasia ?? null,
+      valorizado_at: r.valorizado_at ?? null,
+      dif_negativa_costo: Number(r.dif_negativa_costo ?? 0) || 0,
+      dif_positiva_costo: Number(r.dif_positiva_costo ?? 0) || 0,
     });
   }
   return out;
@@ -97,6 +118,8 @@ export async function recorrerDetallesConDiferencia<T>(
         .select(columnas)
         .in('control_id', lote)
         .eq('con_diferencias', 1)
+        // Diferencias marcadas como no imputables a la sucursal (ver migración 044).
+        .eq('excluida_metricas', false)
         .order('id', { ascending: true })
         .range(offset, offset + DETALLE_CHUNK - 1);
 

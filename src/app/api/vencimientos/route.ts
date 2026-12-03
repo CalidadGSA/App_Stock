@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { parsePaginationParams } from '@/lib/api/pagination';
 import { parseYmdCalendario, rangoFechasArgentinaIso } from '@/lib/utils';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
+import { getOperadorRbacContext, hasPermission } from '@/lib/auth/rbac';
 
 /** GET /api/vencimientos - listar controles de vencimientos (con paginación y filtros) */
 export async function GET(request: NextRequest) {
@@ -54,12 +55,15 @@ export async function GET(request: NextRequest) {
   ]);
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  // La pantalla muestra la cruz para eliminar solo a quien tiene el permiso.
+  const rbac = await getOperadorRbacContext();
   return NextResponse.json({
     data: data ?? [],
     total: count ?? data?.length ?? 0,
     page,
     pageSize,
     operadores,
+    puede_eliminar: rbac ? hasPermission(rbac, 'vencimientos.eliminar') : false,
   });
 }
 

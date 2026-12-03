@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { ArrowLeft, Boxes, Play } from 'lucide-react';
+import { ArrowLeft, Boxes, Play, RefreshCw } from 'lucide-react';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { PageSpinner } from '@/components/ui/spinner';
@@ -59,6 +59,34 @@ interface BaseExistente {
   total: number;
 }
 
+interface ResumenReclasificacion {
+  trimestre: string;
+  aplicado: boolean;
+  cambiosDeCategoria: Record<string, number>;
+  cambianDeCategoria: number;
+  yaInventariadas: number;
+  filasEscritas: number;
+  cantidadesGuardadas: { actualizadas: number; agregadas: number; borradas: number } | null;
+  segundos: number;
+}
+
+interface ProgresoReclasificacion {
+  id: string;
+  estado: 'inactivo' | 'corriendo' | 'completado' | 'error';
+  paso: string;
+  porcentaje: number;
+  operador: string | null;
+  trimestre: string | null;
+  resumen: ResumenReclasificacion | null;
+  error: string | null;
+}
+
+/** Trimestre en curso (el de la base que se está inventariando), ej. Q42026. */
+function trimestreEnCurso(): string {
+  const hoy = new Date();
+  return `Q${Math.ceil((hoy.getMonth() + 1) / 3)}${hoy.getFullYear()}`;
+}
+
 const CUATRIMESTRES = [1, 2, 3, 4] as const;
 
 function formatoNumero(n: number): string {
@@ -89,6 +117,65 @@ export default function BaseProductosPage() {
 
   const yaInicializado = useRef(false);
   const corriendo = progreso?.estado === 'corriendo';
+
+  const [reclas, setReclas] = useState<ProgresoReclasificacion | null>(null);
+  const [disparandoReclas, setDisparandoReclas] = useState(false);
+  const reclasCorriendo = reclas?.estado === 'corriendo';
+  const trimestreActual = trimestreEnCurso();
+
+  const cargarReclas = useCallback(async () => {
+    try {
+      const res = await fetch('/api/admin/base-productos/reclasificar', { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) setReclas(data.progreso ?? null);
+    } catch {
+      // Sin red: se reintenta en el próximo refresco.
+    }
+  }, []);
+
+  useEffect(() => {
+    void cargarReclas();
+  }, [cargarReclas]);
+
+  useEffect(() => {
+    if (!reclasCorriendo) return;
+    const id = window.setInterval(() => void cargarReclas(), 2000);
+    return () => window.clearInterval(id);
+  }, [reclasCorriendo, cargarReclas]);
+
+  async function reclasificar() {
+    const ok = await notify.confirm({
+      title: `Reclasificar modificados en ${trimestreActual}`,
+      message:
+        `Se revisan todos los productos de la base de ${trimestreActual} contra la categoría de stock del padrón ` +
+        'y se mueven los que cambiaron (por ejemplo, de Bienestar a Farma), con su recorrido y sus cantidades diarias.\n\n' +
+        'Lo ya inventariado conserva su conteo y la droguería no se toca. Se guarda un respaldo antes de escribir.\n\n' +
+        'Tarda uno o dos minutos. Se puede usar con la app en uso.',
+      confirmLabel: 'Reclasificar',
+      cancelLabel: 'Cancelar',
+      variant: 'warning',
+    });
+    if (!ok) return;
+
+    setDisparandoReclas(true);
+    try {
+      const res = await fetch('/api/admin/base-productos/reclasificar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trimestre: trimestreActual }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify.error(data.error || 'No se pudo iniciar la reclasificación');
+        return;
+      }
+      setReclas(data.progreso ?? null);
+    } catch {
+      notify.error('Error de red al iniciar la reclasificación');
+    } finally {
+      setDisparandoReclas(false);
+    }
+  }
 
   const cargarEstado = useCallback(async () => {
     try {
@@ -401,7 +488,7 @@ export default function BaseProductosPage() {
           <div className="flex flex-wrap items-center gap-3">
             <Button
               onClick={() => void generar()}
-              disabled={corriendo || disparando || elegidas.length === 0}
+              disabled={corriendo || reclasCorriendo || disparando || elegidas.length === 0}
               loading={disparando}
             >
               <Play className="mr-1 h-4 w-4" />
@@ -508,6 +595,95 @@ export default function BaseProductosPage() {
                     </p>
                   </details>
                 </div>
+              ) : null}
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
+            Reclasificar por categoría de stock
+          </h2>
+          <p className="text-sm text-gray-600 dark:text-gray-400">
+            Si cambiaste la categoría de stock de algunos productos en el padrón, esto los mueve en la
+            base de {trimestreActual} (por ejemplo, de Bienestar a Farma) sin perder lo ya inventariado.
+          </p>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              onClick={() => void reclasificar()}
+              disabled={reclasCorriendo || corriendo || disparandoReclas}
+              loading={disparandoReclas}
+            >
+              <RefreshCw className="mr-1 h-4 w-4" />
+              Reclasificar modificados
+            </Button>
+            <p className="text-sm text-gray-500 dark:text-gray-400">Tarda uno o dos minutos.</p>
+          </div>
+
+          {reclas && reclas.estado !== 'inactivo' ? (
+            <div className="rounded-lg border border-gray-200 bg-gray-50 p-4 text-sm dark:border-gray-800 dark:bg-slate-900">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-medium text-gray-900 dark:text-gray-100">
+                  {reclas.estado === 'corriendo'
+                    ? reclas.paso
+                    : reclas.estado === 'completado'
+                      ? `Reclasificación de ${reclas.trimestre ?? ''} terminada`
+                      : 'La reclasificación falló'}
+                </p>
+                {reclas.operador ? (
+                  <p className="text-xs text-gray-500 dark:text-gray-400">Disparada por {reclas.operador}</p>
+                ) : null}
+              </div>
+
+              {reclas.estado === 'corriendo' ? (
+                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-gray-200 dark:bg-gray-800">
+                  <div
+                    className="h-full rounded-full bg-blue-600 transition-all"
+                    style={{ width: `${Math.min(100, Math.max(2, reclas.porcentaje))}%` }}
+                  />
+                </div>
+              ) : null}
+
+              {reclas.estado === 'error' ? (
+                <p className="mt-2 text-red-700 dark:text-red-300">{reclas.error}</p>
+              ) : null}
+
+              {reclas.estado === 'completado' && reclas.resumen ? (
+                reclas.resumen.cambianDeCategoria === 0 && reclas.resumen.filasEscritas === 0 ? (
+                  <p className="mt-2 text-gray-700 dark:text-gray-300">
+                    No había productos para mover: la base ya coincide con el padrón.
+                  </p>
+                ) : (
+                  <div className="mt-2 flex flex-col gap-2 text-gray-700 dark:text-gray-300">
+                    <p>
+                      <strong>{formatoNumero(reclas.resumen.cambianDeCategoria)}</strong> productos cambiaron
+                      de categoría
+                      {reclas.resumen.yaInventariadas > 0
+                        ? ` (${formatoNumero(reclas.resumen.yaInventariadas)} ya inventariados conservan su conteo)`
+                        : ''}
+                      , en {formatoDuracion(reclas.resumen.segundos)}.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {Object.entries(reclas.resumen.cambiosDeCategoria).map(([cambio, n]) => (
+                        <span
+                          key={cambio}
+                          className="rounded-full bg-white px-2.5 py-1 text-xs text-gray-700 ring-1 ring-gray-200 dark:bg-slate-800 dark:text-gray-300 dark:ring-gray-700"
+                        >
+                          {cambio}: {formatoNumero(n)}
+                        </span>
+                      ))}
+                    </div>
+                    {reclas.resumen.cantidadesGuardadas ? (
+                      <p className="text-xs text-gray-500 dark:text-gray-400">
+                        Cantidades diarias actualizadas: {reclas.resumen.cantidadesGuardadas.actualizadas}.
+                      </p>
+                    ) : null}
+                  </div>
+                )
               ) : null}
             </div>
           ) : null}

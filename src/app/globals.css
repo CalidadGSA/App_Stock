@@ -88,6 +88,14 @@ html.dark body {
   color: #e5e7eb;
 }
 
+/* Opciones de los <select> nativos: algunos navegadores abren la lista con fondo blanco
+   y heredan el texto claro del modo oscuro, y las opciones quedan invisibles. */
+html.dark select option,
+html.dark select optgroup {
+  background-color: #0f172a;
+  color: #e5e7eb;
+}
+
 /* Touch targets amigables para tablets */
 button, a, input, select, textarea {
   touch-action: manipulation;

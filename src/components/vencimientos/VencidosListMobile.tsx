@@ -8,6 +8,7 @@ import {
   etiquetaDiasHastaVencimiento,
 } from '@/lib/utils';
 import { textoBadgeDrogueriaDevolucion, TRAZABLE_LABEL } from '@/lib/vencimientos-drogueria-lab';
+import { formatearCantidadVencimiento } from '@/lib/vencimientos/cantidad-vencimiento';
 
 export interface VencidoItemMobile {
   id: string;
@@ -17,6 +18,7 @@ export interface VencidoItemMobile {
   laboratorio: string | null;
   fecha_vencimiento: string;
   cantidad: number;
+  cantidad_unidades?: number | null;
   categoria_macro: string | null;
   cantidad_vendida_acumulada: number;
   cantidad_cargada_original: number;
@@ -132,7 +134,11 @@ export default function VencidosListMobile({
 
               <div className="grid grid-cols-3 gap-1.5">
                 <StatPill label="Carga" value={orig.toFixed(0)} emphasize />
-                <StatPill label="Restante" value={rest.toFixed(0)} emphasize />
+                <StatPill
+                  label="Restante"
+                  value={formatearCantidadVencimiento(rest, r.cantidad_unidades)}
+                  emphasize
+                />
                 <StatPill label="Vendido" value={vend.toFixed(0)} emphasize />
               </div>
 

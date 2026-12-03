@@ -24,7 +24,7 @@ import { obtenerProgresoPorMacroDrogueria } from '@/lib/inventario/base-producto
 import { leerVueltasPsicosSucursal } from '@/lib/inventario/vueltas-psicos-sucursal';
 import { rangoCalendarioCuatrimestre, type Cuatrimestre } from '@/lib/inventario/trimestre-periodo';
 import { rangoMesCalendarioYm } from '@/lib/inventario/informe-mensual-metricas';
-import { fechaHoyArgentinaYmd } from '@/lib/utils';
+import { fechaHoyArgentinaYmd, ymdAddDays } from '@/lib/utils';
 
 export type FuenteAvance = 'actual' | 'snapshot' | 'aproximado';
 
@@ -259,10 +259,125 @@ export async function cargarAvanceInventario(
   return kpi;
 }
 
+export interface AtrasoInventarioHoy {
+  estado: 'ok' | 'sin_base';
+  error?: string;
+  trimestre: string;
+  /** Último día que cuenta para el esperado: ayer (hoy todavía pueden avanzar). */
+  fecha_corte: string;
+  dias_habiles_totales: number;
+  dias_habiles_transcurridos: number;
+  total: number;
+  inventariados: number;
+  real_pct: number;
+  esperado_pct: number;
+  /** esperado − real, en puntos porcentuales; 0 si va al día o adelantado. */
+  atraso_pp: number;
+}
+
+/**
+ * Atraso del inventario diario a hoy, para el informe de auditoría: avance real (con lo contado
+ * hoy) contra el esperado **hasta ayer**, porque el día en curso todavía puede avanzar.
+ */
+export async function atrasoInventarioHoy(
+  admin: SupabaseClient,
+  sucursalId: number,
+  esDrogueria: boolean
+): Promise<AtrasoInventarioHoy> {
+  const hoy = fechaHoyArgentinaYmd();
+  const [year, month] = hoy.split('-').map((x) => parseInt(x, 10));
+  const { trimestre, fecha_inicio, fecha_fin } = trimestreDelMes(year, month);
+  const ayer = ymdAddDays(hoy, -1);
+  const corte = ayer > fecha_fin ? fecha_fin : ayer;
+
+  const porMacro = await progresoActualPorMacro(admin, sucursalId, esDrogueria, trimestre, fecha_inicio, fecha_fin);
+  const total = porMacro.reduce((acc, m) => acc + m.total, 0);
+  const inventariados = porMacro.reduce((acc, m) => acc + m.inventariados, 0);
+  const diasTotales = contarDiasHabiles(fecha_inicio, fecha_fin);
+  // Primer día del trimestre: todavía no se espera nada (contarDiasHabiles da 0 si corte < inicio).
+  const diasTranscurridos = Math.min(diasTotales, contarDiasHabiles(fecha_inicio, corte));
+  const realPct = porcentaje(inventariados, total);
+  const espPct = diasTotales > 0 ? Math.round((diasTranscurridos / diasTotales) * 1000) / 10 : 0;
+
+  return {
+    estado: total > 0 ? 'ok' : 'sin_base',
+    error: total > 0 ? undefined : `No hay base de productos cargada para ${trimestre}.`,
+    trimestre,
+    fecha_corte: corte,
+    dias_habiles_totales: diasTotales,
+    dias_habiles_transcurridos: diasTranscurridos,
+    total,
+    inventariados,
+    real_pct: realPct,
+    esperado_pct: espPct,
+    atraso_pp: Math.max(0, Math.round((espPct - realPct) * 10) / 10),
+  };
+}
+
 interface SnapshotAvance {
   trimestre: string;
   por_macro: ProgresoTrimestreMacro[];
   tomado_at: string | null;
+}
+
+/**
+ * Fotos de avance de un mes para varias sucursales (`por_macro` por sucursal).
+ * `null` = no se pudo leer la tabla; mapa vacío = no hay filas para ese mes.
+ */
+export async function leerSnapshotsAvanceMensual(
+  admin: SupabaseClient,
+  ym: string,
+  sucursalIds: number[]
+): Promise<Map<number, ProgresoTrimestreMacro[]> | null> {
+  const lote = await leerSnapshotsAvanceMensualCompleto(admin, ym, sucursalIds);
+  if (!lote) return null;
+  const out = new Map<number, ProgresoTrimestreMacro[]>();
+  for (const [id, snap] of lote) out.set(id, snap.por_macro);
+  return out;
+}
+
+async function leerSnapshotsAvanceMensualCompleto(
+  admin: SupabaseClient,
+  ym: string,
+  sucursalIds: number[]
+): Promise<Map<number, SnapshotAvance> | null> {
+  const out = new Map<number, SnapshotAvance>();
+  if (sucursalIds.length === 0) return out;
+
+  const { data, error } = await admin
+    .from(TABLA_SNAPSHOT)
+    .select('sucursal_id, trimestre, por_macro, tomado_at')
+    .eq('ym', ym)
+    .in('sucursal_id', sucursalIds);
+
+  if (error) {
+    if (!error.message?.includes(TABLA_SNAPSHOT)) {
+      console.warn('kpi avance inventario (snapshot lote):', error.message);
+    }
+    return null;
+  }
+
+  for (const raw of data ?? []) {
+    const row = raw as {
+      sucursal_id?: number;
+      trimestre?: string;
+      por_macro?: unknown;
+      tomado_at?: string;
+    };
+    const id = Number(row.sucursal_id);
+    if (!Number.isFinite(id)) continue;
+    const porMacro = Array.isArray(row.por_macro)
+      ? (row.por_macro as ProgresoTrimestreMacro[])
+      : [];
+    if (porMacro.length === 0) continue;
+    out.set(id, {
+      trimestre: String(row.trimestre ?? ''),
+      por_macro: porMacro,
+      tomado_at: row.tomado_at ?? null,
+    });
+  }
+
+  return out;
 }
 
 async function leerSnapshot(
@@ -270,30 +385,9 @@ async function leerSnapshot(
   sucursalId: number,
   ym: string
 ): Promise<SnapshotAvance | null> {
-  const { data, error } = await admin
-    .from(TABLA_SNAPSHOT)
-    .select('trimestre, por_macro, tomado_at')
-    .eq('sucursal_id', sucursalId)
-    .eq('ym', ym)
-    .maybeSingle();
-
-  if (error) {
-    if (!error.message?.includes(TABLA_SNAPSHOT)) {
-      console.warn('kpi avance inventario (snapshot):', error.message);
-    }
-    return null;
-  }
-  if (!data) return null;
-
-  const row = data as { trimestre?: string; por_macro?: unknown; tomado_at?: string };
-  const porMacro = Array.isArray(row.por_macro) ? (row.por_macro as ProgresoTrimestreMacro[]) : [];
-  if (porMacro.length === 0) return null;
-
-  return {
-    trimestre: String(row.trimestre ?? ''),
-    por_macro: porMacro,
-    tomado_at: row.tomado_at ?? null,
-  };
+  const lote = await leerSnapshotsAvanceMensualCompleto(admin, ym, [sucursalId]);
+  if (!lote) return null;
+  return lote.get(sucursalId) ?? null;
 }
 
 /**

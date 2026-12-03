@@ -67,12 +67,18 @@ const SEARCH_CANDIDATES = [
   'rubronombre',
 ];
 
-function quoteIdent(id: string): string {
+export function quoteIdent(id: string): string {
   return `"${id.replace(/"/g, '""')}"`;
 }
 
-let metaCache: PadronMeta | null = null;
+/**
+ * Columnas de padron_final leídas de information_schema. Se vuelven a leer cada minuto:
+ * una columna nueva en la tabla aparece en la pantalla, el Excel y la edición sin reiniciar.
+ */
+const META_TTL_MS = 60_000;
+let metaCache: { meta: PadronMeta; expira: number } | null = null;
 
+/** Fuerza a releer las columnas en el próximo pedido (botón "Actualizar"). */
 export function clearPadronMetaCache(): void {
   metaCache = null;
 }
@@ -175,7 +181,7 @@ export async function getPadronMeta(): Promise<PadronMeta> {
   if (!isPadronDatabaseConfigured()) {
     throw new Error('Base padron (abastecimiento) no configurada');
   }
-  if (metaCache) return metaCache;
+  if (metaCache && metaCache.expira > Date.now()) return metaCache.meta;
 
   const p = getPadronPool();
   const columns = await getColumnsDetailed(p);
@@ -188,8 +194,9 @@ export async function getPadronMeta(): Promise<PadronMeta> {
   );
   const listDefaults = pickListDefaults(columns);
   const defaultSortColumn = resolveDefaultSortColumn(columns);
-  metaCache = { columns, primaryKey, listDefaults, defaultSortColumn };
-  return metaCache;
+  const meta = { columns, primaryKey, listDefaults, defaultSortColumn };
+  metaCache = { meta, expira: Date.now() + META_TTL_MS };
+  return meta;
 }
 
 function isTextType(dataType: string): boolean {
@@ -218,7 +225,7 @@ function pickSearchColumns(meta: PadronMeta): string[] {
   return picked;
 }
 
-function normalizeCellValue(
+export function normalizeCellValue(
   raw: unknown,
   col: PadronColumnMeta
 ): string | number | boolean | null {
@@ -292,10 +299,17 @@ export type ListPadronOpts = {
   sortDir?: PadronSortDir;
 };
 
+/** Tope de Excel: 1.048.576 filas por hoja, menos la del encabezado. */
+export const MAX_PADRON_EXPORT_ROWS = 1_048_575;
+/** Tope de productos que se tildan de una vez con el encabezado del listado. */
+const MAX_PADRON_SELECCION = 100_000;
+/** Tope por pedido del listado: con "Todos" la pantalla pide el padrón en bloques. */
+const MAX_PADRON_PAGE_SIZE = 1_000;
+
 export async function listPadron(opts: ListPadronOpts = {}) {
   const meta = await getPadronMeta();
   const page = Math.max(1, opts.page ?? 1);
-  const pageSize = Math.min(100, Math.max(5, opts.pageSize ?? 25));
+  const pageSize = Math.min(MAX_PADRON_PAGE_SIZE, Math.max(5, opts.pageSize ?? 25));
   const offset = (page - 1) * pageSize;
 
   const { selectCols, selectList, whereSql, params, sortCol, sortDir, orderExpr } =
@@ -329,7 +343,26 @@ export async function listPadron(opts: ListPadronOpts = {}) {
   };
 }
 
-const MAX_PADRON_EXPORT_ROWS = 100_000;
+/**
+ * Claves de todos los productos que cumplen la búsqueda y los filtros, para tildarlos
+ * de una vez sin traer sus filas.
+ */
+export async function listPadronPks(
+  opts: Pick<ListPadronOpts, 'q' | 'searchColumn' | 'filtros'> = {}
+): Promise<{ pks: string[]; truncado: boolean }> {
+  const meta = await getPadronMeta();
+  const { whereSql, params } = buildPadronWhere(meta, opts);
+  const pk = quoteIdent(meta.primaryKey);
+  const res = await getPadronPool().query<{ pk: unknown }>(
+    `select ${pk} as pk from "padron_final" ${whereSql} order by ${pk} limit $${params.length + 1}`,
+    [...params, MAX_PADRON_SELECCION + 1]
+  );
+  const pks = res.rows.map((r) => String(r.pk ?? '')).filter(Boolean);
+  return {
+    pks: pks.slice(0, MAX_PADRON_SELECCION),
+    truncado: pks.length > MAX_PADRON_SELECCION,
+  };
+}
 
 /** Valor de la celda tal como lo comparan los filtros: texto sin espacios en los extremos. */
 function exprValorFiltro(col: string): string {
@@ -485,42 +518,76 @@ function mapPadronRow(row: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-/** Listado sin paginación para exportación (con tope de filas). */
-export async function listPadronForExport(
-  opts: ListPadronOpts & { maxRows?: number } = {}
-) {
+export type PadronExportCursor = {
+  /** Productos que cumplen el filtro (puede superar lo que entra en el Excel). */
+  total: number;
+  columns: string[];
+  meta: PadronMeta;
+  /** Siguiente bloque de filas; vacío cuando no quedan. */
+  siguiente: () => Promise<Record<string, unknown>[]>;
+  /** Libera la conexión. Se puede llamar más de una vez. */
+  cerrar: (error?: unknown) => Promise<void>;
+};
+
+/**
+ * Exportación de a bloques con un cursor de Postgres, para no tener todo el padrón en
+ * memoria. Corre en una transacción de solo lectura con una foto fija de los datos: el
+ * total y las filas coinciden aunque alguien edite durante la descarga.
+ */
+export async function abrirPadronExport(
+  opts: ListPadronOpts = {},
+  tamBloque = 5_000
+): Promise<PadronExportCursor> {
   const meta = await getPadronMeta();
-  const maxRows = Math.min(opts.maxRows ?? MAX_PADRON_EXPORT_ROWS, MAX_PADRON_EXPORT_ROWS);
-  const { selectCols, selectList, whereSql, params, sortCol, sortDir, orderExpr } =
+  const { selectCols, selectList, whereSql, params, sortDir, orderExpr } =
     buildPadronListQuery(meta, opts);
 
-  const p = getPadronPool();
-  const countSql = `select count(*)::int as total from "padron_final" ${whereSql}`;
-  const countRes = await p.query<{ total: number }>(countSql, params);
-  const total = Number(countRes.rows[0]?.total ?? 0);
-
-  const dataSql = `
-    select ${selectList}
-    from "padron_final"
-    ${whereSql}
-    order by ${orderExpr} ${sortDir} nulls last, ${quoteIdent(meta.primaryKey)} asc
-    limit $${params.length + 1}
-  `;
-
-  const dataRes = await p.query(dataSql, [...params, maxRows]);
-  const rows = dataRes.rows.map((row) => mapPadronRow(row));
-
-  return {
-    data: rows,
-    total,
-    exported: rows.length,
-    truncated: total > rows.length,
-    columns: selectCols,
-    meta,
-    sortBy: sortCol,
-    sortDir,
-    maxRows,
+  const client = await getPadronPool().connect();
+  let cerrado = false;
+  const cerrar = async (error?: unknown) => {
+    if (cerrado) return;
+    cerrado = true;
+    // Con error la conexión puede haber quedado a mitad de un FETCH: se descarta.
+    let descartar = error !== undefined;
+    try {
+      if (!descartar) await client.query('rollback');
+    } catch {
+      descartar = true;
+    } finally {
+      client.release(descartar || undefined);
+    }
   };
+
+  try {
+    await client.query('begin isolation level repeatable read read only');
+    const countRes = await client.query<{ total: number }>(
+      `select count(*)::int as total from "padron_final" ${whereSql}`,
+      params
+    );
+    await client.query(
+      `declare padron_export no scroll cursor for
+        select ${selectList}
+        from "padron_final"
+        ${whereSql}
+        order by ${orderExpr} ${sortDir} nulls last, ${quoteIdent(meta.primaryKey)} asc
+        limit $${params.length + 1}`,
+      [...params, MAX_PADRON_EXPORT_ROWS]
+    );
+
+    return {
+      total: Number(countRes.rows[0]?.total ?? 0),
+      columns: selectCols,
+      meta,
+      siguiente: async () => {
+        const res = await client.query(`fetch ${Math.max(1, Math.floor(tamBloque))} from padron_export`);
+        return res.rows.map((row) => mapPadronRow(row));
+      },
+      cerrar,
+    };
+  } catch (e) {
+    await cerrar(e);
+    throw e;
+  }
 }
 
 export async function getPadronRow(pkValue: string): Promise<Record<string, unknown>> {

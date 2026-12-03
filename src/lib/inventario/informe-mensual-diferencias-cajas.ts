@@ -13,6 +13,10 @@ import {
   recorrerDetallesConDiferencia,
 } from '@/lib/inventario/detalle-diferencias-mes';
 import { getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
+import {
+  excluidoDeMetricasDiferencias,
+  productosExcluidosDeMetricasDiferencias,
+} from '@/lib/inventario/exclusion-metricas-diferencias';
 import { esSucursalVisibleEnLogin } from '@/lib/sucursales/login-sucursales';
 import { rangoFechasArgentinaIso } from '@/lib/utils';
 
@@ -104,6 +108,7 @@ export async function cargarDetalleDiferenciasCajasValor(
   const filas: DiferenciaCajasValorFila[] = [];
   const totales = vacioTotales();
   let offset = 0;
+  const excluidos = await productosExcluidosDeMetricasDiferencias();
 
   while (true) {
     let q = admin
@@ -130,6 +135,8 @@ export async function cargarDetalleDiferenciasCajasValor(
       )
       .eq('controles_inventario.estado', 'cerrado')
       .eq('con_diferencias', 1)
+      // Diferencias marcadas como no imputables a la sucursal (ver migración 044).
+      .eq('excluida_metricas', false)
       .gte('controles_inventario.fecha_fin', desdeIso)
       .lte('controles_inventario.fecha_fin', hastaIso)
       .order('id', { ascending: true })
@@ -188,6 +195,7 @@ export async function cargarDetalleDiferenciasCajasValor(
       if (diffCajas === 0 && diffUnidades === 0) continue;
 
       const pid = String(r.producto_id_sistema ?? '').trim();
+      if (excluidoDeMetricasDiferencias(excluidos, pid)) continue;
       const upc = unidadesPorCaja.get(pid);
       if (!pasaFiltroSigno(cajasEquivalentes(diffCajas, diffUnidades, upc), signo)) continue;
 
@@ -231,8 +239,12 @@ export async function cargarDetalleDiferenciasCajasValor(
 }
 
 /**
- * Mismo criterio que {@link cargarDetalleDiferenciasCajasValor}, agregado por sucursal
- * (para gráficos y KPI del informe mensual).
+ * Diferencias del mes agregadas por sucursal (para gráficos y KPI del informe mensual).
+ *
+ * Los montos salen de la valorización guardada en cada control al cerrarlo, igual que KPIs
+ * mensuales y el tablero (costo del momento del conteo), para que los tres coincidan. El detalle
+ * se recorre igual para contar las líneas y para valorizar, con el costo actual, los controles
+ * que no tienen la valorización guardada.
  */
 export async function cargarDiferenciasCajasValorPorSucursal(
   admin: SupabaseClient,
@@ -241,9 +253,13 @@ export async function cargarDiferenciasCajasValorPorSucursal(
 ): Promise<Map<number, DiferenciasValorAgregado>> {
   const porSucursal = new Map<number, DiferenciasValorAgregado>();
 
-  const controles = await cargarControlesCerradosDelMes(admin, year, month1_12);
+  const [controles, excluidos] = await Promise.all([
+    cargarControlesCerradosDelMes(admin, year, month1_12),
+    productosExcluidosDeMetricasDiferencias(),
+  ]);
   if (controles.length === 0) return porSucursal;
-  const sucursalPorControl = new Map(controles.map((c) => [c.id, c.sucursal_id]));
+  /** Por control: líneas con diferencia y montos con el costo actual. */
+  const vivo = new Map<string, DiferenciasValorAgregado>();
 
   type Fila = {
     control_id: string;
@@ -268,15 +284,13 @@ export async function cargarDiferenciasCajasValorPorSucursal(
       ]);
 
       for (const r of batch) {
-        const sid = sucursalPorControl.get(r.control_id);
-        if (sid == null) continue;
-
         const diffCajas = Number(r.stock_real_cajas ?? 0) - Number(r.stock_sist_cajas ?? 0);
         const diffUnidades =
           Number(r.stock_real_unidades ?? 0) - Number(r.stock_sist_unidades ?? 0);
         if (diffCajas === 0 && diffUnidades === 0) continue;
 
         const pid = String(r.producto_id_sistema ?? '').trim();
+        if (excluidoDeMetricasDiferencias(excluidos, pid)) continue;
         const valor = valorDiferencia(
           diffCajas,
           diffUnidades,
@@ -284,13 +298,26 @@ export async function cargarDiferenciasCajasValorPorSucursal(
           costos.get(pid) ?? 0
         );
 
-        const prev = porSucursal.get(sid) ?? vacioAgregado();
+        const prev = vivo.get(r.control_id) ?? vacioAgregado();
         acumularAgregado(prev, valor);
-        porSucursal.set(sid, prev);
+        vivo.set(r.control_id, prev);
       }
     },
     'cargarDiferenciasCajasValorPorSucursal'
   );
+
+  for (const c of controles) {
+    const v = vivo.get(c.id) ?? vacioAgregado();
+    const guardado = Boolean(c.valorizado_at);
+    const positivo = guardado ? c.dif_positiva_costo : v.valor_positivo;
+    const negativo = guardado ? c.dif_negativa_costo : v.valor_negativo;
+    if (v.lineas_con_diferencia === 0 && positivo === 0 && negativo === 0) continue;
+    const prev = porSucursal.get(c.sucursal_id) ?? vacioAgregado();
+    prev.lineas_con_diferencia += v.lineas_con_diferencia;
+    prev.valor_positivo += positivo;
+    prev.valor_negativo += negativo;
+    porSucursal.set(c.sucursal_id, prev);
+  }
 
   // Neto canónico = positivo − negativo.
   for (const [sid, agg] of porSucursal) {

@@ -2,18 +2,33 @@ import { EXPORT_MAX_ROWS } from '@/lib/api/pagination';
 import { fechaHoyArgentinaYmd, ymdAddDays } from '@/lib/utils';
 import { esLineaSinLiquidar } from '@/lib/vencimientos/por-vencer-saldo';
 import { getPadronPorProductos, getPadronPerfumeriaMap } from '@/lib/padron-final-db';
-import { getPreciosVentaPorProductos } from '@/lib/padron-productos-lookup';
+import { cargarPreciosVigentes } from '@/lib/vencimientos/precios-vigentes';
+import { getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
 import { sumarCantidadVendidaPorDetalle } from '@/lib/vencimientos-detalle-ventas';
 import { createAdminClient } from '@/lib/supabase/server';
 import { pasaFiltroMesAnioYmd } from '@/lib/vencimientos-mes-anio-filtro';
 import { normalizarTextoBusqueda } from '@/lib/text-normalize';
+import { macroDesdeCategoriaStock } from '@/lib/inventario/categoria-stock';
 
 type AdminClient = Awaited<ReturnType<typeof createAdminClient>>;
+
+/**
+ * Categoría macro de un producto: manda `categoriastock` (la misma que inventarios y devoluciones);
+ * si no está clasificado, queda `cat_macro` del padrón.
+ */
+function catMacroDe(
+  p: { cat_macro: string | null; categoriastock?: string | null } | undefined
+): string | null {
+  const m = macroDesdeCategoriaStock(p?.categoriastock);
+  return m === 'Sin padron' ? (p?.cat_macro ?? null) : m;
+}
 
 /** Control padre según el join de PostgREST (con `sucursales` sólo en consolidado). */
 type ControlVencimientoJoin = {
   sucursal_id?: number;
   sucursales?: { nombrefantasia?: string | null } | null;
+  /** Quien abrió el control de vencimientos: es quien cargó sus productos. */
+  operadores?: { nombrecompleto?: string | null } | null;
 };
 
 /** Fila cruda de `controles_vencimientos_detalle` (columnas de `columnasDetalle` + join). */
@@ -28,6 +43,7 @@ type DetalleRow = {
   fecha_vencimiento: string;
   fecha_registro: string | null;
   cantidad: number | null;
+  cantidad_unidades: number | null;
   vendido: number | null;
   accion_observacion: string | null;
   controles_vencimientos?: ControlVencimientoJoin | ControlVencimientoJoin[] | null;
@@ -43,7 +59,10 @@ type ItemRow = {
   laboratorio: string | null;
   fecha_vencimiento: string;
   fecha_registro: string;
+  /** Cajas restantes. */
   cantidad: number;
+  /** Unidades sueltas restantes (fraccionables). */
+  cantidad_unidades: number;
   accion_observacion: string | null;
   cantidad_vendida_acumulada: number;
   /** Cantidad cargada originalmente (`cantidad` es el saldo restante). */
@@ -54,6 +73,8 @@ type ItemRow = {
   vendido: number;
   sucursal_id: number;
   sucursal_nombre?: string | null;
+  /** Operador que cargó la línea (el del control de vencimientos). */
+  cargado_por: string | null;
 };
 
 type ReglaColumnas = {
@@ -238,9 +259,9 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
   const desdePasado = ymdAddDays(hoyStr, -diasQuery);
 
   const columnasDetalle =
-    'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, fecha_registro, cantidad, vendido, accion_observacion';
-  const selectNormal = `${columnasDetalle}, controles_vencimientos!inner(sucursal_id)`;
-  const selectConsolidado = `${columnasDetalle}, controles_vencimientos!inner(sucursal_id, sucursales(nombrefantasia))`;
+    'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, fecha_registro, cantidad, cantidad_unidades, vendido, accion_observacion';
+  const selectNormal = `${columnasDetalle}, controles_vencimientos!inner(sucursal_id, operadores(nombrecompleto))`;
+  const selectConsolidado = `${columnasDetalle}, controles_vencimientos!inner(sucursal_id, sucursales(nombrefantasia), operadores(nombrecompleto))`;
 
   const buildDetalleQuery = () => {
     let q = admin
@@ -290,14 +311,12 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
     if (!Number.isFinite(fechaV)) return false;
     const dias = Math.floor((fechaV - hoyMid) / 86400000);
     if (vista === 'vencidos') {
-      if (!esLineaSinLiquidar(r.cantidad, r.vendido)) return false;
+      if (!esLineaSinLiquidar(r.cantidad, r.vendido, r.cantidad_unidades)) return false;
       return dias < 0 && dias >= -diasQuery;
     }
     if (vista === 'vendidos') {
       if (dias < diasMinQuery) return false;
-      const cant = Number(r.cantidad ?? 0);
-      const ven = Number(r.vendido ?? 0);
-      return cant <= 0 || ven === 1;
+      return !esLineaSinLiquidar(r.cantidad, r.vendido, r.cantidad_unidades);
     }
     return dias >= diasMinQuery;
   });
@@ -328,6 +347,7 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
       fecha_vencimiento: r.fecha_vencimiento,
       fecha_registro: String(r.fecha_registro ?? ''),
       cantidad: Number(r.cantidad ?? 0),
+      cantidad_unidades: Number(r.cantidad_unidades ?? 0),
       accion_observacion: (() => {
         const t = String(r.accion_observacion ?? '').trim();
         return t ? t : null;
@@ -341,6 +361,7 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
       vendido: Number(r.vendido ?? 0) ? 1 : 0,
       sucursal_id: sid,
       sucursal_nombre: sn,
+      cargado_por: String(cv?.operadores?.nombrecompleto ?? '').trim() || null,
     };
   });
 
@@ -353,10 +374,13 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
             Number(i.vendido ?? 0) === 0
         )
       : vista === 'por_vencer' || vista === 'vencidos'
-        ? items.filter((i) => esLineaSinLiquidar(i.cantidad, i.vendido))
+        ? items.filter((i) => esLineaSinLiquidar(i.cantidad, i.vendido, i.cantidad_unidades))
         : items;
 
-  let padronMap = new Map<string, { cat_macro: string | null; categoria: string | null; subrubro: string | null }>();
+  let padronMap = new Map<
+    string,
+    { cat_macro: string | null; categoria: string | null; subrubro: string | null; categoriastock?: string | null }
+  >();
   let padronPerfumeria: Awaited<ReturnType<typeof getPadronPerfumeriaMap>> | null = null;
   try {
     padronMap = await getPadronPorProductos(itemsForPipeline.map((i) => i.producto_id_sistema));
@@ -375,7 +399,7 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
     const p = padronMap.get(String(i.producto_id_sistema));
     return {
       ...i,
-      cat_macro: p?.cat_macro ?? null,
+      cat_macro: catMacroDe(p),
       categoria: p?.categoria ?? null,
     };
   });
@@ -422,7 +446,7 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
   const catMacros = Array.from(
     new Set(
       itemsForPipeline
-        .map((i) => String(padronMap.get(String(i.producto_id_sistema))?.cat_macro ?? '').trim())
+        .map((i) => String(catMacroDe(padronMap.get(String(i.producto_id_sistema))) ?? '').trim())
         .filter((v) => v.length > 0)
     )
   ).sort((a, b) => a.localeCompare(b));
@@ -519,16 +543,31 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
         sortDir,
       });
 
-  const precios = await getPreciosVentaPorProductos(
-    admin,
-    candidatos.map((i) => i.producto_id_sistema)
-  );
+  const idsCandidatos = candidatos.map((i) => i.producto_id_sistema);
+  // Precio por línea: corrige códigos de producto viejos (lista de hace años) con el vigente.
+  const [precioDeLinea, unidadesPorCaja] = await Promise.all([
+    cargarPreciosVigentes(candidatos),
+    getUnidadesPorCajaOnze(idsCandidatos),
+  ]);
+  /**
+   * Lo que queda, en cajas: las unidades sueltas (fraccionados) cuentan como fracción de caja.
+   * El precio es por caja; sin esto una línea cargada solo en unidades valía $0.
+   */
+  const cajasRestantes = (i: {
+    producto_id_sistema: number | string;
+    cantidad: number;
+    cantidad_unidades: number;
+  }) => {
+    const upc = unidadesPorCaja.get(String(i.producto_id_sistema)) ?? 1;
+    const sueltas = upc > 1 ? (Number(i.cantidad_unidades) || 0) / upc : 0;
+    return (Number(i.cantidad) || 0) + sueltas;
+  };
 
   let montoTotal = 0;
   for (const i of candidatos) {
-    const precio = precios.get(String(i.producto_id_sistema));
+    const precio = precioDeLinea(i);
     if (precio == null) continue;
-    montoTotal += precio * (Number(i.cantidad) || 0);
+    montoTotal += precio * cajasRestantes(i);
   }
 
   let totales: PorVencerListPayload['totales'];
@@ -625,8 +664,7 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
         ? categoriasFinalesRows.find((c) => Number(c.id) === catFinalId)?.categoria_final ?? null
         : null;
 
-    const precio = precios.get(String(i.producto_id_sistema)) ?? null;
-    const cantidadRestante = Number(i.cantidad) || 0;
+    const precio = precioDeLinea(i);
 
     return {
       ...i,
@@ -634,7 +672,7 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
       categoria_final_descuento: categoriaFinalDescuento,
       tiene_ventas_detectadas: Number(i.cantidad_vendida_acumulada ?? 0) > 0,
       precio,
-      monto: precio != null ? precio * cantidadRestante : null,
+      monto: precio != null ? precio * cajasRestantes(i) : null,
     };
   });
 

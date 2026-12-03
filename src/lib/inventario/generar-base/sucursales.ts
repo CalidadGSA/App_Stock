@@ -193,7 +193,7 @@ export async function construirBaseSucursales(opts: {
 
   for (const [clave, grupo] of porSucursalYMacro) {
     const macro = clave.split('|')[1] as CategoriaMacro;
-    grupo.sort((a, b) => compararSegunMacro(macro, a, b));
+    grupo.sort((a, b) => compararRecorridoSucursal(macro, a, b));
 
     grupo.forEach((fila, indice) => {
       filas.push({
@@ -222,7 +222,15 @@ export async function construirBaseSucursales(opts: {
   };
 }
 
-function compararSegunMacro(macro: CategoriaMacro, a: FilaTrabajo, b: FilaTrabajo): number {
+/**
+ * Orden del recorrido dentro de una sucursal y categoría macro: Farma por laboratorio,
+ * Bienestar por categoría y laboratorio, y después por nombre.
+ */
+export function compararRecorridoSucursal(
+  macro: CategoriaMacro,
+  a: Pick<FilaTrabajo, 'idproducto' | 'padron'>,
+  b: Pick<FilaTrabajo, 'idproducto' | 'padron'>
+): number {
   if (macro === 'Farma') {
     const lab = cmpTexto(a.padron?.nombreLab ?? '', b.padron?.nombreLab ?? '');
     if (lab !== 0) return lab;
