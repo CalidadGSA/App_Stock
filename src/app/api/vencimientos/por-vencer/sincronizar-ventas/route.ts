@@ -1,4 +1,3 @@
-import { createAdminClient } from '@/lib/supabase/server';
 import { getOperadorSession } from '@/lib/auth/session';
 import { sincronizarVentasAutoSucursal } from '@/lib/vencimientos/sincronizar-ventas-auto';
 import { NextRequest, NextResponse } from 'next/server';
@@ -24,8 +23,7 @@ export async function POST(request: NextRequest) {
 
   const forzar = new URL(request.url).searchParams.get('forzar') === '1';
 
-  const admin = await createAdminClient();
-  const resumen = await sincronizarVentasAutoSucursal({ admin, sucursalId, forzar });
+  const resumen = await sincronizarVentasAutoSucursal({ sucursalId, forzar });
 
   // Una base legacy caída no debe romper la vista: se responde 200 con el estado.
   return NextResponse.json(resumen);

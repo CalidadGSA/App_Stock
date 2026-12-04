@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { embed, query, queryOne } from '@/lib/db/app-db';
 import {
   canSeeAllInventarioTipos,
   esResponsableContext,
@@ -13,10 +13,8 @@ import {
   esTipoControlVisibleParaOperadorSucursal,
   inferirTipoControlInventario,
 } from '@/lib/inventario/tipo-control';
-import {
-  cargarDiferenciasSucursalPorProducto,
-  diferenciaSucursalParaProducto,
-} from '@/lib/inventario/diferencia-sucursal-auditoria';
+import { diferenciaSucursalParaProducto } from '@/lib/inventario/diferencia-sucursal-auditoria';
+import { cargarDiferenciasSucursalPorProducto } from '@/lib/inventario/diferencia-sucursal-auditoria-server';
 import { esSucursalDrogueria } from '@/lib/sucursales/drogueria';
 import {
   debeOcultarInventariosDeAdmin,
@@ -41,20 +39,39 @@ export async function GET(
   const sucursalId = await getSucursalIdSesion();
   const esAdmin = canSeeAllInventarioTipos(rbac);
 
-  const admin = await createAdminClient();
-  const { data, error } = await admin
-    .from('controles_inventario')
-    .select(
-      '*, sucursales(nombrefantasia), operadores(nombrecompleto), controles_inventario_detalle(*)'
-    )
-    .eq('id', id)
-    .order('fecha_registro', {
-      foreignTable: 'controles_inventario_detalle',
-      ascending: true,
-    })
-    .single();
+  type ControlConDetalle = Record<string, unknown> & {
+    id: string;
+    sucursal_id: number;
+    usuario_id: number | null;
+    estado: string;
+    origen: string | null;
+    tipo: string | null;
+    descripcion: string | null;
+    sucursales: { nombrefantasia?: string } | null;
+    controles_inventario_detalle: Array<Record<string, unknown>>;
+  };
+  let data: ControlConDetalle | null;
+  try {
+    data = await queryOne<ControlConDetalle>(
+      `select c.*,
+              ${embed('sucursales', ['nombrefantasia'], 'sucursal', 'c.sucursal_id')},
+              ${embed('operadores', ['nombrecompleto'], 'idoperador', 'c.usuario_id')},
+              coalesce(
+                (select json_agg(d order by d.fecha_registro, d.id)
+                   from controles_inventario_detalle d
+                  where d.control_id = c.id),
+                '[]'::json
+              ) as controles_inventario_detalle
+         from controles_inventario c
+        where c.id = $1::uuid
+        limit 1`,
+      [id]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : 'No encontrado' }, { status: 404 });
+  }
 
-  if (error || !data) return NextResponse.json({ error: error?.message ?? 'No encontrado' }, { status: 404 });
+  if (!data) return NextResponse.json({ error: 'No encontrado' }, { status: 404 });
 
   const tipoControl = inferirTipoControlInventario(data);
   if (!esAdmin && !esTipoControlVisibleParaOperadorSucursal(tipoControl)) {
@@ -72,7 +89,7 @@ export async function GET(
   }
 
   if (debeOcultarInventariosDeAdmin(rbac)) {
-    const idsAdminLike = await idsOperadoresAdminLike(admin);
+    const idsAdminLike = await idsOperadoresAdminLike();
     if (esUsuarioAdminLikeId(data.usuario_id as number | string | null, idsAdminLike)) {
       return NextResponse.json({ error: 'Sin acceso' }, { status: 403 });
     }
@@ -86,7 +103,7 @@ export async function GET(
     await sincronizarCookieSucursal(
       data.sucursal_id,
       sucursalNombre,
-      await esSucursalDrogueria(admin, Number(data.sucursal_id))
+      await esSucursalDrogueria(Number(data.sucursal_id))
     );
   }
   // Si el inventario está en progreso, solo puede ingresar el operador que lo abrió, un admin o
@@ -105,7 +122,7 @@ export async function GET(
   }
 
   let payload = data as typeof data & { es_drogueria?: boolean };
-  const esDrogueria = await esSucursalDrogueria(admin, Number(data.sucursal_id));
+  const esDrogueria = await esSucursalDrogueria(Number(data.sucursal_id));
   payload = {
     ...payload,
     es_drogueria: esDrogueria,
@@ -129,7 +146,7 @@ export async function GET(
         const ids = sinLab
           .map((d) => Number(d.producto_id_sistema))
           .filter((n) => Number.isFinite(n) && n > 0);
-        const fichas = await getFichasDesdeProductosQuantio(admin, ids);
+        const fichas = await getFichasDesdeProductosQuantio(ids);
         const labPorId = new Map(
           fichas.map((f) => [String(f.producto_id_sistema), f.laboratorio ?? null])
         );
@@ -161,7 +178,6 @@ export async function GET(
     );
     try {
       const difSucursalMap = await cargarDiferenciasSucursalPorProducto(
-        admin,
         Number(data.sucursal_id),
         productoIds
       );
@@ -193,11 +209,11 @@ export async function GET(
     new Set(detallesPayload.map((d) => d.editado_por).filter((v): v is number => v != null))
   );
   if (idsEditores.length > 0) {
-    const { data: ops } = await admin
-      .from('operadores')
-      .select('idoperador, nombrecompleto')
-      .in('idoperador', idsEditores);
-    const nombres = new Map((ops ?? []).map((o) => [Number(o.idoperador), String(o.nombrecompleto ?? '').trim()]));
+    const ops = await query<{ idoperador: number; nombrecompleto: string | null }>(
+      'select idoperador, nombrecompleto from operadores where idoperador = any($1::int[])',
+      [idsEditores]
+    ).catch(() => []);
+    const nombres = new Map(ops.map((o) => [Number(o.idoperador), String(o.nombrecompleto ?? '').trim()]));
     payload = {
       ...payload,
       controles_inventario_detalle: detallesPayload.map((d) => ({
@@ -240,7 +256,6 @@ export async function GET(
     if (conDif.length > 0) {
       try {
         const ultimos = await cargarUltimoAjustePorProducto(
-          admin,
           Number(data.sucursal_id),
           conDif.map((d) => d.producto_id_sistema),
           String(data.id)

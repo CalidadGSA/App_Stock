@@ -9,7 +9,7 @@
  * por el camino viejo: la pantalla anda igual, solo más lenta.
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query } from '@/lib/db/app-db';
 import { rangoFechasArgentinaIso } from '@/lib/utils';
 import { productosExcluidosDeMetricasDiferencias } from '@/lib/inventario/exclusion-metricas-diferencias';
 import {
@@ -36,7 +36,6 @@ function faltaLaFuncion(mensaje: string): boolean {
  * el camino viejo, que también excluye.
  */
 export async function cargarProductosConDiferenciaPorSucursal(
-  admin: SupabaseClient,
   fechaInicio: string,
   fechaFin: string,
   auditoria = false
@@ -44,22 +43,22 @@ export async function cargarProductosConDiferenciaPorSucursal(
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(fechaInicio, fechaFin);
   const excluidos = await productosExcluidosDeMetricasDiferencias();
 
-  const { data, error } = await admin.rpc('admin_productos_con_diferencia_por_sucursal', {
-    p_desde: desdeIso,
-    p_hasta: hastaIso,
-    p_auditoria: auditoria,
-    p_excluir_productos: [...excluidos],
-  });
-
-  if (error) {
-    if (!faltaLaFuncion(error.message)) {
-      console.warn('cargarProductosConDiferenciaPorSucursal:', error.message);
-    }
+  let data: Array<{ sucursal_id: number; productos: number }>;
+  try {
+    data = await query(
+      `select * from admin_productos_con_diferencia_por_sucursal(
+         p_desde => $1::timestamptz, p_hasta => $2::timestamptz,
+         p_auditoria => $3::boolean, p_excluir_productos => $4::text[])`,
+      [desdeIso, hastaIso, auditoria, [...excluidos]]
+    );
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!faltaLaFuncion(msg)) console.warn('cargarProductosConDiferenciaPorSucursal:', msg);
     return null;
   }
 
   const out = new Map<number, number>();
-  for (const row of (data ?? []) as Array<{ sucursal_id: number; productos: number }>) {
+  for (const row of data) {
     out.set(Number(row.sucursal_id), Number(row.productos ?? 0));
   }
   return out;
@@ -70,22 +69,10 @@ export async function cargarProductosConDiferenciaPorSucursal(
  * `obtenerProgresoPorTrimestreLabel`. Los psicotrópicos cuentan vueltas completas.
  */
 export async function cargarProgresoBasePorSucursal(
-  admin: SupabaseClient,
   trimestre: string,
   vueltasPsicos: Map<number, number>
 ): Promise<Map<number, ProgresoTrimestreMacro[]> | null> {
   if (!trimestre.trim()) return null;
-
-  const { data, error } = await admin.rpc('admin_progreso_base_productos', {
-    p_trimestre: trimestre,
-  });
-
-  if (error) {
-    if (!faltaLaFuncion(error.message)) {
-      console.warn('cargarProgresoBasePorSucursal:', error.message);
-    }
-    return null;
-  }
 
   type Fila = {
     idsucursal: number;
@@ -95,8 +82,17 @@ export async function cargarProgresoBasePorSucursal(
     suma_veces: number;
   };
 
+  let data: Fila[];
+  try {
+    data = await query<Fila>('select * from admin_progreso_base_productos(p_trimestre => $1::text)', [trimestre]);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!faltaLaFuncion(msg)) console.warn('cargarProgresoBasePorSucursal:', msg);
+    return null;
+  }
+
   const porSucursal = new Map<number, Map<string, Fila>>();
-  for (const row of (data ?? []) as Fila[]) {
+  for (const row of data) {
     const suc = Number(row.idsucursal);
     if (!Number.isFinite(suc)) continue;
     const macro = String(row.categoriamacro ?? '').trim().toUpperCase();

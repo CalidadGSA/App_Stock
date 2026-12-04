@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { requirePermission } from '@/lib/auth/rbac';
 import {
@@ -26,7 +26,6 @@ import {
   type DiferenciasValorFilaSucursal,
 } from '@/lib/inventario/informe-mensual-diferencias-valor';
 import { NextRequest, NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
 import { productosExcluidosDeMetricasDiferencias } from '@/lib/inventario/exclusion-metricas-diferencias';
 import { mapWithConcurrency } from '@/lib/map-with-concurrency';
 
@@ -126,58 +125,50 @@ const BAJAS_STOCK_CERO: InformeBajasStockTotales = {
   valor_total: 0,
 };
 
-const INVENTARIADOS_MES_CHUNK = 1000;
-
 /** Meses de tendencia que se calculan a la vez (más satura Postgres). */
 const CONCURRENCIA_MESES_TENDENCIA = 2;
 
 /** Productos distintos por sucursal en inventarios cerrados del mes (fecha_fin en [desde, hasta)). */
 async function contarProductosInventariadosPorSucursalMes(
-  admin: SupabaseClient,
   desdeIso: string,
   hastaExcIso: string
 ): Promise<Map<number, number>> {
-  const porSucursal = new Map<number, Set<string>>();
-  let offset = 0;
-
-  while (true) {
-    const { data, error } = await admin
-      .from('controles_inventario_detalle')
-      .select('producto_id_sistema, controles_inventario!inner(sucursal_id, estado, fecha_fin)')
-      .eq('controles_inventario.estado', 'cerrado')
-      .gte('controles_inventario.fecha_fin', desdeIso)
-      .lt('controles_inventario.fecha_fin', hastaExcIso)
-      .order('id', { ascending: true })
-      .range(offset, offset + INVENTARIADOS_MES_CHUNK - 1);
-
-    if (error) {
-      console.error('contarProductosInventariadosPorSucursalMes:', error.message);
-      break;
-    }
-
-    const batch = data ?? [];
-    for (const row of batch) {
-      const cv = row.controles_inventario as { sucursal_id?: number } | null;
-      const sid = Number(cv?.sucursal_id);
-      const pid = String(row.producto_id_sistema ?? '').trim();
-      if (!Number.isFinite(sid) || !pid) continue;
-      let set = porSucursal.get(sid);
-      if (!set) {
-        set = new Set<string>();
-        porSucursal.set(sid, set);
-      }
-      set.add(pid);
-    }
-
-    if (batch.length < INVENTARIADOS_MES_CHUNK) break;
-    offset += INVENTARIADOS_MES_CHUNK;
-  }
-
   const counts = new Map<number, number>();
-  for (const [sid, set] of porSucursal) {
-    counts.set(sid, set.size);
+  try {
+    const filas = await query<{ sucursal_id: number; n: number }>(
+      `select c.sucursal_id, count(distinct btrim(d.producto_id_sistema::text))::int as n
+         from controles_inventario_detalle d
+         join controles_inventario c on c.id = d.control_id
+        where c.estado = 'cerrado'
+          and c.fecha_fin >= $1
+          and c.fecha_fin < $2
+          and c.sucursal_id is not null
+          and btrim(coalesce(d.producto_id_sistema::text, '')) <> ''
+        group by c.sucursal_id`,
+      [desdeIso, hastaExcIso]
+    );
+    for (const f of filas) counts.set(Number(f.sucursal_id), f.n);
+  } catch (e) {
+    console.error(
+      'contarProductosInventariadosPorSucursalMes:',
+      e instanceof Error ? e.message : String(e)
+    );
   }
   return counts;
+}
+
+/** Nombre visible de cada sucursal operativa (sin las excluidas del login). */
+async function nombresSucursalesVisibles(): Promise<Map<number, string>> {
+  const sucRows = await query<{ sucursal: number; nombrefantasia: string | null }>(
+    'select sucursal, nombrefantasia from sucursales'
+  ).catch(() => [] as { sucursal: number; nombrefantasia: string | null }[]);
+  const nombreById = new Map<number, string>();
+  for (const s of sucRows) {
+    const id = Number(s.sucursal);
+    if (!esSucursalVisibleEnLogin(id)) continue;
+    nombreById.set(id, String(s.nombrefantasia ?? '').trim() || `Sucursal ${id}`);
+  }
+  return nombreById;
 }
 
 function rpcIncluyeProductosInventariados(
@@ -201,7 +192,6 @@ function rpcIncluyeVencidosCosto(filas: unknown[] | null | undefined): boolean {
 }
 
 async function cargarBajasStock(
-  admin: SupabaseClient,
   trends: InformeMensualTrendMes[],
   mesSeleccionYm: string
 ) {
@@ -246,17 +236,7 @@ async function cargarBajasStock(
     };
   }
 
-  const { data: sucRows } = await admin.from('sucursales').select('sucursal, nombrefantasia');
-  const nombreById = new Map<number, string>();
-  for (const s of sucRows ?? []) {
-    const id = Number((s as { sucursal?: number }).sucursal);
-    if (!esSucursalVisibleEnLogin(id)) continue;
-    nombreById.set(
-      id,
-      String((s as { nombrefantasia?: string | null }).nombrefantasia ?? '').trim() ||
-        `Sucursal ${id}`
-    );
-  }
+  const nombreById = await nombresSucursalesVisibles();
 
   const totalesPorYm = new Map<string, InformeBajasStockTotales>();
   for (const t of trends) {
@@ -329,7 +309,7 @@ async function cargarBajasStock(
   };
 }
 
-async function cargarPorRango(admin: SupabaseClient, desdeIso: string, hastaExcIso: string) {
+async function cargarPorRango(desdeIso: string, hastaExcIso: string) {
   type RpcRow = {
     sucursal_id: number;
     nombrefantasia: string | null;
@@ -343,30 +323,34 @@ async function cargarPorRango(admin: SupabaseClient, desdeIso: string, hastaExcI
   // Las líneas con diferencia van sin los productos baratos (migración 037). Sin esa migración
   // la función no acepta el parámetro: se reintenta sin excluir para no dejar el informe vacío.
   const excluidos = await productosExcluidosDeMetricasDiferencias();
-  let { data, error } = await admin.rpc('admin_estadisticas_mensual_sucursal', {
-    p_desde: desdeIso,
-    p_hasta: hastaExcIso,
-    p_excluir_productos: [...excluidos],
-  });
-  if (error && /could not find the function|PGRST202|does not exist/i.test(error.message)) {
+  let filas: RpcRow[];
+  try {
+    filas = await query<RpcRow>(
+      `select * from admin_estadisticas_mensual_sucursal(
+         p_desde => $1::timestamptz,
+         p_hasta => $2::timestamptz,
+         p_excluir_productos => $3::text[]
+       )`,
+      [desdeIso, hastaExcIso, [...excluidos]]
+    );
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!/does not exist/i.test(msg)) throw e;
     console.warn(
       'informe mensual: falta la migración 037, las líneas con diferencia incluyen productos baratos'
     );
-    ({ data, error } = await admin.rpc('admin_estadisticas_mensual_sucursal', {
-      p_desde: desdeIso,
-      p_hasta: hastaExcIso,
-    }));
+    filas = await query<RpcRow>(
+      `select * from admin_estadisticas_mensual_sucursal(
+         p_desde => $1::timestamptz,
+         p_hasta => $2::timestamptz
+       )`,
+      [desdeIso, hastaExcIso]
+    );
   }
-
-  if (error) {
-    throw new Error(error.message);
-  }
-
-  const filas = (data ?? []) as RpcRow[];
 
   const inventariadosPorSucursal = rpcIncluyeProductosInventariados(filas)
     ? null
-    : await contarProductosInventariadosPorSucursalMes(admin, desdeIso, hastaExcIso);
+    : await contarProductosInventariadosPorSucursalMes(desdeIso, hastaExcIso);
   const incluyeVencidosCosto = rpcIncluyeVencidosCosto(filas);
 
   const out: InformeMensualFilaRpc[] = filas
@@ -450,21 +434,9 @@ export async function GET(request: NextRequest) {
 
   const mesesTrend = Math.min(Math.max(Number(searchParams.get('mesesTrend') ?? '6'), 3), 24);
 
-  const admin = await createAdminClient();
-
   const mesSeleccionYm = `${year}-${String(month).padStart(2, '0')}`;
 
-  const { data: sucRowsNombres } = await admin.from('sucursales').select('sucursal, nombrefantasia');
-  const nombreSucursalById = new Map<number, string>();
-  for (const s of sucRowsNombres ?? []) {
-    const id = Number((s as { sucursal?: number }).sucursal);
-    if (!esSucursalVisibleEnLogin(id)) continue;
-    nombreSucursalById.set(
-      id,
-      String((s as { nombrefantasia?: string | null }).nombrefantasia ?? '').trim() ||
-        `Sucursal ${id}`
-    );
-  }
+  const nombreSucursalById = await nombresSucursalesVisibles();
 
   const trends: InformeMensualTrendMes[] = [];
   const mesesACargar: { year: number; month: number; ym: string }[] = [];
@@ -516,11 +488,11 @@ export async function GET(request: NextRequest) {
     if (!desdeIso || !hastaExclusivoIso) {
       throw new Error(`Rango inválido para ${ym}`);
     }
-    const { filasSucursal, totales } = await cargarPorRango(admin, desdeIso, hastaExclusivoIso);
+    const { filasSucursal, totales } = await cargarPorRango(desdeIso, hastaExclusivoIso);
     let difValorMap = new Map<number, DiferenciasValorAgregado>();
     let diferencias_valor = { ...DIFERENCIAS_VALOR_CERO };
     if (opts.conDiferenciasValor) {
-      difValorMap = await cargarDiferenciasCajasValorPorSucursal(admin, y, mo);
+      difValorMap = await cargarDiferenciasCajasValorPorSucursal(y, mo);
       diferencias_valor = sumarDiferenciasValor(difValorMap.values());
     }
     return { ym, totales, diferencias_valor, difValorMap, filasSucursal };
@@ -567,7 +539,6 @@ export async function GET(request: NextRequest) {
     let filasDetalle: InformeMensualDetalleSucursal[];
     try {
       filasDetalle = await construirDetalleSucursalInformeMensual(
-        admin,
         mesSel.filasSucursal.map((f) => ({
           sucursal_id: f.sucursal_id,
           nombrefantasia: f.nombrefantasia,
@@ -695,7 +666,7 @@ export async function GET(request: NextRequest) {
 
   let bajasStock;
   try {
-    bajasStock = await cargarBajasStock(admin, trends, mesSeleccionYm);
+    bajasStock = await cargarBajasStock(trends, mesSeleccionYm);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     bajasStock = {

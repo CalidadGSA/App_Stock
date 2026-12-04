@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, insertRows, query, queryOne } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { NextRequest, NextResponse } from 'next/server';
 import { getPorVencerListPayload, parseSortKeyPorVencerList, parseVistaPorVencerList } from '@/lib/vencimientos-por-vencer-list';
@@ -33,9 +33,7 @@ export async function GET(request: NextRequest) {
   const mesVencRaw = parseInt(searchParams.get('mes_venc') ?? '', 10);
   const anioVencRaw = parseInt(searchParams.get('anio_venc') ?? '', 10);
 
-  const admin = await createAdminClient();
   const result = await getPorVencerListPayload({
-    admin,
     consolidado: false,
     sucursalCookie,
     sucursalFiltroNum: NaN,
@@ -83,25 +81,27 @@ export async function PATCH(request: NextRequest) {
       : String(body?.accion_observacion ?? '');
   const trimmed = texto.trim();
 
-  const admin = await createAdminClient();
-  const { data: row, error: rowError } = await admin
-    .from('controles_vencimientos_detalle')
-    .select('id, controles_vencimientos!inner(sucursal_id)')
-    .eq('id', id)
-    .maybeSingle();
-  if (rowError) return NextResponse.json({ error: rowError.message }, { status: 500 });
+  let row: {  sucursal_id: number } | null;
+  try {
+    row = await queryOne(
+      `select d.id, c.sucursal_id
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where d.id = $1::uuid`,
+      [id]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
   if (!row) return NextResponse.json({ error: 'Registro no encontrado' }, { status: 404 });
-  const sucursalRow = (row as { controles_vencimientos?: { sucursal_id?: number } })
-    .controles_vencimientos?.sucursal_id;
-  if (String(sucursalRow) !== String(sucursalCookie)) {
+  if (String(row.sucursal_id) !== String(sucursalCookie)) {
     return NextResponse.json({ error: 'Sin acceso' }, { status: 403 });
   }
 
-  const { error } = await admin
-    .from('controles_vencimientos_detalle')
-    .update({ accion_observacion: trimmed || null })
-    .eq('id', id);
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  await execute('update controles_vencimientos_detalle set accion_observacion = $1 where id = $2::uuid', [
+    trimmed || null,
+    id,
+  ]);
   return NextResponse.json({ ok: true, accion_observacion: trimmed || null });
 }
 
@@ -126,34 +126,32 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: 'cantidad inválida' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
-
-  const { data: row, error: rowError } = await admin
-    .from('controles_vencimientos_detalle')
-    .select('id, cantidad, cantidad_unidades, eliminado, devuelto, controles_vencimientos!inner(sucursal_id)')
-    .eq('id', id)
-    .maybeSingle();
-
-  if (rowError) {
-    return NextResponse.json({ error: rowError.message }, { status: 500 });
+  let row: { cantidad: number | null; cantidad_unidades: number | null; eliminado: number | null; devuelto: number | null; sucursal_id: number } | null;
+  try {
+    row = await queryOne(
+      `select d.id, d.cantidad, d.cantidad_unidades, d.eliminado, d.devuelto, c.sucursal_id
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where d.id = $1::uuid`,
+      [id]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
   if (!row) return NextResponse.json({ error: 'Registro no encontrado' }, { status: 404 });
-
-  const sucursalRow = (row as { controles_vencimientos?: { sucursal_id?: number } })
-    .controles_vencimientos?.sucursal_id;
-  if (String(sucursalRow) !== String(sucursalCookie)) {
+  if (String(row.sucursal_id) !== String(sucursalCookie)) {
     return NextResponse.json({ error: 'Sin acceso' }, { status: 403 });
   }
 
-  if (Number((row as { eliminado?: number }).eliminado ?? 0) === 1) {
+  if (Number(row.eliminado ?? 0) === 1) {
     return NextResponse.json({ error: 'La línea fue eliminada' }, { status: 400 });
   }
-  if (Number((row as { devuelto?: number }).devuelto ?? 0) === 1) {
+  if (Number(row.devuelto ?? 0) === 1) {
     return NextResponse.json({ error: 'La línea ya fue devuelta' }, { status: 400 });
   }
 
-  const cantidadActual = Number((row as { cantidad?: number }).cantidad ?? 0);
-  const unidadesActual = Number((row as { cantidad_unidades?: number }).cantidad_unidades ?? 0);
+  const cantidadActual = Number(row.cantidad ?? 0);
+  const unidadesActual = Number(row.cantidad_unidades ?? 0);
   if (!(cantidadActual > 0) && !(unidadesActual > 0)) {
     return NextResponse.json({ error: 'El registro no tiene cantidad disponible' }, { status: 400 });
   }
@@ -161,29 +159,26 @@ export async function DELETE(request: NextRequest) {
   // Solo quedan unidades sueltas: se marca vendida la línea entera. El historial de ventas es
   // en cajas, así que esta venta se registra con 0 cajas.
   if (!(cantidadActual > 0)) {
-    const { data: liquidadas, error: liqError } = await admin
-      .from('controles_vencimientos_detalle')
-      .update({ vendido: 1, cantidad_unidades: 0 })
-      .eq('id', id)
-      .eq('cantidad_unidades', unidadesActual)
-      .eq('vendido', 0)
-      .select('id');
-    if (liqError) return NextResponse.json({ error: liqError.message }, { status: 500 });
-    if (!liquidadas || liquidadas.length === 0) {
+    const liquidadas = await query(
+      `update controles_vencimientos_detalle set vendido = 1, cantidad_unidades = 0
+        where id = $1::uuid and cantidad_unidades = $2 and vendido = 0
+        returning id`,
+      [id, unidadesActual]
+    );
+    if (liquidadas.length === 0) {
       return NextResponse.json(
         { error: 'La línea cambió mientras se procesaba (otro usuario la actualizó). Actualizá el listado.' },
         { status: 409 }
       );
     }
-    const { error: ventaUnidadesErr } = await admin.from('vencimientos_detalle_ventas').insert({
+    await insertRows('vencimientos_detalle_ventas', [{
       detalle_id: id,
       cantidad_vendida: 0,
       cantidad_restante_despues: 0,
       linea_vendida_completa: 1,
       usuario_id: operador.idoperador,
       sucursal_id: parseInt(sucursalCookie, 10),
-    });
-    if (ventaUnidadesErr) console.error('vencimientos_detalle_ventas insert:', ventaUnidadesErr);
+    }]).catch((e: unknown) => console.error('vencimientos_detalle_ventas insert:', e));
     return NextResponse.json({ ok: true, cantidad_vendida: 0, cantidad_restante: 0, unidades_restantes: 0 });
   }
 
@@ -206,17 +201,14 @@ export async function DELETE(request: NextRequest) {
 
   // Bloqueo optimista: si otra pestaña/usuario ya descontó esta línea entre el SELECT y el
   // UPDATE, `cantidad` no coincide y no se aplica (evita vender dos veces el mismo stock).
-  const { data: actualizados, error } = await admin
-    .from('controles_vencimientos_detalle')
-    .update(payload)
-    .eq('id', id)
-    .eq('cantidad', cantidadActual)
-    .eq('vendido', 0)
-    .select('id');
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
-  }
-  if (!actualizados || actualizados.length === 0) {
+  const sets = Object.keys(payload).map((k, i) => `${k} = $${i + 3}`);
+  const actualizados = await query(
+    `update controles_vencimientos_detalle set ${sets.join(', ')}
+      where id = $1::uuid and cantidad = $2 and vendido = 0
+      returning id`,
+    [id, cantidadActual, ...Object.values(payload)]
+  );
+  if (actualizados.length === 0) {
     return NextResponse.json(
       { error: 'La línea cambió mientras se procesaba (otro usuario la actualizó). Actualizá el listado.' },
       { status: 409 }
@@ -224,14 +216,17 @@ export async function DELETE(request: NextRequest) {
   }
 
   const restanteFinal = Math.max(0, nuevoRestante);
-  const { error: ventaErr } = await admin.from('vencimientos_detalle_ventas').insert({
+  const ventaErr = await insertRows('vencimientos_detalle_ventas', [{
     detalle_id: id,
     cantidad_vendida: cantidadAplicar,
     cantidad_restante_despues: restanteFinal,
     linea_vendida_completa: restanteFinal <= 0 && !(unidadesActual > 0) ? 1 : 0,
     usuario_id: operador.idoperador,
     sucursal_id: parseInt(sucursalCookie, 10),
-  });
+  }]).then(
+    () => null,
+    (e: unknown) => ({ message: e instanceof Error ? e.message : String(e) })
+  );
   if (ventaErr) {
     console.error('vencimientos_detalle_ventas insert:', ventaErr);
     return NextResponse.json(

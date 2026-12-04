@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { queryOne } from '@/lib/db/app-db';
 import { getOperadorRbacContext, isSuperAdminContext } from '@/lib/auth/rbac';
 import { presenceOnlineSinceIso } from '@/lib/auth/presence';
 
@@ -13,28 +13,30 @@ export async function GET() {
     return NextResponse.json({ error: 'Sin permisos' }, { status: 403 });
   }
 
-  const admin = await createAdminClient();
   const since = presenceOnlineSinceIso();
 
-  const { count, error } = await admin
-    .from('operador_presencia')
-    .select('idoperador', { count: 'exact', head: true })
-    .gte('last_seen_at', since);
-
-  if (error) {
-    if (String(error.message ?? '').includes('operador_presencia')) {
+  let count: number;
+  try {
+    const fila = await queryOne<{ n: number }>(
+      'select count(*)::int as n from operador_presencia where last_seen_at >= $1',
+      [since]
+    );
+    count = fila?.n ?? 0;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.includes('operador_presencia')) {
       return NextResponse.json({
         conectados: 0,
         since,
         error: 'Falta migrar operador_presencia (022_operador_presencia.sql)',
       });
     }
-    console.error('usuarios-conectados:', error.message);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    console.error('usuarios-conectados:', msg);
+    return NextResponse.json({ error: msg }, { status: 500 });
   }
 
   return NextResponse.json({
-    conectados: count ?? 0,
+    conectados: count,
     since,
   });
 }

@@ -1,7 +1,7 @@
 require('dotenv').config();
 
 const { pool, dbType } = require('../../db'); // MySQL (base externa)
-const { getSupabaseAdmin } = require('../../lib/supabaseAdmin'); // Supabase (interna)
+const { query, queryOne, execute, insertRows, upsertRows } = require('../../lib/db/app-db-cjs.cjs'); // Base de la app (interna)
 
 const SYNC_LIMIT = parseInt(process.env.SYNC_LIMIT || '0', 10);
 const BATCH_SIZE = parseInt(process.env.BATCH_SIZE_OPERADORES || '5000', 10);
@@ -37,22 +37,20 @@ function debeConservarLogin(candidato, otro) {
  * Unique (operador, fuente): ante recontratación / duplicado de login,
  * conserva el nombre quien esté activo (S); el otro pasa a Operador__ex{id}.
  */
-async function resolveOperadorUsername(supabase, { idoperador, operador, activo }) {
+async function resolveOperadorUsername({ idoperador, operador, activo }) {
   const desired = trimOrNull(operador);
   if (!desired) {
     throw new Error(`Operador sin nombre de login (idoperador=${idoperador})`);
   }
 
   const id = Number(idoperador);
-  const { data: conflict, error } = await supabase
-    .from('operadores')
-    .select('idoperador, activo')
-    .eq('fuente', OPERADOR_FUENTE_ONZE)
-    .eq('operador', desired)
-    .neq('idoperador', id)
-    .maybeSingle();
+  const conflict = await queryOne(
+    `select idoperador, activo from operadores
+      where fuente = $1 and operador = $2 and idoperador <> $3
+      limit 1`,
+    [OPERADOR_FUENTE_ONZE, desired, id]
+  );
 
-  if (error) throw error;
   if (!conflict) return desired;
 
   const conflictId = Number(conflict.idoperador);
@@ -61,11 +59,7 @@ async function resolveOperadorUsername(supabase, { idoperador, operador, activo 
 
   if (debeConservarLogin(self, other)) {
     const renamed = operadorExUsername(desired, conflictId);
-    const { error: renErr } = await supabase
-      .from('operadores')
-      .update({ operador: renamed })
-      .eq('idoperador', conflictId);
-    if (renErr) throw renErr;
+    await execute('update operadores set operador = $1 where idoperador = $2', [renamed, conflictId]);
     console.warn(
       `⚠️ Login duplicado: id ${conflictId} (activo=${conflict.activo}) → ${renamed}; ` +
         `id ${id} (activo=${activo}) conserva ${desired}`
@@ -123,7 +117,7 @@ let syncOperadoresState = {
 };
 
 /**
- * Sincroniza operadores desde la base externa (MySQL) hacia Supabase.
+ * Sincroniza operadores desde la base externa (MySQL) hacia la base de la app.
  * Soporta modos:
  *  - ALL  → todos los registros
  *  - LAST → últimos N registros según IDOperador
@@ -133,8 +127,6 @@ async function syncOperadoresLegacyToSupabase({ mode, limit: limitParam } = {}) 
     console.warn('⚠️ syncOperadoresLegacyToSupabase llamado con dbType !== mysql, se omite.');
     return { processed: 0, total: 0, duration: 0 };
   }
-
-  const supabase = getSupabaseAdmin();
 
   const requestedMode = (mode || process.env.SYNC_MODE || 'ALL').toUpperCase();
   let SYNC_MODE_LOCAL = requestedMode;
@@ -172,27 +164,17 @@ async function syncOperadoresLegacyToSupabase({ mode, limit: limitParam } = {}) 
       `🔧 Modo: ${SYNC_MODE_LOCAL}, SYNC_LIMIT: ${SYNC_LIMIT}, limit param: ${limitParam}`
     );
 
-    // Marcamos estado inicial en Supabase
-    {
-      const { error } = await supabase
-        .from('sync_status')
-        .upsert({ key: 'operadores', completed: false }, { onConflict: 'key' });
-      if (error) {
-        throw error;
-      }
-    }
+    // Marcamos estado inicial en la base de la app
+    await upsertRows('sync_status', [{ key: 'operadores', completed: false }], ['key']);
 
-    {
-      const { error } = await supabase.from('audit_log').insert({
+    await insertRows('audit_log', [
+      {
         entity: 'operadores',
         action: 'sync',
         status: 'START',
         message: 'Inicio sincronización operadores',
-      });
-      if (error) {
-        throw error;
-      }
-    }
+      },
+    ]);
 
     const [countRows] = await pool.query(
       'SELECT COUNT(*) AS total FROM operadores'
@@ -327,24 +309,20 @@ async function syncOperadoresLegacyToSupabase({ mode, limit: limitParam } = {}) 
         }
 
         const operadorIds = batchToInsert.map((r) => r.idoperador);
-        const { data: existentes, error: fetchExistentesError } = await supabase
-          .from('operadores')
-          .select('idoperador')
-          .in('idoperador', operadorIds);
-
-        if (fetchExistentesError) {
-          throw fetchExistentesError;
-        }
+        const existentes = await query(
+          'select idoperador from operadores where idoperador = any($1::int[])',
+          [operadorIds]
+        );
 
         const existingSet = new Set(
-          (existentes ?? []).map((e) => Number(e.idoperador))
+          existentes.map((e) => Number(e.idoperador))
         );
 
         const nuevos = [];
         const actualizar = [];
 
         for (const row of batchToInsert) {
-          const operador = await resolveOperadorUsername(supabase, row);
+          const operador = await resolveOperadorUsername(row);
           const resolved = { ...row, operador, fuente: OPERADOR_FUENTE_ONZE };
           if (existingSet.has(Number(row.idoperador))) {
             actualizar.push(resolved);
@@ -354,23 +332,20 @@ async function syncOperadoresLegacyToSupabase({ mode, limit: limitParam } = {}) 
         }
 
         if (nuevos.length) {
-          const { error: insertError } = await supabase.from('operadores').insert(nuevos);
-          if (insertError) {
-            throw insertError;
-          }
+          await insertRows('operadores', nuevos);
         }
 
-        // Solo columnas legacy: rol / RBAC en Supabase no se tocan en updates.
+        // Solo columnas legacy: rol / RBAC de la app no se tocan en updates.
+        // Uno por uno y en orden: el unique (operador, fuente) se valida fila a fila.
         if (actualizar.length) {
           for (const row of actualizar) {
             const { idoperador, operador, nombrecompleto, codigo, activo } = row;
-            const { error: updateError } = await supabase
-              .from('operadores')
-              .update({ operador, nombrecompleto, codigo, activo })
-              .eq('idoperador', idoperador);
-            if (updateError) {
-              throw updateError;
-            }
+            await execute(
+              `update operadores
+                  set operador = $1, nombrecompleto = $2, codigo = $3, activo = $4
+                where idoperador = $5`,
+              [operador, nombrecompleto, codigo, activo, idoperador]
+            );
           }
         }
 
@@ -386,28 +361,18 @@ async function syncOperadoresLegacyToSupabase({ mode, limit: limitParam } = {}) 
       }
     }
 
-    {
-      const { error } = await supabase
-        .from('sync_status')
-        .upsert({ key: 'operadores', completed: true }, { onConflict: 'key' });
-      if (error) {
-        throw error;
-      }
-    }
+    await upsertRows('sync_status', [{ key: 'operadores', completed: true }], ['key']);
 
     syncOperadoresState.completed = true;
 
-    {
-      const { error } = await supabase.from('audit_log').insert({
+    await insertRows('audit_log', [
+      {
         entity: 'operadores',
         action: 'sync',
         status: 'SUCCESS',
         message: `Sync operadores completado — ${syncOperadoresState.processed} registros sincronizados`,
-      });
-      if (error) {
-        throw error;
-      }
-    }
+      },
+    ]);
 
     const duration = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(
@@ -422,18 +387,17 @@ async function syncOperadoresLegacyToSupabase({ mode, limit: limitParam } = {}) 
   } catch (e) {
     console.error('🔥 Error sync operadores:', e);
 
-    const supabase = getSupabaseAdmin();
+    // Si estas escrituras fallan, se relanza igual el error original del sync.
+    await upsertRows('sync_status', [{ key: 'operadores', completed: false }], ['key']).catch(() => undefined);
 
-    await supabase
-      .from('sync_status')
-      .upsert({ key: 'operadores', completed: false }, { onConflict: 'key' });
-
-    await supabase.from('audit_log').insert({
-      entity: 'operadores',
-      action: 'sync',
-      status: 'ERROR',
-      message: e.message || String(e),
-    });
+    await insertRows('audit_log', [
+      {
+        entity: 'operadores',
+        action: 'sync',
+        status: 'ERROR',
+        message: e.message || String(e),
+      },
+    ]).catch(() => undefined);
 
     throw e;
   } finally {

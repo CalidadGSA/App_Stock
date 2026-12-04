@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requirePermission } from '@/lib/auth/rbac';
-import { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import {
   esSucursalVisibleEnLogin,
   filtrarSucursalesVisiblesLogin,
@@ -60,12 +60,10 @@ export async function GET(request: NextRequest) {
     sucursalId = n;
   }
 
-  const admin = await createAdminClient();
-
   try {
     const producto = String(params.get('producto') ?? '').trim();
     if (producto) {
-      const historial = await cargarHistorialIncidencia(admin, {
+      const historial = await cargarHistorialIncidencia({
         productoId: producto,
         sucursalId,
         fechaInicio: desde,
@@ -77,21 +75,18 @@ export async function GET(request: NextRequest) {
     }
 
     const limite = Math.min(500, Math.max(10, parseInt(params.get('limite') ?? '100', 10) || 100));
-    const incidencias = await cargarIncidencias(admin, {
+    const incidencias = await cargarIncidencias({
       fechaInicio: desde,
       fechaFin: hasta,
       sucursalId,
       limite,
     });
 
-    const { data: sucursalesRows } = await admin
-      .from('sucursales')
-      .select('sucursal, nombrefantasia')
-      .order('sucursal');
+    const sucursalesRows = await query<{ sucursal: number; nombrefantasia: string | null }>(
+      'select sucursal, nombrefantasia from sucursales order by sucursal'
+    ).catch(() => [] as Array<{ sucursal: number; nombrefantasia: string | null }>);
 
-    const sucursales = filtrarSucursalesVisiblesLogin(
-      (sucursalesRows ?? []) as Array<{ sucursal: number; nombrefantasia: string | null }>
-    ).map((s) => ({
+    const sucursales = filtrarSucursalesVisiblesLogin(sucursalesRows).map((s) => ({
       sucursal: Number(s.sucursal),
       nombre: String(s.nombrefantasia ?? `Sucursal ${s.sucursal}`),
     }));

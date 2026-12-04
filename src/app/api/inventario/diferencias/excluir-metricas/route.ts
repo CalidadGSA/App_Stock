@@ -1,5 +1,4 @@
 import { NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
 import { requirePermission } from '@/lib/auth/rbac';
 import { marcarExclusionDiferencias } from '@/lib/inventario/excluir-diferencias';
 
@@ -25,8 +24,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const admin = await createAdminClient();
-    const r = await marcarExclusionDiferencias(admin, {
+    const r = await marcarExclusionDiferencias({
       ids,
       excluir,
       motivo: excluir ? motivo : null,

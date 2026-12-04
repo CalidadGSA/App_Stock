@@ -7,7 +7,6 @@
  * factor vive acá (ver `FACTOR_COSTO_DESDE_PRECIO`).
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
 import { getOnzePool } from '@/lib/legacy-db/mysql-stock';
 import { conTimeout } from '@/lib/legacy-db/ventas-legacy-types';
 import { elegirProductoVigentePlexdr } from '@/lib/legacy-db/plexdr-precios';
@@ -403,12 +402,8 @@ export async function getCodebarsSecundariosOnze(
 /**
  * Fichas de producto y códigos de barras secundarios, ambos desde `onze_center`
  * (`medicamentos` y `productoscodebars`).
- *
- * El parámetro `admin` se mantiene por compatibilidad con los llamadores; ya no se consulta
- * Supabase: la copia de `medicamentos` quedó fuera de uso.
  */
 export async function getFichasMedicamento(
-  _admin: SupabaseClient | null,
   ids: Array<number | string | null | undefined>
 ): Promise<{
   fichas: Map<string, FichaMedicamentoOnze>;

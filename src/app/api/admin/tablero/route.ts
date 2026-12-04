@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAnyPermission } from '@/lib/auth/rbac';
-import { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import { filtrarSucursalesVisiblesLogin } from '@/lib/sucursales/login-sucursales';
 import { esSucursalDrogueriaPorId } from '@/lib/sucursales/drogueria';
 import { fechaHoyArgentinaYmd, parseYm } from '@/lib/utils';
@@ -25,23 +25,18 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'mes inválido (YYYY-MM)' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
-
-  const { data, error } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia, activa')
-    .order('sucursal');
-
-  if (error) {
+  let data: Array<{ sucursal: number; nombrefantasia: string | null; activa: boolean | null }>;
+  try {
+    data = await query('select sucursal, nombrefantasia, activa from sucursales order by sucursal');
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
     return NextResponse.json(
-      { error: `No se pudieron leer las sucursales: ${error.message}` },
+      { error: `No se pudieron leer las sucursales: ${msg}` },
       { status: 500 }
     );
   }
 
-  const sucursales = filtrarSucursalesVisiblesLogin(
-    (data ?? []) as Array<{ sucursal: number; nombrefantasia: string | null; activa: boolean | null }>
-  )
+  const sucursales = filtrarSucursalesVisiblesLogin(data)
     .filter((s) => s.activa !== false)
     .map((s) => ({
       sucursal: Number(s.sucursal),
@@ -50,7 +45,7 @@ export async function GET(request: NextRequest) {
     }));
 
   try {
-    const tablero = await cargarTableroSucursales(admin, {
+    const tablero = await cargarTableroSucursales({
       year: parsed.year,
       month: parsed.month,
       sucursales,

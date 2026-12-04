@@ -1,9 +1,7 @@
-const { getSupabaseAdmin } = require('../../lib/supabaseAdmin');
+const { query, insertRows, ident } = require('../../lib/db/app-db-cjs.cjs');
 
 async function ensureSyncInfra() {
-  const supabase = getSupabaseAdmin();
-
-  // Tablas que forman parte de la infraestructura de sync legacy → Supabase
+  // Tablas que forman parte de la infraestructura de sync legacy → base de la app
   const tablas = [
     'sucursales',
     'operadores',
@@ -17,29 +15,32 @@ async function ensureSyncInfra() {
   ];
 
   for (const table of tablas) {
-    const { error } = await supabase.from(table).select('*').limit(1);
-    if (error) {
-      console.error(`❌ Error verificando tabla ${table} en Supabase:`, error);
+    try {
+      await query(`select * from ${ident(table)} limit 1`);
+    } catch (error) {
+      console.error(`❌ Error verificando tabla ${table} en la base de la app:`, error);
       throw error;
     }
   }
 
   // Registro de auditoría general de infraestructura de sync
-  const { error: auditError } = await supabase.from('audit_log').insert({
-    entity: 'sync_infra',
-    action: 'ensure',
-    status: 'SUCCESS',
-    message:
-      'Verificación inicial de tablas de sync (sucursales, operadores, medicamentos, rubros, subrubros, categorias, psicofarmacos, sync_status, audit_log)',
-  });
-
-  if (auditError) {
-    console.error('❌ Error escribiendo en audit_log en Supabase:', auditError);
+  try {
+    await insertRows('audit_log', [
+      {
+        entity: 'sync_infra',
+        action: 'ensure',
+        status: 'SUCCESS',
+        message:
+          'Verificación inicial de tablas de sync (sucursales, operadores, medicamentos, rubros, subrubros, categorias, psicofarmacos, sync_status, audit_log)',
+      },
+    ]);
+  } catch (auditError) {
+    console.error('❌ Error escribiendo en audit_log en la base de la app:', auditError);
     throw auditError;
   }
 
   console.log(
-    '📦 Supabase OK: infraestructura de sync (sucursales/operadores/medicamentos/rubros/subrubros/categorias/psicofarmacos/sync_status/audit_log) accesible'
+    '📦 Base de la app OK: infraestructura de sync (sucursales/operadores/medicamentos/rubros/subrubros/categorias/psicofarmacos/sync_status/audit_log) accesible'
   );
 }
 

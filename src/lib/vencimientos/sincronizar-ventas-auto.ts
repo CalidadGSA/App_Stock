@@ -8,7 +8,7 @@
  * por vencimiento y persiste el saldo. Liquidado cuando vendido alcanza lo cargado.
  */
 
-import type { createAdminClient } from '@/lib/supabase/server';
+import { execute, query, withTransaction } from '@/lib/db/app-db';
 import { sumarCantidadVendidaPorDetalle } from '@/lib/vencimientos-detalle-ventas';
 import {
   asignarVentasAlProducto,
@@ -21,12 +21,8 @@ import {
   type FuenteVentasLegacy,
 } from '@/lib/vencimientos/ventas-legacy-router';
 
-type AdminClient = Awaited<ReturnType<typeof createAdminClient>>;
-
 /** Tope de historial de ventas a consultar, para no barrer años de facturación. */
 const VENTANA_MAX_DIAS = 400;
-/** Paginado de escrituras masivas en Supabase. */
-const UPDATE_CHUNK = 300;
 /** Ventana en la que se reutiliza el resultado (evita re-consultar al paginar o filtrar). */
 const RESULTADO_FRESCO_MS = 60_000;
 
@@ -71,32 +67,22 @@ function redondear2(n: number): number {
 }
 
 async function leerLineasActivas(
-  admin: AdminClient,
   sucursalId: number
 ): Promise<{ ok: true; lineas: LineaActiva[] } | { ok: false; error: string }> {
-  const rows: Array<Record<string, unknown>> = [];
-  const chunkSize = 1000;
-  let from = 0;
-
-  while (true) {
-    const { data, error } = await admin
-      .from('controles_vencimientos_detalle')
-      .select(
-        'id, control_id, producto_id_sistema, fecha_vencimiento, fecha_registro, cantidad, cantidad_original, cantidad_vendida_auto, controles_vencimientos!inner(sucursal_id)'
-      )
-      .eq('eliminado', 0)
-      .eq('devuelto', 0)
-      .eq('vendido', 0)
-      .gt('cantidad', 0)
-      .eq('controles_vencimientos.sucursal_id', sucursalId)
-      .order('fecha_vencimiento', { ascending: true })
-      .range(from, from + chunkSize - 1);
-
-    if (error) return { ok: false, error: error.message };
-    const batch = (data ?? []) as Array<Record<string, unknown>>;
-    rows.push(...batch);
-    if (batch.length < chunkSize) break;
-    from += chunkSize;
+  let rows: Array<Record<string, unknown>>;
+  try {
+    rows = await query(
+      `select d.id, d.control_id, d.producto_id_sistema, d.fecha_vencimiento, d.fecha_registro,
+              d.cantidad, d.cantidad_original, d.cantidad_vendida_auto
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where d.eliminado = 0 and d.devuelto = 0 and d.vendido = 0 and d.cantidad > 0
+          and c.sucursal_id = $1
+        order by d.fecha_vencimiento, d.id`,
+      [sucursalId]
+    );
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
 
   // `cantidad_original` puede faltar en filas viejas si la migración no corrió: se reconstruye
@@ -104,7 +90,7 @@ async function leerLineasActivas(
   const sinOriginal = rows.filter((r) => r.cantidad_original == null).map((r) => String(r.id));
   const ventasHistorial =
     sinOriginal.length > 0
-      ? await sumarCantidadVendidaPorDetalle(admin, sinOriginal)
+      ? await sumarCantidadVendidaPorDetalle(sinOriginal)
       : new Map<string, number>();
 
   const lineas: LineaActiva[] = [];
@@ -134,22 +120,18 @@ async function leerLineasActivas(
   return { ok: true, lineas };
 }
 
-async function marcarChequeadas(admin: AdminClient, ids: string[], checkedAt: string) {
-  for (let i = 0; i < ids.length; i += UPDATE_CHUNK) {
-    const chunk = ids.slice(i, i + UPDATE_CHUNK);
-    const { error } = await admin
-      .from('controles_vencimientos_detalle')
-      .update({ ventas_auto_check_at: checkedAt })
-      .in('id', chunk);
-    if (error) {
-      console.error('[ventas-auto] marcando chequeadas:', error.message);
-      return;
-    }
+async function marcarChequeadas(ids: string[], checkedAt: string) {
+  try {
+    await execute('update controles_vencimientos_detalle set ventas_auto_check_at = $1 where id = any($2::uuid[])', [
+      checkedAt,
+      ids,
+    ]);
+  } catch (e) {
+    console.error('[ventas-auto] marcando chequeadas:', e instanceof Error ? e.message : e);
   }
 }
 
 async function ejecutarSincronizacion(
-  admin: AdminClient,
   sucursalId: number
 ): Promise<SincronizarVentasAutoResumen> {
   const t0 = Date.now();
@@ -165,7 +147,7 @@ async function ejecutarSincronizacion(
     checked_at: null,
   };
 
-  const activas = await leerLineasActivas(admin, sucursalId);
+  const activas = await leerLineasActivas(sucursalId);
   if (!activas.ok) {
     return { ...base, status: 'error', latency_ms: Date.now() - t0, error: activas.error };
   }
@@ -251,44 +233,28 @@ async function ejecutarSincronizacion(
       );
       const liquidada = nuevaRestante <= 0;
 
-      const { error: upErr } = await admin
-        .from('controles_vencimientos_detalle')
-        .update({
-          cantidad: nuevaRestante,
-          cantidad_original: linea.cantidadOriginal,
-          cantidad_vendida_auto: autoFinal,
-          vendido: liquidada ? 1 : 0,
-          ventas_auto_check_at: checkedAt,
-        })
-        .eq('id', linea.id);
-
-      if (upErr) {
-        console.error('[ventas-auto] actualizando detalle:', upErr.message, linea.id);
-        continue;
-      }
-
-      const { error: ventaErr } = await admin.from('vencimientos_detalle_ventas').insert({
-        detalle_id: linea.id,
-        cantidad_vendida: delta,
-        cantidad_restante_despues: nuevaRestante,
-        linea_vendida_completa: liquidada ? 1 : 0,
-        es_ajuste: delta < 0 ? 1 : 0,
-        origen: 'auto',
-        usuario_id: null,
-        sucursal_id: sucursalId,
-      });
-
-      if (ventaErr) {
-        // El saldo ya quedó actualizado; sin historial no se puede auditar, así que se revierte.
-        await admin
-          .from('controles_vencimientos_detalle')
-          .update({
-            cantidad: linea.cantidadRestante,
-            cantidad_vendida_auto: linea.vendidoAuto,
-            vendido: 0,
-          })
-          .eq('id', linea.id);
-        console.error('[ventas-auto] registrando historial:', ventaErr.message, linea.id);
+      try {
+        // Saldo e historial juntos: sin historial no se puede auditar.
+        await withTransaction(async (db) => {
+          await execute(
+            `update controles_vencimientos_detalle
+                set cantidad = $1, cantidad_original = $2, cantidad_vendida_auto = $3, vendido = $4,
+                    ventas_auto_check_at = $5
+              where id = $6`,
+            [nuevaRestante, linea.cantidadOriginal, autoFinal, liquidada ? 1 : 0, checkedAt, linea.id],
+            db
+          );
+          await execute(
+            `insert into vencimientos_detalle_ventas
+               (detalle_id, cantidad_vendida, cantidad_restante_despues, linea_vendida_completa, es_ajuste,
+                origen, usuario_id, sucursal_id)
+             values ($1, $2, $3, $4, $5, 'auto', null, $6)`,
+            [linea.id, delta, nuevaRestante, liquidada ? 1 : 0, delta < 0 ? 1 : 0, sucursalId],
+            db
+          );
+        });
+      } catch (e) {
+        console.error('[ventas-auto] actualizando detalle:', e instanceof Error ? e.message : e, linea.id);
         continue;
       }
 
@@ -300,14 +266,14 @@ async function ejecutarSincronizacion(
   }
 
   if (idsSinCambio.length > 0) {
-    await marcarChequeadas(admin, idsSinCambio, checkedAt);
+    await marcarChequeadas(idsSinCambio, checkedAt);
   }
 
-  for (const controlId of controlesTocados) {
-    await admin
-      .from('controles_vencimientos')
-      .update({ updated_at: checkedAt })
-      .eq('id', controlId);
+  if (controlesTocados.size > 0) {
+    await execute('update controles_vencimientos set updated_at = $1 where id = any($2::uuid[])', [
+      checkedAt,
+      [...controlesTocados],
+    ]).catch((e: unknown) => console.error('[ventas-auto] updated_at:', e instanceof Error ? e.message : e));
   }
 
   console.info(
@@ -333,11 +299,10 @@ async function ejecutarSincronizacion(
  * no vuelva a golpear la base legacy.
  */
 export async function sincronizarVentasAutoSucursal(args: {
-  admin: AdminClient;
   sucursalId: number;
   forzar?: boolean;
 }): Promise<SincronizarVentasAutoResumen> {
-  const { admin, sucursalId, forzar = false } = args;
+  const { sucursalId, forzar = false } = args;
 
   const enCurso = corridasEnCurso.get(sucursalId);
   if (enCurso) return enCurso.promesa;
@@ -349,7 +314,7 @@ export async function sincronizarVentasAutoSucursal(args: {
     }
   }
 
-  const promesa = ejecutarSincronizacion(admin, sucursalId)
+  const promesa = ejecutarSincronizacion(sucursalId)
     .then((resumen) => {
       if (resumen.status === 'ok' || resumen.status === 'sin_lineas') {
         ultimoResultado.set(sucursalId, { resumen, enMs: Date.now() });

@@ -165,7 +165,7 @@ no la afecta. Sin estas variables el PDF solo se descarga.
 ## Sesión y seguridad
 
 - La sesión del operador (`operador_session`) y la sucursal activa (`sucursal_session`) son cookies
-  firmadas con HMAC (`AUTH_SECRET` o, si falta, `SUPABASE_SERVICE_ROLE_KEY`). La sucursal queda atada
+  firmadas con HMAC usando `AUTH_SECRET` (obligatorio, mínimo 32 caracteres). La sucursal queda atada
   al operador que la eligió: no se puede cambiar de sucursal editando cookies.
   Al desplegar esta versión las sesiones anteriores piden volver a elegir sucursal (una sola vez).
 - Login con límite de intentos fallidos por IP y por operador (`LOGIN_RATE_LIMIT_*`, ver `.env.local.example`).

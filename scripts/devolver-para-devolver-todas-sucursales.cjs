@@ -29,19 +29,13 @@ function parseArgs(argv) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
 
-  if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
-    console.error('Faltan NEXT_PUBLIC_SUPABASE_URL o SUPABASE_SERVICE_ROLE_KEY en .env.local');
+  if (!process.env.APP_DB_URL && !process.env.APP_DB_HOST) {
+    console.error('Falta la conexión a la base de la app (APP_DB_URL o APP_DB_HOST...) en .env.local');
     process.exit(1);
   }
 
-  const { createClient } = await import('@supabase/supabase-js');
   const { ejecutarDevolucionMasivaTodasSucursales } = await import(
     '../src/lib/vencimientos/devolver-para-devolver-masivo.ts'
-  );
-
-  const admin = createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL,
-    process.env.SUPABASE_SERVICE_ROLE_KEY
   );
 
   console.log('=== Devolución masiva «para devolver» ===');
@@ -50,7 +44,7 @@ async function main() {
   if (opts.sucursalIds?.length) console.log('Sucursales:', opts.sucursalIds.join(', '));
   console.log('');
 
-  const resultado = await ejecutarDevolucionMasivaTodasSucursales(admin, opts);
+  const resultado = await ejecutarDevolucionMasivaTodasSucursales(opts);
 
   for (const s of resultado.sucursales) {
     const base = `${s.sucursal_id} ${s.nombre}: ${s.elegibles} elegible(s)`;

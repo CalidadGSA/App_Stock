@@ -1,6 +1,6 @@
 require('dotenv').config();
 
-const { getSupabaseAdmin } = require('../../lib/supabaseAdmin');
+const { upsertRows } = require('../../lib/db/app-db-cjs.cjs');
 const { getQuantioPool } = require('./syncusuariosquantio');
 
 const BATCH_SIZE = parseInt(process.env.BATCH_SIZE_PRODUCTOS_QUANTIO || '2000', 10);
@@ -51,7 +51,6 @@ async function syncProductosQuantioToSupabase() {
     };
   }
 
-  const supabase = getSupabaseAdmin();
   syncProductosQuantioState.inProgress = true;
   syncProductosQuantioState.completed = false;
   syncProductosQuantioState.processed = 0;
@@ -64,9 +63,10 @@ async function syncProductosQuantioToSupabase() {
     );
     syncProductosQuantioState.total = Number(countRows[0]?.total) || 0;
 
-    await supabase
-      .from('sync_status')
-      .upsert({ key: 'productos_quantio', completed: false }, { onConflict: 'key' });
+    // Un fallo al marcar sync_status no corta el sync.
+    await upsertRows('sync_status', [{ key: 'productos_quantio', completed: false }], ['key']).catch(
+      (e) => console.error('⚠️ No se pudo marcar sync_status productos_quantio:', e.message || e)
+    );
 
     let lastId = 0;
     let batchNumber = 0;
@@ -94,11 +94,7 @@ async function syncProductosQuantioToSupabase() {
       const batch = rows.map(mapProductoRow).filter((r) => Number.isFinite(r.idproducto));
       if (!batch.length) break;
 
-      const { error: upsertError } = await supabase
-        .from('productos_quantio')
-        .upsert(batch, { onConflict: 'idproducto' });
-
-      if (upsertError) throw upsertError;
+      await upsertRows('productos_quantio', batch, ['idproducto']);
 
       lastId = batch[batch.length - 1].idproducto;
       syncProductosQuantioState.processed += batch.length;
@@ -110,9 +106,9 @@ async function syncProductosQuantioToSupabase() {
       if (rows.length < BATCH_SIZE) break;
     }
 
-    await supabase
-      .from('sync_status')
-      .upsert({ key: 'productos_quantio', completed: true }, { onConflict: 'key' });
+    await upsertRows('sync_status', [{ key: 'productos_quantio', completed: true }], ['key']).catch(
+      (e) => console.error('⚠️ No se pudo marcar sync_status productos_quantio:', e.message || e)
+    );
 
     syncProductosQuantioState.completed = true;
     const duration = ((Date.now() - startTime) / 1000).toFixed(1);

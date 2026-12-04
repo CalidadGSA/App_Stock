@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { query, queryOne } from '@/lib/db/app-db';
 import { getOperadorRbacContext, hasPermission } from '@/lib/auth/rbac';
 import { getSucursalSession } from '@/lib/sucursales/sucursal-session';
 import { atrasoInventarioHoy } from '@/lib/kpis/avance-inventario';
@@ -31,29 +31,29 @@ export async function GET() {
   const sucursalId = parseInt(sucursal.id, 10);
   const hoy = fechaHoyArgentinaYmd();
 
-  const admin = await createAdminClient();
-  const { data: rol } = await admin
-    .from('app_roles')
-    .select('id')
-    .eq('codigo', 'responsable_de_sucursal')
-    .maybeSingle();
+  const rol = await queryOne<{ id: number }>(
+    `select id from app_roles where codigo = 'responsable_de_sucursal' limit 1`
+  ).catch(() => null);
 
-  const [{ data: datosSucursal }, responsables, avance, onze] = await Promise.all([
-    admin.from('sucursales').select('nombrefantasia, domicilio, telefono').eq('sucursal', sucursalId).maybeSingle(),
+  const [datosSucursal, responsables, avance, onze] = await Promise.all([
+    queryOne<{ nombrefantasia: string | null; domicilio: string | null; telefono: string | null }>(
+      'select nombrefantasia, domicilio, telefono from sucursales where sucursal = $1 limit 1',
+      [sucursalId]
+    ).catch(() => null),
     rol
-      ? admin
-          .from('operadores')
-          .select('idoperador, nombrecompleto')
-          .eq('app_role_id', (rol as { id: number }).id)
-          .eq('activo', 'S')
-          .then(({ data }) =>
-            ((data ?? []) as Array<{ idoperador: number; nombrecompleto: string | null }>)
+      ? query<{ idoperador: number; nombrecompleto: string | null }>(
+          `select idoperador, nombrecompleto from operadores where app_role_id = $1 and activo = 'S'`,
+          [rol.id]
+        )
+          .catch(() => [] as Array<{ idoperador: number; nombrecompleto: string | null }>)
+          .then((data) =>
+            data
               .filter((o) => o.nombrecompleto?.trim())
               .map((o) => ({ id: o.idoperador, nombre: nombrePropio(String(o.nombrecompleto)) }))
               .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'))
           )
       : Promise.resolve([]),
-    atrasoInventarioHoy(admin, sucursalId, sucursal.esDrogueria).catch((e: unknown) => {
+    atrasoInventarioHoy(sucursalId, sucursal.esDrogueria).catch((e: unknown) => {
       console.error('informe auditoría (avance):', e instanceof Error ? e.message : e);
       return null;
     }),

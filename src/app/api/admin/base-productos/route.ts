@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requirePermission } from '@/lib/auth/rbac';
-import { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import { SUCURSAL_ID_DROGUERIA } from '@/lib/sucursales/drogueria';
 import {
   esSucursalVisibleEnLogin,
@@ -43,20 +43,16 @@ export async function GET() {
   const guard = await requirePermission(PERMISO);
   if (!guard.ok) return guard.response;
 
-  const admin = await createAdminClient();
-  const { data, error } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia, activa')
-    .order('sucursal');
-
-  if (error) {
-    return NextResponse.json({ error: `No se pudieron leer las sucursales: ${error.message}` }, { status: 500 });
+  let data: Array<{ sucursal: number; nombrefantasia: string | null; activa: boolean | null }>;
+  try {
+    data = await query('select sucursal, nombrefantasia, activa from sucursales order by sucursal');
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return NextResponse.json({ error: `No se pudieron leer las sucursales: ${msg}` }, { status: 500 });
   }
 
   // Las que no aparecen en el login tampoco se inventarían, así que no se ofrecen.
-  const sucursales = filtrarSucursalesVisiblesLogin(
-    (data ?? []) as Array<{ sucursal: number; nombrefantasia: string | null; activa: boolean | null }>
-  ).map((s) => {
+  const sucursales = filtrarSucursalesVisiblesLogin(data).map((s) => {
     return {
       sucursal: Number(s.sucursal),
       nombre: String(s.nombrefantasia ?? `Sucursal ${s.sucursal}`),

@@ -1,5 +1,5 @@
 import { cache } from 'react';
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, query, queryOne } from '@/lib/db/app-db';
 import {
   leerOperadorSessionCookie,
   leerOperadorSessionRow,
@@ -40,33 +40,42 @@ type AppRoleConPermisos = {
   id: number;
   codigo: string;
   activo: boolean;
-  app_role_permissions: Array<{ permission_codigo: string }> | null;
+  permisos: string[];
 };
+
+/** Rol de la app con sus permisos, por id o por código. */
+async function leerRolConPermisos(
+  filtro: { id: number } | { codigo: string },
+): Promise<AppRoleConPermisos | null> {
+  const [col, valor] = 'id' in filtro ? ['id', filtro.id] : ['codigo', filtro.codigo];
+  return queryOne<AppRoleConPermisos>(
+    `select r.id, r.codigo, r.activo,
+            coalesce(array_agg(p.permission_codigo order by p.permission_codigo) filter (where p.permission_codigo is not null), '{}') as permisos
+       from app_roles r
+       left join app_role_permissions p on p.role_id = r.id
+      where r.${col} = $1
+      group by r.id`,
+    [valor],
+  );
+}
 
 /**
  * Suma y resta los permisos cargados para ese operador en particular (`operador_permisos`).
  * Permite darle acceso a un módulo suelto, o sacárselo, sin tener que cambiarle el rol.
- *
- * Si la tabla todavía no existe (migración 034 sin aplicar) no hace nada.
  */
-async function aplicarAjustesDelOperador(
-  admin: Awaited<ReturnType<typeof createAdminClient>>,
-  idoperador: number,
-  permissions: Set<string>,
-): Promise<void> {
-  const { data, error } = await admin
-    .from('operador_permisos')
-    .select('permission_codigo, concedido')
-    .eq('idoperador', idoperador);
-
-  if (error) {
-    if (!/operador_permisos|schema cache|does not exist/i.test(error.message)) {
-      console.warn('rbac: no se pudieron leer los permisos del operador:', error.message);
-    }
+async function aplicarAjustesDelOperador(idoperador: number, permissions: Set<string>): Promise<void> {
+  let filas: Array<{ permission_codigo: string; concedido: boolean }>;
+  try {
+    filas = await query(
+      'select permission_codigo, concedido from operador_permisos where idoperador = $1',
+      [idoperador],
+    );
+  } catch (e) {
+    console.warn('rbac: no se pudieron leer los permisos del operador:', e instanceof Error ? e.message : e);
     return;
   }
 
-  for (const row of (data ?? []) as Array<{ permission_codigo: string; concedido: boolean }>) {
+  for (const row of filas) {
     const codigo = String(row.permission_codigo);
     if (row.concedido) permissions.add(codigo);
     else permissions.delete(codigo);
@@ -92,7 +101,6 @@ async function loadPermissionsForOperador(
   });
 
   try {
-    const admin = await createAdminClient();
     const opRow =
       opRowPrecargada !== undefined ? opRowPrecargada : await leerOperadorSessionRow(idoperador);
 
@@ -101,38 +109,29 @@ async function loadPermissionsForOperador(
     const rolDb = (opRow.rol ?? fallbackRol) as RolOperador;
     let roleId = opRow.app_role_id;
 
-    const selectRol = 'id, codigo, activo, app_role_permissions(permission_codigo)';
-
     // Superadmin y operadores sin rol app: resolver el rol de sistema por código.
     let role: AppRoleConPermisos | null = null;
     if (rolDb === 'superadmin' || !roleId) {
-      const { data: sysRole } = await admin
-        .from('app_roles')
-        .select(selectRol)
-        .eq('codigo', rolDb)
-        .maybeSingle();
-      role = (sysRole as AppRoleConPermisos | null) ?? null;
+      role = await leerRolConPermisos({ codigo: rolDb });
       if (rolDb === 'superadmin' && role?.id && opRow.app_role_id !== role.id) {
         // Mantener operadores.app_role_id alineado (solo la primera vez que se detecta desfase).
-        const { error: alignErr } = await admin
-          .from('operadores')
-          .update({ app_role_id: role.id })
-          .eq('idoperador', idoperador);
-        if (alignErr) console.warn('rbac: no se pudo alinear app_role_id superadmin', alignErr.message);
+        await execute('update operadores set app_role_id = $1 where idoperador = $2', [
+          role.id,
+          idoperador,
+        ]).catch((e: unknown) =>
+          console.warn('rbac: no se pudo alinear app_role_id superadmin', e instanceof Error ? e.message : e),
+        );
       }
       roleId = role?.id ?? null;
     } else {
-      const { data } = await admin.from('app_roles').select(selectRol).eq('id', roleId).maybeSingle();
-      role = (data as AppRoleConPermisos | null) ?? null;
+      role = await leerRolConPermisos({ id: roleId });
     }
 
     if (!roleId || !role || !role.activo) return vacio(rolDb);
 
-    const permissions = new Set(
-      (role.app_role_permissions ?? []).map((p) => String(p.permission_codigo)),
-    );
+    const permissions = new Set(role.permisos.map((p) => String(p)));
 
-    await aplicarAjustesDelOperador(admin, idoperador, permissions);
+    await aplicarAjustesDelOperador(idoperador, permissions);
 
     return {
       rolDb,

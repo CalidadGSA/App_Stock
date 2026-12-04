@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import { requirePermission } from '@/lib/auth/rbac';
 import { getNombresPsicofarmacosOnze } from '@/lib/legacy-db/onze-catalogos';
 import {
@@ -71,36 +71,47 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const admin = await createAdminClient();
   // Días calendario Argentina (UTC-3), no UTC: si no, se pierden los controles de la noche.
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(desde, hasta);
 
-  let query = admin
-    .from('controles_inventario_detalle')
-    .select(
-      `id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio,
-       stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades,
-       con_diferencias, ajustado,
-       controles_inventario!inner(id, fecha_inicio, fecha_fin, estado, sucursal_id, tipo, sucursales(nombrefantasia))`
-    )
-    .eq('controles_inventario.tipo', 'ocasional_sucursal')
-    .eq('controles_inventario.estado', 'cerrado')
-    .eq('con_diferencias', 1)
-    .gte('controles_inventario.fecha_inicio', desdeIso)
-    .lte('controles_inventario.fecha_inicio', hastaIso);
-
+  const params: unknown[] = [desdeIso, hastaIso];
+  const filtros: string[] = [];
   if (soloPendientes) {
-    query = query.eq('ajustado', 0);
+    filtros.push('and d.ajustado = 0');
   }
-
   if (sucursalFiltro != null) {
-    query = query.eq('controles_inventario.sucursal_id', sucursalFiltro);
+    params.push(sucursalFiltro);
+    filtros.push(`and c.sucursal_id = $${params.length}`);
   }
 
-  const { data: rows, error } = await query;
-
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  let rows: Record<string, unknown>[];
+  try {
+    rows = await query(
+      `select d.id, d.control_id, d.producto_id_sistema, d.codigo_barras, d.descripcion,
+              d.presentacion, d.laboratorio, d.stock_sist_cajas, d.stock_sist_unidades,
+              d.stock_real_cajas, d.stock_real_unidades, d.con_diferencias, d.ajustado,
+              json_build_object(
+                'id', c.id,
+                'fecha_inicio', c.fecha_inicio,
+                'fecha_fin', c.fecha_fin,
+                'estado', c.estado,
+                'sucursal_id', c.sucursal_id,
+                'tipo', c.tipo,
+                'sucursales', (select json_build_object('nombrefantasia', s.nombrefantasia)
+                                 from sucursales s where s.sucursal = c.sucursal_id)
+              ) as controles_inventario
+         from controles_inventario_detalle d
+         join controles_inventario c on c.id = d.control_id
+        where c.tipo = 'ocasional_sucursal'
+          and c.estado = 'cerrado'
+          and d.con_diferencias = 1
+          and c.fecha_inicio >= $1
+          and c.fecha_inicio <= $2
+          ${filtros.join('\n          ')}`,
+      params
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
   type DetalleRow = {
@@ -127,7 +138,7 @@ export async function GET(request: NextRequest) {
     };
   };
 
-  const detalles = (rows ?? []) as unknown as DetalleRow[];
+  const detalles = rows as unknown as DetalleRow[];
   const codplexIds = Array.from(
     new Set(detalles.map((d) => String(d.producto_id_sistema ?? '').trim()).filter(Boolean))
   );
@@ -137,7 +148,7 @@ export async function GET(request: NextRequest) {
     { idpsicofarmaco: string | null }
   >();
 
-  const { fichas } = await getFichasMedicamento(admin, codplexIds);
+  const { fichas } = await getFichasMedicamento(codplexIds);
   for (const [codplex, f] of fichas) {
     medPorCodplex.set(codplex, { idpsicofarmaco: f.idpsicofarmaco });
   }

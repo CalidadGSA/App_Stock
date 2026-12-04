@@ -5,12 +5,10 @@ import { getPadronPorProductos, getPadronPerfumeriaMap } from '@/lib/padron-fina
 import { cargarPreciosVigentes } from '@/lib/vencimientos/precios-vigentes';
 import { getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
 import { sumarCantidadVendidaPorDetalle } from '@/lib/vencimientos-detalle-ventas';
-import { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import { pasaFiltroMesAnioYmd } from '@/lib/vencimientos-mes-anio-filtro';
 import { normalizarTextoBusqueda } from '@/lib/text-normalize';
 import { macroDesdeCategoriaStock } from '@/lib/inventario/categoria-stock';
-
-type AdminClient = Awaited<ReturnType<typeof createAdminClient>>;
 
 /**
  * Categoría macro de un producto: manda `categoriastock` (la misma que inventarios y devoluciones);
@@ -23,7 +21,7 @@ function catMacroDe(
   return m === 'Sin padron' ? (p?.cat_macro ?? null) : m;
 }
 
-/** Control padre según el join de PostgREST (con `sucursales` sólo en consolidado). */
+/** Control padre armado con json_build_object (con `sucursales` sólo en consolidado). */
 type ControlVencimientoJoin = {
   sucursal_id?: number;
   sucursales?: { nombrefantasia?: string | null } | null;
@@ -77,27 +75,7 @@ type ItemRow = {
   cargado_por: string | null;
 };
 
-type ReglaColumnas = {
-  diasMinField: string;
-  diasMaxField: string;
-};
-
-const DIAS_MIN_FIELDS = ['dias_min', 'diasmin', 'diasMin', 'fecha_min'] as const;
-const DIAS_MAX_FIELDS = ['dias_max', 'diasmax', 'diasMax', 'fecha_max'] as const;
 const SUBRUBRO_TODOS = '-';
-
-async function resolverColumnasReglas(admin: AdminClient): Promise<ReglaColumnas | null> {
-  for (const dMin of DIAS_MIN_FIELDS) {
-    for (const dMax of DIAS_MAX_FIELDS) {
-      const { error } = await admin
-        .from('descuentos_vencimientos_reglas')
-        .select(`id, id_categoriafinal, descuento, ${dMin}, ${dMax}`)
-        .limit(1);
-      if (!error) return { diasMinField: dMin, diasMaxField: dMax };
-    }
-  }
-  return null;
-}
 
 function parseFechaISOaUTC(fecha: string): number {
   const [y, m, d] = String(fecha).split('-').map((n) => parseInt(n, 10));
@@ -131,7 +109,6 @@ export type SortKeyPorVencerList =
   | 'vendido';
 
 export type GetPorVencerListArgs = {
-  admin: AdminClient;
   consolidado: boolean;
   sucursalCookie: string | null;
   sucursalFiltroNum: number;
@@ -200,7 +177,6 @@ export type GetPorVencerListResult =
 
 export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promise<GetPorVencerListResult> {
   const {
-    admin,
     consolidado,
     sucursalCookie,
     sucursalFiltroNum,
@@ -258,53 +234,46 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
   const hasta = ymdAddDays(hoyStr, diasQuery);
   const desdePasado = ymdAddDays(hoyStr, -diasQuery);
 
-  const columnasDetalle =
-    'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, fecha_registro, cantidad, cantidad_unidades, vendido, accion_observacion';
-  const selectNormal = `${columnasDetalle}, controles_vencimientos!inner(sucursal_id, operadores(nombrecompleto))`;
-  const selectConsolidado = `${columnasDetalle}, controles_vencimientos!inner(sucursal_id, sucursales(nombrefantasia), operadores(nombrecompleto))`;
-
-  const buildDetalleQuery = () => {
-    let q = admin
-      .from('controles_vencimientos_detalle')
-      .select(consolidado ? selectConsolidado : selectNormal)
-      .eq('eliminado', 0);
-    // Vencidos: no filtrar por devuelto (muchas líneas quedan devuelto=1 con saldo aún cargado).
-    if (vista !== 'vencidos') {
-      q = q.eq('devuelto', 0);
-    }
-    q = q.order('fecha_vencimiento', { ascending: vista !== 'vencidos' });
-
-    if (vista === 'vencidos') {
-      q = q.gte('fecha_vencimiento', desdePasado).lt('fecha_vencimiento', hoyStr);
-    } else {
-      q = q.gte('fecha_vencimiento', hoyStr).lte('fecha_vencimiento', hasta);
-    }
-
-    if (consolidado) {
-      if (Number.isFinite(sucursalFiltroNum) && sucursalFiltroNum > 0) {
-        q = q.eq('controles_vencimientos.sucursal_id', sucursalFiltroNum);
-      }
-    } else {
-      q = q.eq('controles_vencimientos.sucursal_id', parseInt(sucursalCookie!, 10));
-    }
-    return q;
+  const params: unknown[] = [];
+  const p = (v: unknown) => {
+    params.push(v);
+    return `$${params.length}`;
   };
-
-  // Supabase puede devolver un maximo de ~1000 filas por consulta.
-  // Leemos en paginas para evitar truncar consolidado y exportaciones.
-  const rows: DetalleRow[] = [];
-  const chunkSize = 1000;
-  let from = 0;
-  while (true) {
-    const to = from + chunkSize - 1;
-    const { data: batch, error } = await buildDetalleQuery().range(from, to);
-    if (error) {
-      return { ok: false, error: error.message, status: 500 };
+  const filtros = ['d.eliminado = 0'];
+  // Vencidos: no filtrar por devuelto (muchas líneas quedan devuelto=1 con saldo aún cargado).
+  if (vista !== 'vencidos') filtros.push('d.devuelto = 0');
+  if (vista === 'vencidos') {
+    filtros.push(`d.fecha_vencimiento >= ${p(desdePasado)}::date`, `d.fecha_vencimiento < ${p(hoyStr)}::date`);
+  } else {
+    filtros.push(`d.fecha_vencimiento >= ${p(hoyStr)}::date`, `d.fecha_vencimiento <= ${p(hasta)}::date`);
+  }
+  if (consolidado) {
+    if (Number.isFinite(sucursalFiltroNum) && sucursalFiltroNum > 0) {
+      filtros.push(`c.sucursal_id = ${p(sucursalFiltroNum)}`);
     }
-    const parsed = (batch ?? []) as unknown as DetalleRow[];
-    rows.push(...parsed);
-    if (parsed.length < chunkSize) break;
-    from += chunkSize;
+  } else {
+    filtros.push(`c.sucursal_id = ${p(parseInt(sucursalCookie!, 10))}`);
+  }
+
+  let rows: DetalleRow[];
+  try {
+    rows = await query<DetalleRow>(
+      `select d.id, d.control_id, d.producto_id_sistema, d.codigo_barras, d.descripcion, d.presentacion,
+              d.laboratorio, d.fecha_vencimiento, d.fecha_registro, d.cantidad, d.cantidad_unidades, d.vendido,
+              d.accion_observacion,
+              json_build_object(
+                'sucursal_id', c.sucursal_id,
+                ${consolidado ? `'sucursales', (select json_build_object('nombrefantasia', s.nombrefantasia) from sucursales s where s.sucursal = c.sucursal_id),` : ''}
+                'operadores', (select json_build_object('nombrecompleto', o.nombrecompleto) from operadores o where o.idoperador = c.usuario_id)
+              ) as controles_vencimientos
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where ${filtros.join(' and ')}
+        order by d.fecha_vencimiento ${vista !== 'vencidos' ? 'asc' : 'desc'}, d.id`,
+      params
+    );
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), status: 500 };
   }
   const rowsDentroRango = rows.filter((r) => {
     const fechaV = parseFechaISOaUTC(String(r.fecha_vencimiento));
@@ -322,7 +291,6 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
   });
 
   const ventasPorDetalle = await sumarCantidadVendidaPorDetalle(
-    admin,
     rowsDentroRango.map((r) => String(r.id))
   );
 
@@ -510,7 +478,6 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
         '@/lib/vencimientos/ventas-posteriores'
       );
       const res = await detectarVentasPosteriores(
-        admin,
         sucursalParaVentas,
         candidatos.map((i) => String(i.id))
       );
@@ -594,25 +561,13 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
 
   const paginaItems = paginado.data;
 
-  const reglaCols = await resolverColumnasReglas(admin);
-  let descuentosRows: Array<Record<string, unknown>> = [];
-  let categoriasFinalesRows: Array<{
-    id: number;
-    subrubro_nombre: string;
-    categoria: string;
-    categoria_final: string;
-  }> = [];
-  if (reglaCols) {
-    const { data: categoriasFinales } = await admin
-      .from('categorias_finales')
-      .select('id, subrubro_nombre, categoria, categoria_final');
-    categoriasFinalesRows = (categoriasFinales ?? []) as typeof categoriasFinalesRows;
-
-    const { data: descuentos } = await admin
-      .from('descuentos_vencimientos_reglas')
-      .select(`id, id_categoriafinal, descuento, ${reglaCols.diasMinField}, ${reglaCols.diasMaxField}`);
-    descuentosRows = (descuentos ?? []) as unknown as Array<Record<string, unknown>>;
-  }
+  type CategoriaFinalRow = { id: number; subrubro_nombre: string; categoria: string; categoria_final: string };
+  const [categoriasFinalesRows, descuentosRows] = await Promise.all([
+    query<CategoriaFinalRow>('select id, subrubro_nombre, categoria, categoria_final from categorias_finales order by id'),
+    query<{ id_categoriafinal: number; descuento: number; dias_min: number; dias_max: number }>(
+      'select id, id_categoriafinal, descuento, dias_min, dias_max from descuentos_vencimientos_reglas order by id'
+    ),
+  ]);
 
   const catFinalByKey = new Map<string, number>();
   const catFinalByCategoria = new Map<string, number>();
@@ -626,14 +581,12 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
     }
   }
 
-  const reglas = reglaCols
-    ? descuentosRows.map((r) => ({
-        categoriaFinalId: Number(r.id_categoriafinal),
-        descuento: Number(r.descuento),
-        diasMin: Number(r[reglaCols.diasMinField]),
-        diasMax: Number(r[reglaCols.diasMaxField]),
-      }))
-    : [];
+  const reglas = descuentosRows.map((r) => ({
+    categoriaFinalId: Number(r.id_categoriafinal),
+    descuento: Number(r.descuento),
+    diasMin: Number(r.dias_min),
+    diasMax: Number(r.dias_max),
+  }));
 
   const enriquecidos = paginaItems.map((i) => {
     const padronRef =
@@ -678,11 +631,10 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
 
   let sucursales: Array<{ sucursal: number; nombrefantasia: string }> | undefined;
   if (consolidado) {
-    const { data: sucRows } = await admin
-      .from('sucursales')
-      .select('sucursal, nombrefantasia')
-      .order('sucursal', { ascending: true });
-    sucursales = (sucRows ?? []).map((s) => ({
+    const sucRows = await query<{ sucursal: number; nombrefantasia: string | null }>(
+      'select sucursal, nombrefantasia from sucursales order by sucursal'
+    );
+    sucursales = sucRows.map((s) => ({
       sucursal: Number((s as { sucursal: number }).sucursal),
       nombrefantasia: String((s as { nombrefantasia?: string | null }).nombrefantasia ?? ''),
     }));
@@ -756,7 +708,6 @@ export type ProductoConDescuentoAplicado = {
 
 /** Misma base que «Por vencer» (sin paginar), solo líneas con regla de descuento aplicable. */
 export async function listarProductosConDescuentoAplicado(args: {
-  admin: AdminClient;
   sucursalId: number;
   days: number;
   daysMin: number;
@@ -765,7 +716,6 @@ export async function listarProductosConDescuentoAplicado(args: {
   | { ok: false; error: string; status: number }
 > {
   const result = await getPorVencerListPayload({
-    admin: args.admin,
     consolidado: false,
     sucursalCookie: String(args.sucursalId),
     sucursalFiltroNum: NaN,

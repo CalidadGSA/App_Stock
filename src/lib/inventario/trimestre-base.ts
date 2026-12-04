@@ -1,4 +1,4 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query, queryOne } from '@/lib/db/app-db';
 import { esDiferenciaDeControlAuditoria } from '@/lib/inventario/diferencias-resumen-carga';
 import {
   calcularProgresoPsicotropicos,
@@ -54,23 +54,6 @@ export interface ProgresoTrimestreSucursal {
   por_macro?: ProgresoTrimestreMacro[];
 }
 
-const COLUMN_VARIANTS = [
-  {
-    id: 'idsucursal',
-    ini: 'fechainicio',
-    fin: 'fechafin',
-    veces: 'vecesinventariado',
-    trim: 'trimestre',
-  },
-  {
-    id: 'idSucursal',
-    ini: 'fechaInicio',
-    fin: 'fechaFin',
-    veces: 'vecesInventariado',
-    trim: 'trimestre',
-  },
-] as const;
-
 const MACROS_TRIMESTRE = ['FARMA', 'BIENESTAR', 'PSICOTROPICOS'] as const;
 /** Columna real en PostgreSQL (schema.sql). */
 const CAMPO_MACRO_BASE_PRODUCTOS = 'categoriamacro';
@@ -97,19 +80,34 @@ export function trimestrePadronCompleto(
 }
 
 async function obtenerProgresoPorMacroTrimestre(
-  admin: SupabaseClient,
-  v: (typeof COLUMN_VARIANTS)[number],
   sucId: number,
   trimestreDb: string
 ): Promise<ProgresoTrimestreMacro[]> {
-  const macroField = CAMPO_MACRO_BASE_PRODUCTOS;
   const porMacro: ProgresoTrimestreMacro[] = [];
-  const vueltasPsicos = await leerVueltasPsicosSucursal(admin, sucId);
+  const vueltasPsicos = await leerVueltasPsicosSucursal(sucId);
+
+  // Totales de FARMA/BIENESTAR en una sola pasada (antes: dos counts por macro).
+  const conteos = new Map<string, { total: number; inventariados: number }>();
+  try {
+    const rows = await query<{ macro: string; total: number; inventariados: number }>(
+      `select upper(${CAMPO_MACRO_BASE_PRODUCTOS}) as macro,
+              count(*) as total,
+              count(*) filter (where vecesinventariado > 0) as inventariados
+         from base_productos
+        where idsucursal = $1 and trimestre = $2
+          and ${CAMPO_MACRO_BASE_PRODUCTOS} ilike any(array['FARMA', 'BIENESTAR'])
+        group by 1`,
+      [sucId, trimestreDb]
+    );
+    for (const r of rows) conteos.set(r.macro, { total: Number(r.total), inventariados: Number(r.inventariados) });
+  } catch (e) {
+    console.error('obtenerProgresoPorMacroTrimestre:', e instanceof Error ? e.message : e);
+  }
 
   for (const macro of MACROS_TRIMESTRE) {
     if (macro === 'PSICOTROPICOS') {
       const { cantidadProductos, sumaVecesInventariado } =
-        await sumarVecesInventariadoPsicotropicos(admin, sucId, trimestreDb, v);
+        await sumarVecesInventariadoPsicotropicos(sucId, trimestreDb);
       const psico = calcularProgresoPsicotropicos(
         cantidadProductos,
         sumaVecesInventariado,
@@ -125,27 +123,9 @@ async function obtenerProgresoPorMacroTrimestre(
       continue;
     }
 
-    const { count: total, error: errTotal } = await admin
-      .from('base_productos')
-      .select('*', { count: 'exact', head: true })
-      .eq(v.id, sucId)
-      .eq(v.trim, trimestreDb)
-      .ilike(macroField, macro);
-
-    if (errTotal) continue;
-
-    const { count: inventariados, error: errInv } = await admin
-      .from('base_productos')
-      .select('*', { count: 'exact', head: true })
-      .eq(v.id, sucId)
-      .eq(v.trim, trimestreDb)
-      .ilike(macroField, macro)
-      .gt(v.veces, 0);
-
-    if (errInv) continue;
-
-    const t = total ?? 0;
-    const inv = inventariados ?? 0;
+    const c = conteos.get(macro) ?? { total: 0, inventariados: 0 };
+    const t = c.total;
+    const inv = c.inventariados;
     porMacro.push({
       macro,
       total: t,
@@ -163,7 +143,6 @@ async function obtenerProgresoPorMacroTrimestre(
  * (fechainicio <= hoy <= fechafin).
  */
 export async function obtenerProgresoTrimestreSucursal(
-  admin: SupabaseClient,
   sucId: number,
   hoyStrArgentina: string
 ): Promise<ProgresoTrimestreSucursal> {
@@ -177,11 +156,11 @@ export async function obtenerProgresoTrimestreSucursal(
     porcentaje: 0,
   };
 
-  if (await esSucursalDrogueria(admin, sucId)) {
-    const tr = await obtenerTrimestreVigenteDrogueria(admin, hoyStrArgentina);
+  if (await esSucursalDrogueria(sucId)) {
+    const tr = await obtenerTrimestreVigenteDrogueria(hoyStrArgentina);
     if (!tr) return vacio;
-    const vueltasPsicos = await leerVueltasPsicosSucursal(admin, sucId);
-    const por_macro = await obtenerProgresoPorMacroDrogueria(admin, tr.trimestre, vueltasPsicos);
+    const vueltasPsicos = await leerVueltasPsicosSucursal(sucId);
+    const por_macro = await obtenerProgresoPorMacroDrogueria(tr.trimestre, vueltasPsicos);
     const { total, inventariados, pendientes, porcentaje } =
       totalesDesdeProgresoPorMacro(por_macro);
     return {
@@ -196,48 +175,42 @@ export async function obtenerProgresoTrimestreSucursal(
     };
   }
 
-  for (const v of COLUMN_VARIANTS) {
-    const { data: muestra, error: errMuestra } = await admin
-      .from('base_productos')
-      .select(`${v.trim}, ${v.ini}, ${v.fin}`)
-      .eq(v.id, sucId)
-      .lte(v.ini, hoyStrArgentina)
-      .gte(v.fin, hoyStrArgentina)
-      .limit(1);
-
-    if (errMuestra) continue;
-
-    const row = muestra?.[0] as Record<string, string | undefined> | undefined;
-    const trimestreDb = String(row?.[v.trim] ?? '').trim();
-    const fechaInicio = String(row?.[v.ini] ?? '').trim();
-    const fechaFin = String(row?.[v.fin] ?? '').trim();
-    if (!trimestreDb) return vacio;
-
-    const por_macro = await obtenerProgresoPorMacroTrimestre(admin, v, sucId, trimestreDb);
-
-    const { total, inventariados, pendientes, porcentaje } =
-      totalesDesdeProgresoPorMacro(por_macro);
-
-    return {
-      trimestre: trimestreDb,
-      fecha_inicio: fechaInicio,
-      fecha_fin: fechaFin,
-      total,
-      inventariados,
-      pendientes,
-      porcentaje,
-      por_macro,
-    };
+  let row: { trimestre: string; fechainicio: string; fechafin: string } | null;
+  try {
+    row = await queryOne(
+      `select trimestre, fechainicio, fechafin
+         from base_productos
+        where idsucursal = $1 and fechainicio <= $2 and fechafin >= $2
+        limit 1`,
+      [sucId, hoyStrArgentina]
+    );
+  } catch (e) {
+    console.error('obtenerProgresoTrimestreSucursal:', e instanceof Error ? e.message : e);
+    return vacio;
   }
 
-  return vacio;
+  const trimestreDb = String(row?.trimestre ?? '').trim();
+  if (!trimestreDb) return vacio;
+
+  const por_macro = await obtenerProgresoPorMacroTrimestre(sucId, trimestreDb);
+  const { total, inventariados, pendientes, porcentaje } = totalesDesdeProgresoPorMacro(por_macro);
+
+  return {
+    trimestre: trimestreDb,
+    fecha_inicio: String(row?.fechainicio ?? '').trim(),
+    fecha_fin: String(row?.fechafin ?? '').trim(),
+    total,
+    inventariados,
+    pendientes,
+    porcentaje,
+    por_macro,
+  };
 }
 
 /**
  * Progreso vs base_productos para una etiqueta de trimestre concreta (histórico o vigente).
  */
 export async function obtenerProgresoPorTrimestreLabel(
-  admin: SupabaseClient,
   sucId: number,
   trimestreDb: string,
   fechaInicio: string,
@@ -255,100 +228,75 @@ export async function obtenerProgresoPorTrimestreLabel(
 
   if (!trimestreDb.trim()) return vacio;
 
-  for (const v of COLUMN_VARIANTS) {
-    const por_macro = await obtenerProgresoPorMacroTrimestre(admin, v, sucId, trimestreDb);
+  const por_macro = await obtenerProgresoPorMacroTrimestre(sucId, trimestreDb);
+  const { total, inventariados, pendientes, porcentaje } = totalesDesdeProgresoPorMacro(por_macro);
 
-    const { total, inventariados, pendientes, porcentaje } =
-      totalesDesdeProgresoPorMacro(por_macro);
-
-    return {
-      trimestre: trimestreDb,
-      fecha_inicio: fechaInicio,
-      fecha_fin: fechaFin,
-      total,
-      inventariados,
-      pendientes,
-      porcentaje,
-      por_macro,
-    };
-  }
-
-  return vacio;
+  return {
+    trimestre: trimestreDb,
+    fecha_inicio: fechaInicio,
+    fecha_fin: fechaFin,
+    total,
+    inventariados,
+    pendientes,
+    porcentaje,
+    por_macro,
+  };
 }
-
-const DIFERENCIA_INVENTARIO_CHUNK = 1000;
 
 type OrigenInventarioTrimestre = 'cadena' | 'auditoria';
 
 /** Tipos de control que cuentan como auditoría (alineado con esDiferenciaDeControlAuditoria). */
-const TIPOS_AUDITORIA_PG = '(auditoria,ocasional_auditoria,auditoria_integral,auditoria_sorpresa)';
+const TIPOS_AUDITORIA = ['auditoria', 'ocasional_auditoria', 'auditoria_integral', 'auditoria_sorpresa'];
 
 /** Productos distintos en controles cerrados del trimestre, filtrados por origen. */
 async function idsProductosInventarioTrimestrePorOrigen(
-  admin: SupabaseClient,
   fechaInicio: string,
   fechaFin: string,
   opts: { origen: OrigenInventarioTrimestre; soloConDiferencia: boolean; sucId?: number }
 ): Promise<Set<string>> {
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(fechaInicio, fechaFin);
   const ids = new Set<string>();
-  let offset = 0;
   // Las diferencias de productos baratos no cuentan en los informes; lo inventariado sí.
   const excluidos = opts.soloConDiferencia
     ? await productosExcluidosDeMetricasDiferencias()
     : new Set<string>();
 
-  while (true) {
-    let q = admin
-      .from('controles_inventario_detalle')
-      .select(
-        'producto_id_sistema, controles_inventario!inner(sucursal_id, estado, fecha_fin, origen, tipo)'
-      )
-      .eq('controles_inventario.estado', 'cerrado')
-      .gte('controles_inventario.fecha_fin', desdeIso)
-      .lte('controles_inventario.fecha_fin', hastaIso)
-      .order('id', { ascending: true })
-      .range(offset, offset + DIFERENCIA_INVENTARIO_CHUNK - 1);
+  const params: unknown[] = [desdeIso, hastaIso];
+  const filtros: string[] = [];
+  if (opts.soloConDiferencia) {
+    // Sin las diferencias marcadas como no imputables a la sucursal (migración 044).
+    filtros.push('d.con_diferencias = 1', 'd.excluida_metricas = false');
+  }
+  if (opts.sucId != null) {
+    params.push(opts.sucId);
+    filtros.push(`c.sucursal_id = $${params.length}`);
+  }
+  if (opts.origen === 'auditoria') {
+    params.push(TIPOS_AUDITORIA);
+    filtros.push(`(c.origen = 'Auditoria' or c.tipo = any($${params.length}::text[]))`);
+  }
 
-    if (opts.soloConDiferencia) {
-      // Sin las diferencias marcadas como no imputables a la sucursal (migración 044).
-      q = q.eq('con_diferencias', 1).eq('excluida_metricas', false);
-    }
-    if (opts.sucId != null) {
-      q = q.eq('controles_inventario.sucursal_id', opts.sucId);
-    }
-    // Filtrar en Postgres evita escanear todo el detalle del trimestre (~70s → pocos segundos).
-    if (opts.origen === 'auditoria') {
-      q = q.or(`origen.eq.Auditoria,tipo.in.${TIPOS_AUDITORIA_PG}`, {
-        foreignTable: 'controles_inventario',
-      });
-    }
+  let rows: Array<{ producto_id_sistema: string; origen: string | null; tipo: string | null }>;
+  try {
+    rows = await query(
+      `select distinct d.producto_id_sistema, c.origen, c.tipo
+         from controles_inventario_detalle d
+         join controles_inventario c on c.id = d.control_id
+        where c.estado = 'cerrado' and c.fecha_fin >= $1 and c.fecha_fin <= $2
+          ${filtros.map((f) => `and ${f}`).join(' ')}`,
+      params
+    );
+  } catch (e) {
+    console.error('idsProductosInventarioTrimestrePorOrigen:', e instanceof Error ? e.message : e);
+    return ids;
+  }
 
-    const { data, error } = await q;
-    if (error) {
-      console.error('idsProductosInventarioTrimestrePorOrigen:', error.message);
-      break;
-    }
-
-    const batch = data ?? [];
-    for (const row of batch) {
-      const raw = row as {
-        producto_id_sistema?: string;
-        controles_inventario?: { origen?: string | null; tipo?: string | null } | Array<{
-          origen?: string | null;
-          tipo?: string | null;
-        }>;
-      };
-      const controlRaw = raw.controles_inventario;
-      const control = Array.isArray(controlRaw) ? controlRaw[0] : controlRaw;
-      const esAud = esDiferenciaDeControlAuditoria(control);
-      if (opts.origen === 'cadena' && esAud) continue;
-      if (opts.origen === 'auditoria' && !esAud) continue;
-      const pid = String(raw.producto_id_sistema ?? '').trim();
-      if (pid && !excluidoDeMetricasDiferencias(excluidos, pid)) ids.add(pid);
-    }
-    if (batch.length < DIFERENCIA_INVENTARIO_CHUNK) break;
-    offset += DIFERENCIA_INVENTARIO_CHUNK;
+  for (const row of rows) {
+    const esAud = esDiferenciaDeControlAuditoria(row);
+    if (opts.origen === 'cadena' && esAud) continue;
+    if (opts.origen === 'auditoria' && !esAud) continue;
+    const pid = String(row.producto_id_sistema ?? '').trim();
+    if (pid && !excluidoDeMetricasDiferencias(excluidos, pid)) ids.add(pid);
   }
 
   return ids;
@@ -356,12 +304,11 @@ async function idsProductosInventarioTrimestrePorOrigen(
 
 /** Productos distintos con diferencia de controles de sucursal (excluye auditoría). */
 async function idsProductosConDiferenciaInventarioTrimestre(
-  admin: SupabaseClient,
   fechaInicio: string,
   fechaFin: string,
   sucId?: number
 ): Promise<Set<string>> {
-  return idsProductosInventarioTrimestrePorOrigen(admin, fechaInicio, fechaFin, {
+  return idsProductosInventarioTrimestrePorOrigen(fechaInicio, fechaFin, {
     origen: 'cadena',
     soloConDiferencia: true,
     sucId,
@@ -370,13 +317,11 @@ async function idsProductosConDiferenciaInventarioTrimestre(
 
 /** Productos distintos con diferencia en controles cerrados dentro del período. */
 export async function contarProductosConDiferenciaInventarioTrimestre(
-  admin: SupabaseClient,
   sucId: number,
   fechaInicio: string,
   fechaFin: string
 ): Promise<number> {
   const ids = await idsProductosConDiferenciaInventarioTrimestre(
-    admin,
     fechaInicio,
     fechaFin,
     sucId
@@ -386,21 +331,19 @@ export async function contarProductosConDiferenciaInventarioTrimestre(
 
 /** Productos distintos con diferencia en el período (todas las sucursales, sin duplicar entre sucursales). */
 export async function contarProductosConDiferenciaInventarioTrimestreGlobal(
-  admin: SupabaseClient,
   fechaInicio: string,
   fechaFin: string
 ): Promise<number> {
-  const ids = await idsProductosConDiferenciaInventarioTrimestre(admin, fechaInicio, fechaFin);
+  const ids = await idsProductosConDiferenciaInventarioTrimestre(fechaInicio, fechaFin);
   return ids.size;
 }
 
 /** Productos distintos inventariados en controles de auditoría (cerrados en el período). */
 export async function contarProductosInventariadosAuditoriaTrimestreGlobal(
-  admin: SupabaseClient,
   fechaInicio: string,
   fechaFin: string
 ): Promise<number> {
-  const ids = await idsProductosInventarioTrimestrePorOrigen(admin, fechaInicio, fechaFin, {
+  const ids = await idsProductosInventarioTrimestrePorOrigen(fechaInicio, fechaFin, {
     origen: 'auditoria',
     soloConDiferencia: false,
   });
@@ -409,11 +352,10 @@ export async function contarProductosInventariadosAuditoriaTrimestreGlobal(
 
 /** Productos distintos con diferencia en controles de auditoría (cerrados en el período). */
 export async function contarProductosConDiferenciaAuditoriaTrimestreGlobal(
-  admin: SupabaseClient,
   fechaInicio: string,
   fechaFin: string
 ): Promise<number> {
-  const ids = await idsProductosInventarioTrimestrePorOrigen(admin, fechaInicio, fechaFin, {
+  const ids = await idsProductosInventarioTrimestrePorOrigen(fechaInicio, fechaFin, {
     origen: 'auditoria',
     soloConDiferencia: true,
   });
@@ -422,32 +364,26 @@ export async function contarProductosConDiferenciaAuditoriaTrimestreGlobal(
 
 /** Productos distintos cargados en controles de vencimiento (fecha_registro en el período). */
 export async function contarProductosCargadosVencimientosTrimestre(
-  admin: SupabaseClient,
   sucId: number,
   fechaInicio: string,
   fechaFin: string
 ): Promise<number> {
   const { desdeIso, hastaIso } = rangoIsoRegistroTrimestre(fechaInicio, fechaFin);
 
-  const { data, error } = await admin
-    .from('controles_vencimientos_detalle')
-    .select('producto_id_sistema, controles_vencimientos!inner(sucursal_id)')
-    .eq('controles_vencimientos.sucursal_id', sucId)
-    .gte('fecha_registro', desdeIso)
-    .lte('fecha_registro', hastaIso)
-    .eq('eliminado', 0);
-
-  if (error) return 0;
-
-  const ids = new Set<string>();
-  for (const row of data ?? []) {
-    const pid = String((row as { producto_id_sistema?: string }).producto_id_sistema ?? '').trim();
-    if (pid) ids.add(pid);
+  try {
+    const fila = await queryOne<{ n: number }>(
+      `select count(distinct nullif(trim(d.producto_id_sistema), '')) as n
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where c.sucursal_id = $1 and d.fecha_registro >= $2 and d.fecha_registro <= $3
+          and d.eliminado = 0`,
+      [sucId, desdeIso, hastaIso]
+    );
+    return Number(fila?.n ?? 0);
+  } catch {
+    return 0;
   }
-  return ids.size;
 }
-
-const DETALLE_VENCIDO_CHUNK = 1000;
 
 type DetalleVencidoPendienteRow = {
   id: string;
@@ -479,41 +415,23 @@ function saldoPendienteVencido(row: DetalleVencidoPendienteRow): number {
 }
 
 async function listarDetallesVencidosExpirados(
-  admin: SupabaseClient,
   hoyYmd: string,
   sucId?: number
 ): Promise<DetalleVencidoPendienteRow[]> {
-  const acumulado: DetalleVencidoPendienteRow[] = [];
-  let offset = 0;
-
-  while (true) {
-    let q = admin
-      .from('controles_vencimientos_detalle')
-      .select(
-        'id, producto_id_sistema, fecha_vencimiento, cantidad, vendido, controles_vencimientos!inner(sucursal_id)'
-      )
-      .lt('fecha_vencimiento', hoyYmd)
-      .eq('eliminado', 0)
-      .order('fecha_vencimiento', { ascending: false })
-      .range(offset, offset + DETALLE_VENCIDO_CHUNK - 1);
-
-    if (sucId != null) {
-      q = q.eq('controles_vencimientos.sucursal_id', sucId);
-    }
-
-    const { data, error } = await q;
-    if (error) {
-      console.error('listarDetallesVencidosExpirados:', error.message);
-      break;
-    }
-
-    const batch = (data ?? []) as DetalleVencidoPendienteRow[];
-    acumulado.push(...batch);
-    if (batch.length < DETALLE_VENCIDO_CHUNK) break;
-    offset += DETALLE_VENCIDO_CHUNK;
+  try {
+    return await query<DetalleVencidoPendienteRow>(
+      `select d.id, d.producto_id_sistema, d.fecha_vencimiento, d.cantidad, d.vendido
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where d.fecha_vencimiento < $1 and d.eliminado = 0
+          ${sucId != null ? 'and c.sucursal_id = $2' : ''}
+        order by d.fecha_vencimiento desc`,
+      sucId != null ? [hoyYmd, sucId] : [hoyYmd]
+    );
+  } catch (e) {
+    console.error('listarDetallesVencidosExpirados:', e instanceof Error ? e.message : e);
+    return [];
   }
-
-  return acumulado;
 }
 
 export interface MetricasVencidosStock {
@@ -524,7 +442,6 @@ export interface MetricasVencidosStock {
 }
 
 async function acumularMetricasVencidosDesdeFilas(
-  admin: SupabaseClient,
   rows: DetalleVencidoPendienteRow[],
   hoyYmd: string
 ): Promise<MetricasVencidosStock> {
@@ -540,7 +457,7 @@ async function acumularMetricasVencidosDesdeFilas(
     if (saldoPendienteVencido(row) > 0) conSaldo.add(pid);
   }
 
-  const ventasMap = await sumarCantidadVendidaPorDetalle(admin, idsVencidos);
+  const ventasMap = await sumarCantidadVendidaPorDetalle(idsVencidos);
   let unidades = 0;
   for (const q of ventasMap.values()) {
     if (Number.isFinite(q) && q > 0) unidades += q;
@@ -553,20 +470,18 @@ async function acumularMetricasVencidosDesdeFilas(
 }
 
 export async function obtenerMetricasVencidosStock(
-  admin: SupabaseClient,
   sucId: number,
   hoyYmd: string
 ): Promise<MetricasVencidosStock> {
-  const rows = await listarDetallesVencidosExpirados(admin, hoyYmd, sucId);
-  return acumularMetricasVencidosDesdeFilas(admin, rows, hoyYmd);
+  const rows = await listarDetallesVencidosExpirados(hoyYmd, sucId);
+  return acumularMetricasVencidosDesdeFilas(rows, hoyYmd);
 }
 
 export async function obtenerMetricasVencidosStockGlobal(
-  admin: SupabaseClient,
   hoyYmd: string
 ): Promise<MetricasVencidosStock> {
-  const rows = await listarDetallesVencidosExpirados(admin, hoyYmd);
-  return acumularMetricasVencidosDesdeFilas(admin, rows, hoyYmd);
+  const rows = await listarDetallesVencidosExpirados(hoyYmd);
+  return acumularMetricasVencidosDesdeFilas(rows, hoyYmd);
 }
 
 /**
@@ -574,53 +489,48 @@ export async function obtenerMetricasVencidosStockGlobal(
  * saldo &gt; 0 y no vendido del todo (ventas parciales con cantidad restante cuentan).
  */
 export async function contarProductosVencidosEnTrimestre(
-  admin: SupabaseClient,
   sucId: number,
   _fechaInicio: string,
   _fechaFin: string,
   hoyYmd: string
 ): Promise<number> {
-  return contarProductosVencidosPendientes(admin, sucId, hoyYmd);
+  return contarProductosVencidosPendientes(sucId, hoyYmd);
 }
 
 export async function contarProductosVencidosPendientes(
-  admin: SupabaseClient,
   sucId: number,
   hoyYmd: string
 ): Promise<number> {
-  const m = await obtenerMetricasVencidosStock(admin, sucId, hoyYmd);
+  const m = await obtenerMetricasVencidosStock(sucId, hoyYmd);
   return m.productos_con_saldo;
 }
 
 /** Productos distintos con stock vencido pendiente (todas las sucursales). */
 export async function contarProductosVencidosEnTrimestreGlobal(
-  admin: SupabaseClient,
   _fechaInicio: string,
   _fechaFin: string,
   hoyYmd: string
 ): Promise<number> {
-  const m = await obtenerMetricasVencidosStockGlobal(admin, hoyYmd);
+  const m = await obtenerMetricasVencidosStockGlobal(hoyYmd);
   return m.productos_con_saldo;
 }
 
 export async function contarUnidadesVencidosVendidosEnTrimestre(
-  admin: SupabaseClient,
   sucId: number,
   _fechaInicio: string,
   _fechaFin: string,
   hoyYmd: string
 ): Promise<number> {
-  const m = await obtenerMetricasVencidosStock(admin, sucId, hoyYmd);
+  const m = await obtenerMetricasVencidosStock(sucId, hoyYmd);
   return m.unidades_vendidas;
 }
 
 export async function contarUnidadesVencidosVendidosEnTrimestreGlobal(
-  admin: SupabaseClient,
   _fechaInicio: string,
   _fechaFin: string,
   hoyYmd: string
 ): Promise<number> {
-  const m = await obtenerMetricasVencidosStockGlobal(admin, hoyYmd);
+  const m = await obtenerMetricasVencidosStockGlobal(hoyYmd);
   return m.unidades_vendidas;
 }
 
@@ -640,7 +550,6 @@ export function sumarCantidadDetalle(
  * fecha_vencimiento (calendario, comparado con fecha de hoy).
  */
 export async function contarVentanasPorVencerEnTrimestre(
-  admin: SupabaseClient,
   sucId: number,
   hoyVen: string,
   fechaFinTrimestre: string
@@ -653,21 +562,19 @@ export async function contarVentanasPorVencerEnTrimestre(
   };
   if (!fechaFinTrimestre || fechaFinTrimestre < hoyVen) return vacio;
 
-  const { data, error } = await admin
-    .from('controles_vencimientos_detalle')
-    .select('cantidad, fecha_vencimiento, controles_vencimientos!inner(sucursal_id)')
-    .eq('controles_vencimientos.sucursal_id', sucId)
-    .gte('fecha_vencimiento', hoyVen)
-    .lte('fecha_vencimiento', fechaFinTrimestre)
-    .eq('devuelto', 0)
-    .eq('eliminado', 0);
-
-  if (error) return vacio;
-
-  const rows = data as Array<{
-    cantidad?: number | null;
-    fecha_vencimiento?: string;
-  }>;
+  let rows: Array<{ cantidad?: number | null; fecha_vencimiento?: string }>;
+  try {
+    rows = await query(
+      `select d.cantidad, d.fecha_vencimiento
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where c.sucursal_id = $1 and d.fecha_vencimiento >= $2 and d.fecha_vencimiento <= $3
+          and d.devuelto = 0 and d.eliminado = 0`,
+      [sucId, hoyVen, fechaFinTrimestre]
+    );
+  } catch {
+    return vacio;
+  }
 
   const limPrimer30 = menorYmd(fechaFinTrimestre, ymdAddDays(hoyVen, 30));
   const lim60 = menorYmd(fechaFinTrimestre, ymdAddDays(hoyVen, 60));
@@ -694,12 +601,11 @@ export async function contarVentanasPorVencerEnTrimestre(
 
 /** Unidades por vencer desde hoy hasta el fin del trimestre vigente (suma bandas + resto). */
 export async function contarPorVencerEnTrimestre(
-  admin: SupabaseClient,
   sucId: number,
   hoyVen: string,
   fechaFinTrimestre: string
 ): Promise<number> {
-  const r = await contarVentanasPorVencerEnTrimestre(admin, sucId, hoyVen, fechaFinTrimestre);
+  const r = await contarVentanasPorVencerEnTrimestre(sucId, hoyVen, fechaFinTrimestre);
   return r.total_trimestre;
 }
 
@@ -708,23 +614,23 @@ export async function contarPorVencerEnTrimestre(
  * fecha_vencimiento, sin vendidos ni devueltos).
  */
 export async function contarUnidadesVencidosStock(
-  admin: SupabaseClient,
   sucId: number,
   hoyVen: string,
   diasAtras: number = VENCIDOS_VENTANA_DIAS_ATRAS
 ): Promise<number> {
   const desde = ymdAddDays(hoyVen, -Math.max(0, diasAtras));
 
-  const { data, error } = await admin
-    .from('controles_vencimientos_detalle')
-    .select('cantidad, controles_vencimientos!inner(sucursal_id)')
-    .eq('controles_vencimientos.sucursal_id', sucId)
-    .gte('fecha_vencimiento', desde)
-    .lt('fecha_vencimiento', hoyVen)
-    .eq('vendido', 0)
-    .eq('devuelto', 0)
-    .eq('eliminado', 0);
-
-  if (error) return 0;
-  return sumarCantidadDetalle(data as Array<{ cantidad?: number | null }>);
+  try {
+    const fila = await queryOne<{ total: number }>(
+      `select coalesce(sum(d.cantidad), 0) as total
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where c.sucursal_id = $1 and d.fecha_vencimiento >= $2 and d.fecha_vencimiento < $3
+          and d.vendido = 0 and d.devuelto = 0 and d.eliminado = 0`,
+      [sucId, desde, hoyVen]
+    );
+    return Math.max(0, Math.round(Number(fila?.total ?? 0)));
+  } catch {
+    return 0;
+  }
 }

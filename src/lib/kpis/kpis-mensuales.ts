@@ -20,7 +20,7 @@
  *  - Facturación: FV/TF/TK − NC vinculadas a esas ventas.
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query, upsertRows } from '@/lib/db/app-db';
 import {
   etiquetaTipoControlInventario,
   inferirTipoControlInventario,
@@ -169,7 +169,6 @@ function pct(numerador: number, denominador: number): number | null {
   return Math.round((numerador / denominador) * 10000) / 100;
 }
 
-const DETALLE_CHUNK = 1000;
 
 type ControlMes = {
   id: string;
@@ -182,25 +181,23 @@ type ControlMes = {
 
 /** Controles cerrados de la sucursal cuya fecha de cierre cae en el mes (consulta chica, con índice). */
 async function controlesCerradosDelMes(
-  admin: SupabaseClient,
   sucursalId: number,
   year: number,
   month: number
 ): Promise<ControlMes[]> {
   const { fecha_inicio, fecha_fin } = rangoMesCalendarioYm(year, month);
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(fecha_inicio, fecha_fin);
-  const { data, error } = await admin
-    .from('controles_inventario')
-    .select('id, tipo, origen, valorizado_at, dif_negativa_costo, dif_positiva_costo')
-    .eq('sucursal_id', sucursalId)
-    .eq('estado', 'cerrado')
-    .gte('fecha_fin', desdeIso)
-    .lte('fecha_fin', hastaIso);
-  if (error) {
-    console.error('kpis controlesCerradosDelMes:', error.message);
+  try {
+    return await query<ControlMes>(
+      `select id, tipo, origen, valorizado_at, dif_negativa_costo, dif_positiva_costo
+         from controles_inventario
+        where sucursal_id = $1 and estado = 'cerrado' and fecha_fin >= $2 and fecha_fin <= $3`,
+      [sucursalId, desdeIso, hastaIso]
+    );
+  } catch (e) {
+    console.error('kpis controlesCerradosDelMes:', e instanceof Error ? e.message : e);
     return [];
   }
-  return (data ?? []) as ControlMes[];
 }
 
 /**
@@ -214,7 +211,6 @@ async function controlesCerradosDelMes(
  * el join `controles_inventario!inner(...)` sobre el detalle completo se pasaba del statement_timeout.
  */
 async function cargarDiferencias(
-  admin: SupabaseClient,
   sucursalId: number,
   year: number,
   month: number
@@ -225,7 +221,7 @@ async function cargarDiferencias(
   const vivo = new Map<string, { lineas: number; positivo: number; negativo: number }>();
 
   const [controles, excluidos] = await Promise.all([
-    controlesCerradosDelMes(admin, sucursalId, year, month),
+    controlesCerradosDelMes(sucursalId, year, month),
     productosExcluidosDeMetricasDiferencias(),
   ]);
   if (controles.length === 0) {
@@ -253,40 +249,29 @@ async function cargarDiferencias(
     stock_real_unidades: number | string | null;
   };
 
-  // Lotes de controles (los uuid van en la URL de PostgREST) y páginas de detalle dentro de cada lote.
-  const CONTROLES_LOTE = 100;
-  const lotes: Array<{ ids: string[]; offset: number }> = [];
-  for (let i = 0; i < ids.length; i += CONTROLES_LOTE) {
-    lotes.push({ ids: ids.slice(i, i + CONTROLES_LOTE), offset: 0 });
+  let batch: Fila[] = [];
+  try {
+    batch = await query<Fila>(
+      `select control_id, producto_id_sistema, stock_sist_cajas, stock_sist_unidades,
+              stock_real_cajas, stock_real_unidades
+         from controles_inventario_detalle
+        where control_id = any($1::uuid[]) and con_diferencias = 1
+          -- Diferencias marcadas como no imputables a la sucursal (ver migración 044).
+          and excluida_metricas = false
+        order by id`,
+      [ids]
+    );
+  } catch (e) {
+    console.error('kpis cargarDiferencias:', e instanceof Error ? e.message : e);
   }
 
-  while (lotes.length > 0) {
-    const lote = lotes[0]!;
-    const { data, error } = await admin
-      .from('controles_inventario_detalle')
-      .select(
-        'control_id, producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades'
-      )
-      .in('control_id', lote.ids)
-      .eq('con_diferencias', 1)
-      // Diferencias marcadas como no imputables a la sucursal (ver migración 044).
-      .eq('excluida_metricas', false)
-      .order('id', { ascending: true })
-      .range(lote.offset, lote.offset + DETALLE_CHUNK - 1);
-    if (error) {
-      console.error('kpis cargarDiferencias:', error.message);
-      break;
-    }
-    const batch = (data ?? []) as Fila[];
-    if (batch.length < DETALLE_CHUNK) lotes.shift();
-    else lote.offset += DETALLE_CHUNK;
-    if (batch.length === 0) continue;
+  if (batch.length > 0) {
 
     const productoIds = batch
       .map((r) => String(r.producto_id_sistema ?? '').trim())
       .filter(Boolean);
     const [costos, unidadesPorCaja] = await Promise.all([
-      costosMedicamentosPorCodplex(admin, productoIds),
+      costosMedicamentosPorCodplex(productoIds),
       getUnidadesPorCajaOnze(productoIds),
     ]);
 
@@ -370,11 +355,10 @@ function tablaSnapshotAusente(msg: string | undefined): boolean {
  * `null` = no se pudo leer la tabla; mapa vacío = no hay filas para ese mes.
  */
 export async function leerSnapshotsStockValorizadoMensual(
-  admin: SupabaseClient,
   ym: string,
   sucursalIds: number[]
 ): Promise<Map<number, StockValorizado> | null> {
-  const lote = await leerSnapshotsStockValorizadoMensualCompleto(admin, ym, sucursalIds);
+  const lote = await leerSnapshotsStockValorizadoMensualCompleto(ym, sucursalIds);
   if (!lote) return null;
   const out = new Map<number, StockValorizado>();
   for (const [id, snap] of lote) {
@@ -389,27 +373,27 @@ export async function leerSnapshotsStockValorizadoMensual(
 }
 
 async function leerSnapshotsStockValorizadoMensualCompleto(
-  admin: SupabaseClient,
   ym: string,
   sucursalIds: number[]
 ): Promise<Map<number, SnapshotRow> | null> {
   const out = new Map<number, SnapshotRow>();
   if (sucursalIds.length === 0) return out;
 
-  const { data, error } = await admin
-    .from('kpi_stock_valorizado_mensual')
-    .select('sucursal_id, ym, valor_costo, valor_ppp, cajas, productos, tomado_at')
-    .eq('ym', ym)
-    .in('sucursal_id', sucursalIds);
-
-  if (error) {
-    if (!tablaSnapshotAusente(error.message)) {
-      console.warn('kpi snapshot read lote:', error.message);
-    }
+  let data: SnapshotRow[];
+  try {
+    data = await query<SnapshotRow>(
+      `select sucursal_id, ym, valor_costo, valor_ppp, cajas, productos, tomado_at
+         from kpi_stock_valorizado_mensual
+        where ym = $1 and sucursal_id = any($2::int[])`,
+      [ym, sucursalIds]
+    );
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!tablaSnapshotAusente(msg)) console.warn('kpi snapshot read lote:', msg);
     return null;
   }
 
-  for (const raw of data ?? []) {
+  for (const raw of data) {
     const row = raw as SnapshotRow;
     const id = Number(row.sucursal_id);
     if (!Number.isFinite(id)) continue;
@@ -419,18 +403,16 @@ async function leerSnapshotsStockValorizadoMensualCompleto(
 }
 
 async function leerSnapshot(
-  admin: SupabaseClient,
   sucursalId: number,
   ym: string
 ): Promise<SnapshotRow | null> {
-  const lote = await leerSnapshotsStockValorizadoMensualCompleto(admin, ym, [sucursalId]);
+  const lote = await leerSnapshotsStockValorizadoMensualCompleto(ym, [sucursalId]);
   if (!lote) return null;
   return lote.get(sucursalId) ?? null;
 }
 
 /** Guarda/actualiza el snapshot del mes para las sucursales indicadas (ignora si la migración 028 no corrió). */
 export async function guardarSnapshotStockValorizado(
-  admin: SupabaseClient,
   ym: string,
   valores: Map<number, StockValorizado>
 ): Promise<{ guardados: number; error: string | null }> {
@@ -444,12 +426,12 @@ export async function guardarSnapshotStockValorizado(
     tomado_at: new Date().toISOString(),
   }));
   if (rows.length === 0) return { guardados: 0, error: null };
-  const { error } = await admin
-    .from('kpi_stock_valorizado_mensual')
-    .upsert(rows, { onConflict: 'sucursal_id,ym' });
-  if (error) {
-    if (!tablaSnapshotAusente(error.message)) console.warn('kpi snapshot upsert:', error.message);
-    return { guardados: 0, error: error.message };
+  try {
+    await upsertRows('kpi_stock_valorizado_mensual', rows, ['sucursal_id', 'ym']);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!tablaSnapshotAusente(msg)) console.warn('kpi snapshot upsert:', msg);
+    return { guardados: 0, error: msg };
   }
   return { guardados: rows.length, error: null };
 }
@@ -459,7 +441,6 @@ export async function guardarSnapshotStockValorizado(
  * día 1 se cierra el mes que terminó con el stock de ese momento).
  */
 export async function tomarSnapshotStockValorizadoDiario(
-  admin: SupabaseClient,
   sucursalIds: number[]
 ): Promise<{ ym: string; guardados: number; error: string | null }> {
   const ym = ymdAddDays(fechaHoyArgentinaYmd(), -1).slice(0, 7);
@@ -477,13 +458,12 @@ export async function tomarSnapshotStockValorizadoDiario(
     if (resDrog.ok) for (const id of idsDrogueria) valores.set(id, resDrog.data);
     else errores.push(`Quantio: ${resDrog.error}`);
   }
-  const out = await guardarSnapshotStockValorizado(admin, ym, valores);
+  const out = await guardarSnapshotStockValorizado(ym, valores);
   const error = [out.error, ...errores].filter(Boolean).join(' · ') || null;
   return { ym, guardados: out.guardados, error };
 }
 
 async function cargarStockValorizado(
-  admin: SupabaseClient,
   sucursalId: number,
   ym: string,
   esMesActual: boolean,
@@ -502,7 +482,7 @@ async function cargarStockValorizado(
   });
 
   if (!esMesActual) {
-    const snap = await leerSnapshot(admin, sucursalId, ym);
+    const snap = await leerSnapshot(sucursalId, ym);
     if (snap) {
       return {
         estado: 'ok',
@@ -530,7 +510,7 @@ async function cargarStockValorizado(
 
   if (esMesActual) {
     // Último valor visto del mes en curso: queda como snapshot cuando el mes cierre.
-    await guardarSnapshotStockValorizado(admin, ym, new Map([[sucursalId, v]]));
+    await guardarSnapshotStockValorizado(ym, new Map([[sucursalId, v]]));
   }
 
   return {
@@ -632,7 +612,6 @@ function agregarBajasQuantio(filas: BajaQuantioPorReferencia[]): BajasKpi {
 }
 
 export async function cargarKpisMensualesSucursal(
-  admin: SupabaseClient,
   params: { sucursalId: number; ym: string; esDrogueria: boolean }
 ): Promise<KpisMensualesSucursal | { error: string }> {
   const parsed = parseYm(params.ym);
@@ -647,9 +626,9 @@ export async function cargarKpisMensualesSucursal(
 
   const [diferencias, stock, bajasRes, factRes, avanceInventario, valorizacion] =
     await Promise.all([
-    cargarDiferencias(admin, params.sucursalId, year, month),
+    cargarDiferencias(params.sucursalId, year, month),
     // Droguería: su stock sale de Quantio (ver quantio-stock-valorizado).
-    cargarStockValorizado(admin, params.sucursalId, ym, esMesActual, params.esDrogueria),
+    cargarStockValorizado(params.sucursalId, ym, esMesActual, params.esDrogueria),
     // Droguería: sus bajas salen de Quantio (ver quantio-bajas-stock).
     params.esDrogueria
       ? queryBajasQuantio(fecha_inicio, hastaExclusivo).then((r) =>
@@ -659,7 +638,7 @@ export async function cargarKpisMensualesSucursal(
     params.esDrogueria
       ? Promise.resolve(null)
       : queryFacturacionMes(params.sucursalId, fecha_inicio, hastaExclusivo),
-    cargarAvanceInventario(admin, {
+    cargarAvanceInventario({
       sucursalId: params.sucursalId,
       year,
       month,
@@ -668,7 +647,7 @@ export async function cargarKpisMensualesSucursal(
     }),
     (async () => {
       const { desdeIso, hastaIso } = rangoFechasArgentinaIso(fecha_inicio, fecha_fin);
-      return sumarValorizacionPorSucursal(admin, desdeIso, hastaIso, [params.sucursalId]);
+      return sumarValorizacionPorSucursal(desdeIso, hastaIso, [params.sucursalId]);
     })(),
   ]);
 

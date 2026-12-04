@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, query, queryOne } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
@@ -24,26 +24,21 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'detalle_id y cantidad válidos requeridos' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
+  let r: { control_id: string; cantidad: number | null; eliminado: number | null; sucursal_id: number } | null;
+  try {
+    r = await queryOne(
+      `select d.id, d.control_id, d.cantidad, d.eliminado, c.sucursal_id
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where d.id = $1::uuid`,
+      [detalleId]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
+  if (!r) return NextResponse.json({ error: 'Registro no encontrado' }, { status: 404 });
 
-  const { data: row, error: rowError } = await admin
-    .from('controles_vencimientos_detalle')
-    .select(
-      'id, control_id, cantidad, eliminado, controles_vencimientos!inner(sucursal_id)'
-    )
-    .eq('id', detalleId)
-    .maybeSingle();
-
-  if (rowError) return NextResponse.json({ error: rowError.message }, { status: 500 });
-  if (!row) return NextResponse.json({ error: 'Registro no encontrado' }, { status: 404 });
-
-  const r = row as {
-    cantidad?: number;
-    eliminado?: number;
-    controles_vencimientos?: { sucursal_id?: number };
-  };
-  const sucRow = r.controles_vencimientos?.sucursal_id;
-  if (String(sucRow) !== String(sucursalCookie)) {
+  if (String(r.sucursal_id) !== String(sucursalCookie)) {
     return NextResponse.json({ error: 'Sin acceso' }, { status: 403 });
   }
   if (Number(r.eliminado ?? 0) === 1) {
@@ -62,30 +57,33 @@ export async function POST(request: NextRequest) {
   }
 
   const nuevo = actual - quitar;
-  const payload =
-    nuevo <= 0 ? { cantidad: 0, eliminado: 1 } : { cantidad: nuevo };
 
   // Bloqueo optimista sobre `cantidad` (misma protección que marcar vendido).
-  const { data: actualizados, error: upErr } = await admin
-    .from('controles_vencimientos_detalle')
-    .update(payload)
-    .eq('id', detalleId)
-    .eq('cantidad', actual)
-    .select('id');
-  if (upErr) return NextResponse.json({ error: upErr.message }, { status: 500 });
-  if (!actualizados || actualizados.length === 0) {
+  let actualizados: Array<{ id: string }>;
+  try {
+    actualizados = await query<{ id: string }>(
+      nuevo <= 0
+        ? `update controles_vencimientos_detalle set cantidad = 0, eliminado = 1
+            where id = $1::uuid and cantidad = $2 returning id`
+        : `update controles_vencimientos_detalle set cantidad = $3
+            where id = $1::uuid and cantidad = $2 returning id`,
+      nuevo <= 0 ? [detalleId, actual] : [detalleId, actual, nuevo]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
+  if (actualizados.length === 0) {
     return NextResponse.json(
       { error: 'La línea cambió mientras se procesaba (otro usuario la actualizó). Actualizá el listado.' },
       { status: 409 }
     );
   }
 
-  const controlId = String((row as { control_id?: string }).control_id ?? '');
+  const controlId = String(r.control_id ?? '');
   if (controlId) {
-    await admin
-      .from('controles_vencimientos')
-      .update({ updated_at: new Date().toISOString() })
-      .eq('id', controlId);
+    await execute('update controles_vencimientos set updated_at = now() where id = $1::uuid', [controlId]).catch(
+      (e: unknown) => console.error('controles_vencimientos updated_at:', e)
+    );
   }
 
   return NextResponse.json({

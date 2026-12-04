@@ -10,7 +10,7 @@
  * Opciones: `--trimestre Q42026` (por defecto Q42026).
  */
 
-import { createClient } from '@supabase/supabase-js';
+import { getAppPool } from '@/lib/db/app-db';
 import { getPadronPool } from '@/lib/padron-final-db';
 import {
   ejecutarReclasificacion,
@@ -23,14 +23,9 @@ function argumento(nombre: string): string | null {
 }
 
 async function main(): Promise<void> {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) throw new Error('Faltan NEXT_PUBLIC_SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY.');
-  const admin = createClient(url, key, { auth: { persistSession: false } });
-
   const archivoRestaurar = argumento('--restaurar');
   if (archivoRestaurar) {
-    await restaurarReclasificacion(admin, archivoRestaurar, (l) => console.log(l));
+    await restaurarReclasificacion(archivoRestaurar, (l) => console.log(l));
     return;
   }
 
@@ -38,7 +33,7 @@ async function main(): Promise<void> {
   const aplicar = process.argv.includes('--aplicar');
   console.log(`${aplicar ? 'APLICANDO' : 'SIMULACIÓN (sin --aplicar no se escribe nada)'} — ${trimestre}\n`);
 
-  const r = await ejecutarReclasificacion(admin, {
+  const r = await ejecutarReclasificacion({
     trimestre,
     aplicar,
     onPaso: aplicar ? (m) => console.log(`  ${m}`) : undefined,
@@ -86,4 +81,6 @@ main()
     console.error(e instanceof Error ? e.message : e);
     process.exitCode = 1;
   })
-  .finally(() => getPadronPool().end().catch(() => undefined));
+  .finally(() =>
+    Promise.all([getPadronPool().end().catch(() => undefined), getAppPool().end().catch(() => undefined)])
+  );

@@ -1,56 +1,22 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query } from '@/lib/db/app-db';
 import { isAdminLikeRole, isSuperAdminRole } from '@/lib/auth/roles';
 import type { OperadorRbacContext } from '@/lib/auth/rbac';
 import { isSuperAdminContext } from '@/lib/auth/rbac';
 
 /** IDs de operadores con rol enum o app_role admin/superadmin. */
-export async function idsOperadoresAdminLike(
-  admin: SupabaseClient
-): Promise<number[]> {
-  const ids = new Set<number>();
-
-  const { data: byRol, error: rolErr } = await admin
-    .from('operadores')
-    .select('idoperador')
-    .in('rol', ['admin', 'superadmin']);
-
-  if (rolErr) {
-    console.warn('idsOperadoresAdminLike rol:', rolErr.message);
-  } else {
-    for (const row of byRol ?? []) {
-      const id = Number((row as { idoperador: number }).idoperador);
-      if (Number.isFinite(id)) ids.add(id);
-    }
+export async function idsOperadoresAdminLike(): Promise<number[]> {
+  try {
+    const rows = await query<{ idoperador: number }>(
+      `select o.idoperador
+         from operadores o
+         left join app_roles r on r.id = o.app_role_id
+        where o.rol in ('admin', 'superadmin') or r.codigo in ('admin', 'superadmin')`
+    );
+    return rows.map((r) => Number(r.idoperador)).filter((n) => Number.isFinite(n));
+  } catch (e) {
+    console.warn('idsOperadoresAdminLike:', e instanceof Error ? e.message : e);
+    return [];
   }
-
-  const { data: roles, error: rolesErr } = await admin
-    .from('app_roles')
-    .select('id')
-    .in('codigo', ['admin', 'superadmin']);
-
-  if (rolesErr) {
-    console.warn('idsOperadoresAdminLike app_roles:', rolesErr.message);
-  } else {
-    const roleIds = (roles ?? [])
-      .map((r) => Number((r as { id: number }).id))
-      .filter((n) => Number.isFinite(n));
-    if (roleIds.length > 0) {
-      const { data: byAppRole, error: appErr } = await admin
-        .from('operadores')
-        .select('idoperador')
-        .in('app_role_id', roleIds);
-      if (appErr) {
-        console.warn('idsOperadoresAdminLike app_role_id:', appErr.message);
-      } else {
-        for (const row of byAppRole ?? []) {
-          const id = Number((row as { idoperador: number }).idoperador);
-          if (Number.isFinite(id)) ids.add(id);
-        }
-      }
-    }
-  }
-
-  return Array.from(ids);
 }
 
 /** Filtro PostgREST para `.not('usuario_id', 'in', ...)`. */

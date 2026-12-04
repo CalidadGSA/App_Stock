@@ -1,5 +1,4 @@
 import { NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
 import { getOperadorRbacContext, hasPermission } from '@/lib/auth/rbac';
 import { getSucursalSession } from '@/lib/sucursales/sucursal-session';
 import { nombrePropio } from '@/lib/informe-auditoria/puntaje';
@@ -41,10 +40,9 @@ export async function GET(request: Request) {
   const fechaParam = new URL(request.url).searchParams.get('fecha') ?? '';
   const fecha = /^\d{4}-\d{2}-\d{2}$/.test(fechaParam) ? fechaParam : fechaHoyArgentinaYmd();
   const sucursalId = parseInt(sucursal.id, 10);
-  const admin = await createAdminClient();
   const [destino, periodo] = await Promise.all([
-    emailInformesSucursal(admin, sucursalId),
-    periodoSugerido(admin, 'auditoria', sucursalId, fecha),
+    emailInformesSucursal(sucursalId),
+    periodoSugerido('auditoria', sucursalId, fecha),
   ]);
   return NextResponse.json({
     data: {
@@ -111,13 +109,12 @@ export async function POST(request: Request) {
   }
 
   const sucursalId = parseInt(sucursal.id, 10);
-  const admin = await createAdminClient();
-  const destino = await emailInformesSucursal(admin, sucursalId);
+  const destino = await emailInformesSucursal(sucursalId);
 
   // Sin caracteres que SharePoint no acepta en nombres de archivo.
   const nombre = archivo.name.replace(/["*:<>?/\\|#%]+/g, ' ').replace(/\s+/g, ' ').trim();
 
-  const resultado = await publicarInforme(admin, {
+  const resultado = await publicarInforme({
     tipo: 'auditoria',
     sucursalId,
     sucursalNombre: destino.nombre || String(sucursal.nombre ?? '').trim(),

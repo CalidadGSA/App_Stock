@@ -1,4 +1,4 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { execute, query } from '@/lib/db/app-db';
 import { detalleInventarioEstaContado } from '@/lib/inventario/consolidar-diferencias-detalle';
 import {
   esTipoOrigenDiferenciasParaAuditoria,
@@ -21,22 +21,18 @@ type DetallePendiente = {
  * para que vuelvan a salir en la próxima auditoría.
  */
 export async function marcarNoControladosAuditoriaYLiberarOrigen(
-  admin: SupabaseClient,
   controlId: string,
   sucursalId: number
 ): Promise<{ marcados: number; liberados: number }> {
-  const { data: detalles, error } = await admin
-    .from('controles_inventario_detalle')
-    .select(
-      'id, producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_sistema, stock_real_cajas, stock_real_unidades'
-    )
-    .eq('control_id', controlId);
-
-  if (error) throw new Error(error.message);
-
-  const pendientes = ((detalles ?? []) as DetallePendiente[]).filter(
-    (d) => !detalleInventarioEstaContado(d)
+  const detalles = await query<DetallePendiente>(
+    `select id, producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_sistema,
+            stock_real_cajas, stock_real_unidades
+       from controles_inventario_detalle
+      where control_id = $1::uuid`,
+    [controlId]
   );
+
+  const pendientes = detalles.filter((d) => !detalleInventarioEstaContado(d));
   if (pendientes.length === 0) return { marcados: 0, liberados: 0 };
 
   let marcados = 0;
@@ -48,24 +44,17 @@ export async function marcarNoControladosAuditoriaYLiberarOrigen(
         ? Number(d.stock_sistema)
         : sistC + sistU;
 
-    const { error: updErr } = await admin
-      .from('controles_inventario_detalle')
-      .update({
-        stock_sist_cajas: sistC,
-        stock_sist_unidades: sistU,
-        stock_sistema: stockSistema,
-        stock_real_cajas: sistC,
-        stock_real_unidades: sistU,
-        stock_real: stockSistema,
-        diferencia: 0,
-        con_diferencias: 0,
-        estado: 'auditado',
-        auditado: 1,
-      })
-      .eq('id', d.id);
-
-    if (updErr) {
-      console.error('marcarNoControladosAuditoria:', updErr.message, { detalleId: d.id });
+    try {
+      await execute(
+        `update controles_inventario_detalle
+            set stock_sist_cajas = $2, stock_sist_unidades = $3, stock_sistema = $4,
+                stock_real_cajas = $2, stock_real_unidades = $3, stock_real = $4,
+                diferencia = 0, con_diferencias = 0, estado = 'auditado', auditado = 1
+          where id = $1::uuid`,
+        [d.id, sistC, sistU, stockSistema]
+      );
+    } catch (e) {
+      console.error('marcarNoControladosAuditoria:', e instanceof Error ? e.message : e, { detalleId: d.id });
       continue;
     }
     marcados += 1;
@@ -81,45 +70,31 @@ export async function marcarNoControladosAuditoriaYLiberarOrigen(
   if (idsProducto.length === 0) return { marcados, liberados: 0 };
 
   // Controles de sucursal (origen de las diferencias) en esta sucursal.
-  const { data: controlesSuc, error: ctrlErr } = await admin
-    .from('controles_inventario')
-    .select('id, origen, tipo, descripcion')
-    .eq('sucursal_id', sucursalId)
-    .neq('id', controlId);
+  const controlesSuc = await query<{
+    id: string;
+    origen: string | null;
+    tipo: string | null;
+    descripcion: string | null;
+  }>(
+    `select id, origen, tipo, descripcion
+       from controles_inventario
+      where sucursal_id = $1 and id <> $2::uuid`,
+    [sucursalId, controlId]
+  );
 
-  if (ctrlErr) throw new Error(ctrlErr.message);
-
-  const idsControlesOrigen = (controlesSuc ?? [])
-    .filter((c) =>
-      esTipoOrigenDiferenciasParaAuditoria(
-        inferirTipoControlInventario(
-          c as { origen?: string | null; tipo?: string | null; descripcion?: string | null }
-        )
-      )
-    )
-    .map((c) => String((c as { id: string }).id));
+  const idsControlesOrigen = controlesSuc
+    .filter((c) => esTipoOrigenDiferenciasParaAuditoria(inferirTipoControlInventario(c)))
+    .map((c) => String(c.id));
 
   if (idsControlesOrigen.length === 0) return { marcados, liberados: 0 };
 
   // Liberar flag auditado en el origen para que vuelvan a la cola.
-  // En lotes: los ids van en la URL y una sucursal con cientos de controles la desborda.
-  const LOTE = 100;
-  let liberados = 0;
-  for (let i = 0; i < idsControlesOrigen.length; i += LOTE) {
-    const loteControles = idsControlesOrigen.slice(i, i + LOTE);
-    for (let j = 0; j < idsProducto.length; j += LOTE) {
-      const { data: liberadosRows, error: libErr } = await admin
-        .from('controles_inventario_detalle')
-        .update({ auditado: 0 })
-        .in('control_id', loteControles)
-        .in('producto_id_sistema', idsProducto.slice(j, j + LOTE))
-        .eq('auditado', 1)
-        .select('id');
-
-      if (libErr) throw new Error(libErr.message);
-      liberados += liberadosRows?.length ?? 0;
-    }
-  }
+  const liberados = await execute(
+    `update controles_inventario_detalle
+        set auditado = 0
+      where control_id = any($1::uuid[]) and producto_id_sistema = any($2::text[]) and auditado = 1`,
+    [idsControlesOrigen, idsProducto]
+  );
 
   return { marcados, liberados };
 }

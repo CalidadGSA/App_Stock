@@ -11,7 +11,6 @@ import {
   quantioProductosDisponible,
   resolverStockQuantio,
 } from '@/lib/quantio-productos-lookup';
-import { createAdminClient } from '@/lib/supabase/server';
 import { esSesionDrogueria } from '@/lib/sucursales/sesion-drogueria';
 import { enriquecerFichaConUbicacionDrogueria } from '@/lib/inventario/base-productos-drogueria';
 import { NextRequest, NextResponse } from 'next/server';
@@ -33,22 +32,21 @@ export async function GET(
     return NextResponse.json({ error: 'Id de producto inválido' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
   const esDrogueria = await esSesionDrogueria();
 
   if (esDrogueria) {
-    if (!(await quantioProductosDisponible(admin))) {
+    if (!(await quantioProductosDisponible())) {
       return NextResponse.json(
         { error: 'Catálogo Quantio (droguería) no configurado' },
         { status: 503 }
       );
     }
 
-    let ficha = await getProductoQuantioById(admin, idProducto);
+    let ficha = await getProductoQuantioById(idProducto);
     if (!ficha) {
       return NextResponse.json({ error: 'Producto no encontrado' }, { status: 404 });
     }
-    ficha = await enriquecerFichaConUbicacionDrogueria(admin, ficha);
+    ficha = await enriquecerFichaConUbicacionDrogueria(ficha);
 
     const stockRes = await resolverStockQuantio(
       ficha.producto_id_sistema,

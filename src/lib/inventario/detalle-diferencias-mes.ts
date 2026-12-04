@@ -2,20 +2,17 @@
  * Recorrido de las líneas con diferencia de un mes.
  *
  * Se hace en dos pasos —primero las cabeceras del mes y después el detalle por `control_id`—
- * porque el `join` inverso (`controles_inventario_detalle` + `controles_inventario!inner`)
- * sobre toda la tabla de detalle se pasa del `statement_timeout` de Supabase.
- * Los ids van en lotes: son uuid y viajan en la URL de PostgREST.
+ * para no recorrer toda la tabla de detalle con un `join` inverso.
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+import type { QueryResultRow } from 'pg';
+import { embed, query } from '@/lib/db/app-db';
 import { rangoMesCalendarioYm } from '@/lib/inventario/informe-mensual-metricas';
 import { esSucursalVisibleEnLogin } from '@/lib/sucursales/login-sucursales';
 import { rangoFechasArgentinaIso } from '@/lib/utils';
 
-/** Detalle por lote (PostgREST corta en 1000 filas). */
+/** Filas por llamada a `onBatch` (los costos se buscan en Onze por lote). */
 const DETALLE_CHUNK = 1000;
-/** Controles por consulta (sus uuid van en la URL). */
-const CONTROLES_LOTE = 100;
 
 export type ControlMes = {
   id: string;
@@ -32,7 +29,6 @@ export type ControlMes = {
 
 /** Controles cerrados cuya fecha de cierre cae en el mes (opcionalmente de una sucursal). */
 export async function cargarControlesCerradosDelMes(
-  admin: SupabaseClient,
   year: number,
   month1_12: number,
   opts?: { sucursalId?: number | null; soloVisiblesEnLogin?: boolean }
@@ -40,47 +36,46 @@ export async function cargarControlesCerradosDelMes(
   const { fecha_inicio, fecha_fin } = rangoMesCalendarioYm(year, month1_12);
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(fecha_inicio, fecha_fin);
 
-  // Con todas las sucursales un mes pasa de 1000 controles: se pagina, porque PostgREST corta en
-  // 1000 filas aunque se pida más.
-  const data: unknown[] = [];
-  for (let offset = 0; ; offset += DETALLE_CHUNK) {
-    let q = admin
-      .from('controles_inventario')
-      .select(
-        'id, sucursal_id, tipo, origen, fecha_fin, valorizado_at, dif_negativa_costo, dif_positiva_costo, sucursales(nombrefantasia)'
-      )
-      .eq('estado', 'cerrado')
-      .gte('fecha_fin', desdeIso)
-      .lte('fecha_fin', hastaIso);
+  const params: unknown[] = [desdeIso, hastaIso];
+  let filtroSucursal = '';
+  if (opts?.sucursalId != null && Number.isFinite(opts.sucursalId)) {
+    params.push(opts.sucursalId);
+    filtroSucursal = `and c.sucursal_id = $${params.length}`;
+  }
 
-    if (opts?.sucursalId != null && Number.isFinite(opts.sucursalId)) {
-      q = q.eq('sucursal_id', opts.sucursalId);
-    }
+  type Fila = {
+    id: string;
+    sucursal_id: number;
+    tipo: string | null;
+    origen: string | null;
+    fecha_fin: string | null;
+    valorizado_at?: string | null;
+    dif_negativa_costo?: number | string | null;
+    dif_positiva_costo?: number | string | null;
+    sucursales?: { nombrefantasia?: string | null } | null;
+  };
 
-    const { data: pagina, error } = await q
-      .order('id', { ascending: true })
-      .range(offset, offset + DETALLE_CHUNK - 1);
-    if (error) {
-      console.error('cargarControlesCerradosDelMes:', error.message);
-      return [];
-    }
-    data.push(...(pagina ?? []));
-    if ((pagina ?? []).length < DETALLE_CHUNK) break;
+  let data: Fila[];
+  try {
+    data = await query<Fila>(
+      `select c.id, c.sucursal_id, c.tipo, c.origen, c.fecha_fin, c.valorizado_at,
+              c.dif_negativa_costo, c.dif_positiva_costo,
+              ${embed('sucursales', ['nombrefantasia'], 'sucursal', 'c.sucursal_id')}
+         from controles_inventario c
+        where c.estado = 'cerrado'
+          and c.fecha_fin >= $1
+          and c.fecha_fin <= $2
+          ${filtroSucursal}
+        order by c.id`,
+      params
+    );
+  } catch (e) {
+    console.error('cargarControlesCerradosDelMes:', e instanceof Error ? e.message : String(e));
+    return [];
   }
 
   const out: ControlMes[] = [];
-  for (const row of data) {
-    const r = row as {
-      id: string;
-      sucursal_id: number;
-      tipo: string | null;
-      origen: string | null;
-      fecha_fin: string | null;
-      valorizado_at?: string | null;
-      dif_negativa_costo?: number | string | null;
-      dif_positiva_costo?: number | string | null;
-      sucursales?: { nombrefantasia?: string | null } | null;
-    };
+  for (const r of data) {
     const sid = Number(r.sucursal_id);
     if (opts?.soloVisiblesEnLogin !== false && !esSucursalVisibleEnLogin(sid)) continue;
     out.push({
@@ -100,37 +95,32 @@ export async function cargarControlesCerradosDelMes(
 
 /**
  * Llama a `onBatch` con cada lote de líneas `con_diferencias = 1` de los controles indicados.
- * `columnas` es el `select` de PostgREST (sin el join: el control ya se conoce).
+ * `columnas` es la lista de columnas de `controles_inventario_detalle` (sin el join: el control ya se conoce).
  */
-export async function recorrerDetallesConDiferencia<T>(
-  admin: SupabaseClient,
+export async function recorrerDetallesConDiferencia<T extends QueryResultRow>(
   controlIds: string[],
   columnas: string,
   onBatch: (filas: T[]) => Promise<void> | void,
   etiquetaLog = 'recorrerDetallesConDiferencia'
 ): Promise<void> {
-  for (let i = 0; i < controlIds.length; i += CONTROLES_LOTE) {
-    const lote = controlIds.slice(i, i + CONTROLES_LOTE);
-    let offset = 0;
-    while (true) {
-      const { data, error } = await admin
-        .from('controles_inventario_detalle')
-        .select(columnas)
-        .in('control_id', lote)
-        .eq('con_diferencias', 1)
-        // Diferencias marcadas como no imputables a la sucursal (ver migración 044).
-        .eq('excluida_metricas', false)
-        .order('id', { ascending: true })
-        .range(offset, offset + DETALLE_CHUNK - 1);
-
-      if (error) {
-        console.error(`${etiquetaLog}:`, error.message);
-        break;
-      }
-      const batch = (data ?? []) as T[];
-      if (batch.length > 0) await onBatch(batch);
-      if (batch.length < DETALLE_CHUNK) break;
-      offset += DETALLE_CHUNK;
-    }
+  if (controlIds.length === 0) return;
+  let filas: T[];
+  try {
+    filas = await query<T>(
+      `select ${columnas}
+         from controles_inventario_detalle
+        where control_id = any($1::uuid[])
+          and con_diferencias = 1
+          -- Diferencias marcadas como no imputables a la sucursal (ver migración 044).
+          and excluida_metricas = false
+        order by id`,
+      [controlIds]
+    );
+  } catch (e) {
+    console.error(`${etiquetaLog}:`, e instanceof Error ? e.message : String(e));
+    return;
+  }
+  for (let i = 0; i < filas.length; i += DETALLE_CHUNK) {
+    await onBatch(filas.slice(i, i + DETALLE_CHUNK));
   }
 }

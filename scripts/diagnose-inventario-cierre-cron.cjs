@@ -32,8 +32,11 @@ console.log(
   now.toLocaleString('es-AR', { timeZone: TZ, dateStyle: 'full', timeStyle: 'long' })
 );
 console.log(
-  'Supabase configurado:',
-  Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
+  'Base de la app configurada:',
+  Boolean(
+    process.env.APP_DB_URL ||
+      (process.env.APP_DB_HOST && process.env.APP_DB_NAME && process.env.APP_DB_USER && process.env.APP_DB_PASSWORD)
+  )
 );
 console.log(
   'Onze configurado (snapshot stock):',

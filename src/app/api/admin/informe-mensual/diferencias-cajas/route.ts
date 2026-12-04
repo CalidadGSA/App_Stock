@@ -1,4 +1,3 @@
-import { createAdminClient } from '@/lib/supabase/server';
 import { getOperadorSession } from '@/lib/auth/session';
 import { requirePermission } from '@/lib/auth/rbac';
 import { fechaHoyArgentinaYmd, parseYm } from '@/lib/utils';
@@ -55,9 +54,7 @@ export async function GET(req: NextRequest) {
 
   const signo = parseSigno(sp.get('signo'));
 
-  const admin = await createAdminClient();
   const { filas, totales } = await cargarDetalleDiferenciasCajasValor(
-    admin,
     parsed.year,
     parsed.month,
     { sucursalId, signo }

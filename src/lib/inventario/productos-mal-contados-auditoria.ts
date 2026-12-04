@@ -1,18 +1,16 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query } from '@/lib/db/app-db';
 import { esDiferenciaDeControlAuditoria } from '@/lib/inventario/diferencias-resumen-carga';
 import {
   calcularDiferenciaCajasUnidades,
-  cargarDiferenciasSucursalPorProducto,
   diferenciaSucursalParaProducto,
   esAjusteSucursalInversoAuditoria,
 } from '@/lib/inventario/diferencia-sucursal-auditoria';
+import { cargarDiferenciasSucursalPorProducto } from '@/lib/inventario/diferencia-sucursal-auditoria-server';
 import { rangoFechasArgentinaIso } from '@/lib/utils';
 import {
   excluidoDeMetricasDiferencias,
   productosExcluidosDeMetricasDiferencias,
 } from '@/lib/inventario/exclusion-metricas-diferencias';
-
-const CHUNK = 1000;
 
 type FilaDetalleAuditoria = {
   producto_id_sistema?: string | null;
@@ -32,11 +30,7 @@ type FilaDetalleAuditoria = {
 };
 
 
-/** Ids por consulta `.in('control_id', …)`: cada uuid ocupa ~40 caracteres en la URL. */
-const LOTE_CONTROLES = 150;
-
-const FILTRO_AUDITORIA =
-  'origen.eq.Auditoria,tipo.in.(auditoria,ocasional_auditoria,auditoria_integral,auditoria_sorpresa)';
+const TIPOS_AUDITORIA = ['auditoria', 'ocasional_auditoria', 'auditoria_integral', 'auditoria_sorpresa'];
 
 /**
  * Líneas con diferencia en controles de auditoría cerrados en el período cuyo ajuste
@@ -48,7 +42,6 @@ const FILTRO_AUDITORIA =
  * y se repetía para cada sucursal del informe.
  */
 export async function contarLineasMalContadasAuditoriaPeriodo(
-  admin: SupabaseClient,
   fechaInicio: string,
   fechaFin: string,
   sucId?: number
@@ -56,27 +49,23 @@ export async function contarLineasMalContadasAuditoriaPeriodo(
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(fechaInicio, fechaFin);
 
   // 1) Controles de auditoría cerrados en el período.
-  let qControles = admin
-    .from('controles_inventario')
-    .select('id, sucursal_id, origen, tipo')
-    .eq('estado', 'cerrado')
-    .gte('fecha_fin', desdeIso)
-    .lte('fecha_fin', hastaIso)
-    .or(FILTRO_AUDITORIA);
-  if (sucId != null) qControles = qControles.eq('sucursal_id', sucId);
-  const { data: controlesData, error: controlesError } = await qControles;
-  if (controlesError) {
-    console.error('contarLineasMalContadasAuditoriaPeriodo (controles):', controlesError.message);
+  let controlesData: Array<{ id: string; sucursal_id: number | null; origen: string | null; tipo: string | null }>;
+  try {
+    controlesData = await query(
+      `select id, sucursal_id, origen, tipo
+         from controles_inventario
+        where estado = 'cerrado' and fecha_fin >= $1 and fecha_fin <= $2
+          and (origen = 'Auditoria' or tipo = any($3::text[]))
+          ${sucId != null ? 'and sucursal_id = $4' : ''}`,
+      sucId != null ? [desdeIso, hastaIso, TIPOS_AUDITORIA, sucId] : [desdeIso, hastaIso, TIPOS_AUDITORIA]
+    );
+  } catch (e) {
+    console.error('contarLineasMalContadasAuditoriaPeriodo (controles):', e instanceof Error ? e.message : e);
     return 0;
   }
 
   const sucursalPorControl = new Map<string, number>();
-  for (const c of (controlesData ?? []) as Array<{
-    id: string;
-    sucursal_id: number | null;
-    origen?: string | null;
-    tipo?: string | null;
-  }>) {
+  for (const c of controlesData) {
     // Misma regla que el resto de los informes (por si el filtro de la base difiere).
     if (!esDiferenciaDeControlAuditoria(c)) continue;
     const suc = Number(c.sucursal_id);
@@ -89,36 +78,29 @@ export async function contarLineasMalContadasAuditoriaPeriodo(
   const porSucursal = new Map<number, FilaDetalleAuditoria[]>();
   const idsControles = [...sucursalPorControl.keys()];
 
-  for (let i = 0; i < idsControles.length; i += LOTE_CONTROLES) {
-    const lote = idsControles.slice(i, i + LOTE_CONTROLES);
-    for (let offset = 0; ; offset += CHUNK) {
-      const { data, error } = await admin
-        .from('controles_inventario_detalle')
-        .select(
-          'control_id, producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades'
-        )
-        .in('control_id', lote)
-        .eq('con_diferencias', 1)
-        // Diferencias marcadas como no imputables a la sucursal (ver migración 044).
-        .eq('excluida_metricas', false)
-        .order('id', { ascending: true })
-        .range(offset, offset + CHUNK - 1);
-      if (error) {
-        console.error('contarLineasMalContadasAuditoriaPeriodo (detalle):', error.message);
-        break;
-      }
-      const batch = (data ?? []) as Array<FilaDetalleAuditoria & { control_id: string }>;
-      for (const row of batch) {
-        const suc = sucursalPorControl.get(String(row.control_id));
-        if (suc == null) continue;
-        const pid = String(row.producto_id_sistema ?? '').trim();
-        if (!pid || excluidoDeMetricasDiferencias(excluidos, pid)) continue;
-        const lista = porSucursal.get(suc) ?? [];
-        lista.push(row);
-        porSucursal.set(suc, lista);
-      }
-      if (batch.length < CHUNK) break;
-    }
+  let detalle: Array<FilaDetalleAuditoria & { control_id: string }>;
+  try {
+    detalle = await query(
+      `select control_id, producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades
+         from controles_inventario_detalle
+        where control_id = any($1::uuid[]) and con_diferencias = 1
+          -- Diferencias marcadas como no imputables a la sucursal (ver migración 044).
+          and excluida_metricas = false
+        order by id`,
+      [idsControles]
+    );
+  } catch (e) {
+    console.error('contarLineasMalContadasAuditoriaPeriodo (detalle):', e instanceof Error ? e.message : e);
+    detalle = [];
+  }
+  for (const row of detalle) {
+    const suc = sucursalPorControl.get(String(row.control_id));
+    if (suc == null) continue;
+    const pid = String(row.producto_id_sistema ?? '').trim();
+    if (!pid || excluidoDeMetricasDiferencias(excluidos, pid)) continue;
+    const lista = porSucursal.get(suc) ?? [];
+    lista.push(row);
+    porSucursal.set(suc, lista);
   }
 
   // 3) Comparar contra el ajuste que hizo la sucursal de cada producto.
@@ -127,7 +109,7 @@ export async function contarLineasMalContadasAuditoriaPeriodo(
     const productoIds = filas
       .map((f) => String(f.producto_id_sistema ?? '').trim())
       .filter(Boolean);
-    const difSucursalMap = await cargarDiferenciasSucursalPorProducto(admin, sucursalId, productoIds);
+    const difSucursalMap = await cargarDiferenciasSucursalPorProducto(sucursalId, productoIds);
 
     for (const row of filas) {
       const pid = String(row.producto_id_sistema ?? '').trim();

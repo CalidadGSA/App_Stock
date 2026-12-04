@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute } from '@/lib/db/app-db';
 import { requirePermission } from '@/lib/auth/rbac';
 import { getSucursalSession } from '@/lib/sucursales/sucursal-session';
 import { SUCURSAL_ID_DROGUERIA } from '@/lib/sucursales/drogueria';
@@ -46,16 +46,25 @@ export async function POST(request: NextRequest) {
   if (!v.ok) return v.res;
   if (motivo.length < 3) return NextResponse.json({ error: 'Escribí el motivo' }, { status: 400 });
 
-  const admin = await createAdminClient();
-  const { error } = await admin.from('facturas_carga_descartadas').upsert({
-    clave,
-    sucursal_id: v.sucursalId,
-    comprobante: String(body.comprobante ?? '').trim().slice(0, 60) || null,
-    motivo: motivo.slice(0, 500),
-    descartada_por: v.ctx.operador.idoperador,
-    descartada_at: new Date().toISOString(),
-  });
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  try {
+    await execute(
+      `insert into facturas_carga_descartadas (clave, sucursal_id, comprobante, motivo, descartada_por, descartada_at)
+       values ($1, $2, $3, $4, $5, $6)
+       on conflict (clave) do update
+          set sucursal_id = excluded.sucursal_id, comprobante = excluded.comprobante, motivo = excluded.motivo,
+              descartada_por = excluded.descartada_por, descartada_at = excluded.descartada_at`,
+      [
+        clave,
+        v.sucursalId,
+        String(body.comprobante ?? '').trim().slice(0, 60) || null,
+        motivo.slice(0, 500),
+        v.ctx.operador.idoperador,
+        new Date().toISOString(),
+      ]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
   return NextResponse.json({ ok: true });
 }
 
@@ -64,8 +73,10 @@ export async function DELETE(request: NextRequest) {
   const clave = String(request.nextUrl.searchParams.get('clave') ?? '').trim();
   const v = await validar(clave);
   if (!v.ok) return v.res;
-  const admin = await createAdminClient();
-  const { error } = await admin.from('facturas_carga_descartadas').delete().eq('clave', clave);
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  try {
+    await execute('delete from facturas_carga_descartadas where clave = $1', [clave]);
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
   return NextResponse.json({ ok: true });
 }

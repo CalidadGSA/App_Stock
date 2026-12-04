@@ -6,7 +6,7 @@
  */
 require('../src/load-env');
 
-const { createClient } = require('@supabase/supabase-js');
+const { insertRows, queryOne, withTransaction } = require('../src/lib/db/app-db-cjs.cjs');
 
 const SUCURSAL_ID = 23;
 const OPERADOR_ID = 44;
@@ -68,12 +68,6 @@ const PRODUCTO_IDS = [
   1015706201, 1015706202, 1015700000, 1016401601, 1044000101, 1015805701, 1011000063,
 ];
 
-function chunk(arr, size) {
-  const out = [];
-  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-  return out;
-}
-
 function splitEven(ids, parts) {
   const n = ids.length;
   const base = Math.floor(n / parts);
@@ -89,31 +83,20 @@ function splitEven(ids, parts) {
 }
 
 async function main() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) {
-    console.error('Faltan credenciales Supabase');
-    process.exit(1);
-  }
-
-  const admin = createClient(url, key);
   const { getFichasInventarioDiario } = await import('../src/lib/padron-productos-lookup.ts');
 
-  const { data: op } = await admin
-    .from('operadores')
-    .select('idoperador')
-    .eq('idoperador', OPERADOR_ID)
-    .maybeSingle();
+  const op = await queryOne('select idoperador from operadores where idoperador = $1 limit 1', [
+    OPERADOR_ID,
+  ]);
   if (!op) {
     console.error('Operador no encontrado:', OPERADOR_ID);
     process.exit(1);
   }
 
-  const { data: suc } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia, activa')
-    .eq('sucursal', SUCURSAL_ID)
-    .maybeSingle();
+  const suc = await queryOne(
+    'select sucursal, nombrefantasia, activa from sucursales where sucursal = $1 limit 1',
+    [SUCURSAL_ID]
+  );
   if (!suc?.activa) {
     console.error('Sucursal no disponible:', SUCURSAL_ID);
     process.exit(1);
@@ -130,109 +113,92 @@ async function main() {
     })
   );
 
-  const created = [];
-  const createdIds = [];
-
-  try {
-    for (let i = 0; i < groups.length; i++) {
-      const group = groups[i];
-      const descripcion = `BIENESTAR remanentes Q32026 — lote ${i + 1}/${LOTES} (${group.length} productos)`;
-
-      const { data: control, error: createError } = await admin
-        .from('controles_inventario')
-        .insert({
-          sucursal_id: SUCURSAL_ID,
-          usuario_id: OPERADOR_ID,
-          origen: 'Sucursal',
-          tipo: 'diario',
-          categoria_macro: CATEGORIA,
-          descripcion,
-          estado: 'en_progreso',
-        })
-        .select('id, descripcion')
-        .single();
-
-      if (createError || !control) {
-        throw new Error(createError?.message ?? 'Error creando control');
-      }
-      createdIds.push(control.id);
-
-      const fichas = await getFichasInventarioDiario(admin, group, {
+  // Con `sinPadron` ya completa desde onze_center.medicamentos lo que el padrón no tiene.
+  // Se arman antes de abrir la transacción: padrón y Onze pueden tardar.
+  const fichasPorLote = [];
+  for (const group of groups) {
+    fichasPorLote.push(
+      await getFichasInventarioDiario(group, {
         sinPadron: true,
         drogueria: false,
         trimestre: TRIMESTRE,
-      });
+      })
+    );
+  }
 
-      const stubs = fichas.filter((f) => /^Producto \d+$/.test(String(f.descripcion ?? '')));
-      if (stubs.length > 0) {
-        const stubIds = stubs.map((f) => Number(f.producto_id_sistema));
-        for (const lote of chunk(stubIds, 400)) {
-          const { data: meds } = await admin
-            .from('medicamentos')
-            .select('codplex, codebar, producto, presentaci')
-            .in('codplex', lote);
-          const byId = new Map((meds ?? []).map((m) => [String(m.codplex), m]));
-          for (const f of fichas) {
-            const m = byId.get(String(f.producto_id_sistema));
-            if (!m) continue;
-            if (/^Producto \d+$/.test(String(f.descripcion ?? ''))) {
-              f.descripcion = String(m.producto ?? '').trim() || f.descripcion;
-              f.codigo_barras = f.codigo_barras ?? m.codebar ?? null;
-              f.presentacion = f.presentacion ?? m.presentaci ?? null;
-            }
-          }
-        }
+  let created;
+  try {
+    // Una sola transacción: si falla un lote no queda ninguno creado.
+    created = await withTransaction(async (db) => {
+      const out = [];
+      for (let i = 0; i < groups.length; i++) {
+        const group = groups[i];
+        const fichas = fichasPorLote[i];
+        const descripcion = `BIENESTAR remanentes Q32026 — lote ${i + 1}/${LOTES} (${group.length} productos)`;
+
+        const [control] = await insertRows(
+          'controles_inventario',
+          [
+            {
+              sucursal_id: SUCURSAL_ID,
+              usuario_id: OPERADOR_ID,
+              origen: 'Sucursal',
+              tipo: 'diario',
+              categoria_macro: CATEGORIA,
+              descripcion,
+              estado: 'en_progreso',
+            },
+          ],
+          { returning: 'id', db }
+        );
+
+        const filas = fichas.map((f) => ({
+          control_id: control.id,
+          producto_id_sistema: f.producto_id_sistema,
+          codigo_barras: f.codigo_barras,
+          descripcion: f.descripcion || `Producto ${f.producto_id_sistema}`,
+          presentacion: f.presentacion,
+          laboratorio: f.laboratorio,
+          sector: null,
+          modulo: null,
+          fila: null,
+          posicion: null,
+          stock_sistema: 0,
+          stock_sist_cajas: null,
+          stock_sist_unidades: null,
+          stock_real_cajas: null,
+          stock_real_unidades: null,
+          stock_real: 0,
+        }));
+        await insertRows('controles_inventario_detalle', filas, { db });
+
+        const conteo = await queryOne(
+          'select count(*)::int as n from controles_inventario_detalle where control_id = $1',
+          [control.id],
+          db
+        );
+
+        out.push({
+          lote: i + 1,
+          control_id: control.id,
+          productos: conteo?.n ?? filas.length,
+          url_path: `/inventario/${control.id}`,
+          descripcion,
+        });
       }
-
-      const filas = fichas.map((f) => ({
-        control_id: control.id,
-        producto_id_sistema: f.producto_id_sistema,
-        codigo_barras: f.codigo_barras,
-        descripcion: f.descripcion || `Producto ${f.producto_id_sistema}`,
-        presentacion: f.presentacion,
-        laboratorio: f.laboratorio,
-        sector: null,
-        modulo: null,
-        fila: null,
-        posicion: null,
-        stock_sistema: 0,
-        stock_sist_cajas: null,
-        stock_sist_unidades: null,
-        stock_real_cajas: null,
-        stock_real_unidades: null,
-        stock_real: 0,
-      }));
-
-      for (const lote of chunk(filas, 200)) {
-        const { error } = await admin.from('controles_inventario_detalle').insert(lote);
-        if (error) throw new Error(error.message);
-      }
-
-      const { count } = await admin
-        .from('controles_inventario_detalle')
-        .select('*', { count: 'exact', head: true })
-        .eq('control_id', control.id);
-
-      created.push({
-        lote: i + 1,
-        control_id: control.id,
-        productos: count ?? filas.length,
-        url_path: `/inventario/${control.id}`,
-        descripcion,
-      });
-    }
+      return out;
+    });
   } catch (e) {
-    console.error('Fallo; revirtiendo controles creados…', e.message || e);
-    for (const id of createdIds) {
-      await admin.from('controles_inventario').delete().eq('id', id);
-    }
+    console.error('Fallo; no se creó ningún control', e.message || e);
     process.exit(1);
   }
 
   console.log(JSON.stringify({ ok: true, created }, null, 2));
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });

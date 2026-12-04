@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { embed, execute, query, queryOne, withTransaction } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
@@ -14,28 +14,27 @@ export async function GET(
   const { id } = await params;
   const sucursalId = await getSucursalIdSesion();
 
-  const admin = await createAdminClient();
-  const { data, error } = await admin
-    .from('controles_vencimientos')
-    .select('*, sucursales(nombrefantasia), operadores(nombrecompleto), controles_vencimientos_detalle(*)')
-    .eq('id', id)
-    .eq('sucursal_id', sucursalId ?? '')
-    .single();
-
-  if (error) return NextResponse.json({ error: error.message }, { status: 404 });
-  const payload = data as {
-    controles_vencimientos_detalle?: Array<{ eliminado?: number }>;
-  };
-  if (payload?.controles_vencimientos_detalle?.length) {
-    payload.controles_vencimientos_detalle = payload.controles_vencimientos_detalle.filter(
-      (d) => Number(d.eliminado ?? 0) !== 1
+  let data: Record<string, unknown> | null;
+  try {
+    data = await queryOne(
+      `select c.*,
+              ${embed('sucursales', ['nombrefantasia'], 'sucursal', 'c.sucursal_id')},
+              ${embed('operadores', ['nombrecompleto'], 'idoperador', 'c.usuario_id')},
+              coalesce(
+                (select json_agg(d) from controles_vencimientos_detalle d
+                  where d.control_id = c.id and coalesce(d.eliminado, 0) <> 1),
+                '[]'::json
+              ) as controles_vencimientos_detalle
+         from controles_vencimientos c
+        where c.id = $1::uuid and c.sucursal_id = $2`,
+      [id, sucursalId ? parseInt(sucursalId, 10) : null]
     );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 404 });
   }
-  return NextResponse.json({ data: payload });
+  if (!data) return NextResponse.json({ error: 'Control no encontrado' }, { status: 404 });
+  return NextResponse.json({ data });
 }
-
-/** Ids en la URL de PostgREST: de a tandas para no pasarse del largo. */
-const LOTE_IDS = 100;
 
 /**
  * DELETE /api/vencimientos/[id] — elimina un control de vencimientos cargado por error, con
@@ -50,30 +49,26 @@ export async function DELETE(
   if (!guard.ok) return guard.response;
 
   const { id } = await params;
-  const admin = await createAdminClient();
 
-  const { data: control, error: controlError } = await admin
-    .from('controles_vencimientos')
-    .select('id, sucursal_id')
-    .eq('id', id)
-    .maybeSingle();
-  if (controlError) return NextResponse.json({ error: controlError.message }, { status: 500 });
-  if (!control) return NextResponse.json({ error: 'Control no encontrado' }, { status: 404 });
+  try {
+    const control = await queryOne<{ id: string; sucursal_id: number }>(
+      'select id, sucursal_id from controles_vencimientos where id = $1::uuid',
+      [id]
+    );
+    if (!control) return NextResponse.json({ error: 'Control no encontrado' }, { status: 404 });
 
-  const { data: lineas, error: lineasError } = await admin
-    .from('controles_vencimientos_detalle')
-    .select('id')
-    .eq('control_id', id);
-  if (lineasError) return NextResponse.json({ error: lineasError.message }, { status: 500 });
-  const ids = (lineas ?? []).map((l) => String(l.id));
+    const lineas = await query<{ id: string }>(
+      'select id from controles_vencimientos_detalle where control_id = $1::uuid',
+      [id]
+    );
+    const ids = lineas.map((l) => String(l.id));
 
-  for (let i = 0; i < ids.length; i += LOTE_IDS) {
-    const { count, error } = await admin
-      .from('devoluciones_vencimientos_detalle')
-      .select('id', { count: 'exact', head: true })
-      .in('detalle_vencimiento_id', ids.slice(i, i + LOTE_IDS));
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    if ((count ?? 0) > 0) {
+    const enDevolucion = await queryOne<{ n: number }>(
+      `select count(*)::int as n from devoluciones_vencimientos_detalle
+        where detalle_vencimiento_id = any($1::uuid[])`,
+      [ids]
+    );
+    if ((enDevolucion?.n ?? 0) > 0) {
       return NextResponse.json(
         {
           error:
@@ -82,28 +77,19 @@ export async function DELETE(
         { status: 409 }
       );
     }
+
+    await withTransaction(async (db) => {
+      // Las ventas marcadas a mano sobre esas líneas también eran parte del error de carga.
+      await execute('delete from vencimientos_detalle_ventas where detalle_id = any($1::uuid[])', [ids], db);
+      await execute('delete from controles_vencimientos_detalle where control_id = $1::uuid', [id], db);
+      await execute('delete from controles_vencimientos where id = $1::uuid', [id], db);
+    });
+
+    console.info(
+      `[vencimientos] Control ${id} (sucursal ${control.sucursal_id}) eliminado por el operador ${guard.ctx.operador.idoperador}: ${ids.length} productos`
+    );
+    return NextResponse.json({ ok: true, productos: ids.length });
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
-
-  // Las ventas marcadas a mano sobre esas líneas también eran parte del error de carga.
-  for (let i = 0; i < ids.length; i += LOTE_IDS) {
-    const { error } = await admin
-      .from('vencimientos_detalle_ventas')
-      .delete()
-      .in('detalle_id', ids.slice(i, i + LOTE_IDS));
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  }
-
-  const { error: detError } = await admin
-    .from('controles_vencimientos_detalle')
-    .delete()
-    .eq('control_id', id);
-  if (detError) return NextResponse.json({ error: detError.message }, { status: 500 });
-
-  const { error: delError } = await admin.from('controles_vencimientos').delete().eq('id', id);
-  if (delError) return NextResponse.json({ error: delError.message }, { status: 500 });
-
-  console.info(
-    `[vencimientos] Control ${id} (sucursal ${control.sucursal_id}) eliminado por el operador ${guard.ctx.operador.idoperador}: ${ids.length} productos`
-  );
-  return NextResponse.json({ ok: true, productos: ids.length });
 }

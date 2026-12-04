@@ -1,4 +1,4 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query } from '@/lib/db/app-db';
 import { rangoFechasArgentinaIso } from '@/lib/utils';
 
 export type Cuatrimestre = 1 | 2 | 3 | 4;
@@ -18,11 +18,6 @@ export interface TrimestreDbOpcion {
   anio: number;
   cuatrimestre: Cuatrimestre;
 }
-
-const COLUMN_VARIANTS = [
-  { trim: 'trimestre', ini: 'fechainicio', fin: 'fechafin' },
-  { trim: 'trimestre', ini: 'fechaInicio', fin: 'fechaFin' },
-] as const;
 
 export function rangoCalendarioCuatrimestre(
   anio: number,
@@ -97,37 +92,23 @@ function midpointYmd(ini: string, fin: string): string {
 }
 
 /** Lista trimestres distintos en base_productos con fechas agregadas. */
-export async function listarTrimestresEnBase(
-  admin: SupabaseClient
-): Promise<TrimestreDbOpcion[]> {
+export async function listarTrimestresEnBase(): Promise<TrimestreDbOpcion[]> {
   const mapa = new Map<string, { ini: string; fin: string }>();
 
-  for (const v of COLUMN_VARIANTS) {
-    const { data, error } = await admin
-      .from('base_productos')
-      .select(`${v.trim}, ${v.ini}, ${v.fin}`)
-      .limit(8000);
-
-    if (error) continue;
-
-    for (const row of data ?? []) {
-      const r = row as Record<string, string | undefined>;
-      const trim = String(r[v.trim] ?? '').trim();
-      const ini = String(r[v.ini] ?? '').slice(0, 10);
-      const fin = String(r[v.fin] ?? '').slice(0, 10);
-      if (!trim || !ini || !fin) continue;
-
-      const prev = mapa.get(trim);
-      if (!prev) {
-        mapa.set(trim, { ini, fin });
-      } else {
-        mapa.set(trim, {
-          ini: ini < prev.ini ? ini : prev.ini,
-          fin: fin > prev.fin ? fin : prev.fin,
-        });
-      }
+  try {
+    const rows = await query<{ trimestre: string; ini: string; fin: string }>(
+      `select trimestre, min(fechainicio) as ini, max(fechafin) as fin
+         from base_productos
+        group by trimestre`
+    );
+    for (const r of rows) {
+      const trim = String(r.trimestre ?? '').trim();
+      const ini = String(r.ini ?? '').slice(0, 10);
+      const fin = String(r.fin ?? '').slice(0, 10);
+      if (trim && ini && fin) mapa.set(trim, { ini, fin });
     }
-    if (mapa.size > 0) break;
+  } catch (e) {
+    console.error('listarTrimestresEnBase:', e instanceof Error ? e.message : e);
   }
 
   const opciones: TrimestreDbOpcion[] = [];
@@ -162,12 +143,11 @@ export async function listarTrimestresEnBase(
  * solo sirve para matchear base_productos / progreso.
  */
 export async function resolverTrimestreDbPorCalendario(
-  admin: SupabaseClient,
   anio: number,
   cuatrimestre: Cuatrimestre
 ): Promise<TrimestreDbOpcion | null> {
   const cal = rangoCalendarioCuatrimestre(anio, cuatrimestre);
-  const opciones = await listarTrimestresEnBase(admin);
+  const opciones = await listarTrimestresEnBase();
 
   const exactos = opciones.filter(
     (o) => o.anio === anio && o.cuatrimestre === cuatrimestre
@@ -201,17 +181,16 @@ export async function resolverTrimestreDbPorCalendario(
 
 /** Trimestre vigente según hoy (fechainicio <= hoy <= fechafin en base_productos). */
 export async function resolverTrimestreVigente(
-  admin: SupabaseClient,
   hoyYmd: string
 ): Promise<TrimestreDbOpcion | null> {
-  const opciones = await listarTrimestresEnBase(admin);
+  const opciones = await listarTrimestresEnBase();
   const vigente = opciones.find(
     (o) => o.fecha_inicio <= hoyYmd && o.fecha_fin >= hoyYmd
   );
   if (vigente) return vigente;
 
   const actual = cuatrimestreActualDesdeHoy(hoyYmd);
-  return resolverTrimestreDbPorCalendario(admin, actual.anio, actual.cuatrimestre);
+  return resolverTrimestreDbPorCalendario(actual.anio, actual.cuatrimestre);
 }
 
 export function rangoIsoRegistroTrimestre(fechaInicio: string, fechaFin: string) {

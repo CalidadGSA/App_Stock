@@ -1,4 +1,3 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
 import { costosMedicamentosPorCodplex } from '@/lib/inventario/informe-mensual-metricas';
 import {
   cargarControlesCerradosDelMes,
@@ -68,14 +67,13 @@ export function sumarDiferenciasValor(
  * un comprimido como si fuera una caja entera.
  */
 export async function cargarDiferenciasValorInventarioPorSucursal(
-  admin: SupabaseClient,
   year: number,
   month1_12: number
 ): Promise<Map<number, DiferenciasValorAgregado>> {
   const porSucursal = new Map<number, DiferenciasValorAgregado>();
 
   const [controles, excluidos] = await Promise.all([
-    cargarControlesCerradosDelMes(admin, year, month1_12),
+    cargarControlesCerradosDelMes(year, month1_12),
     productosExcluidosDeMetricasDiferencias(),
   ]);
   if (controles.length === 0) return porSucursal;
@@ -91,7 +89,6 @@ export async function cargarDiferenciasValorInventarioPorSucursal(
   };
 
   await recorrerDetallesConDiferencia<Fila>(
-    admin,
     controles.map((c) => c.id),
     'control_id, producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades',
     async (batch) => {
@@ -99,7 +96,7 @@ export async function cargarDiferenciasValorInventarioPorSucursal(
         .map((r) => String(r.producto_id_sistema ?? '').trim())
         .filter(Boolean);
       const [costos, unidadesPorCaja] = await Promise.all([
-        costosMedicamentosPorCodplex(admin, productoIds),
+        costosMedicamentosPorCodplex(productoIds),
         getUnidadesPorCajaOnze(productoIds),
       ]);
 

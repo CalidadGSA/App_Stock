@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { queryOne } from '@/lib/db/app-db';
 import {
   getOperadorRbacContext,
   hasPermission,
@@ -43,8 +43,6 @@ export async function GET(request: NextRequest) {
   const ym = mesRaw ? clampYmNoFuturo(mesRaw) : calendarioActualArgentina().ym;
   if (!parseYm(ym)) return NextResponse.json({ error: 'mes inválido (YYYY-MM)' }, { status: 400 });
 
-  const admin = await createAdminClient();
-
   let sucursalId = parseInt(sucursalSesion.id, 10);
   let esDrogueria = sucursalSesion.esDrogueria;
   let sucursalNombre = sucursalSesion.nombre;
@@ -56,22 +54,21 @@ export async function GET(request: NextRequest) {
     if (!Number.isFinite(n) || !esSucursalVisibleEnLogin(n)) {
       return NextResponse.json({ error: 'sucursal_id inválido' }, { status: 400 });
     }
-    const { data: suc } = await admin
-      .from('sucursales')
-      .select('sucursal, nombrefantasia')
-      .eq('sucursal', n)
-      .maybeSingle();
+    const suc = await queryOne<{ nombrefantasia: string | null }>(
+      'select nombrefantasia from sucursales where sucursal = $1',
+      [n]
+    );
     if (!suc) return NextResponse.json({ error: 'Sucursal no encontrada' }, { status: 404 });
     sucursalId = n;
-    sucursalNombre = String((suc as { nombrefantasia?: string }).nombrefantasia ?? n);
-    esDrogueria = await esSucursalDrogueria(admin, n);
+    sucursalNombre = String(suc.nombrefantasia ?? n);
+    esDrogueria = await esSucursalDrogueria(n);
   }
 
   if (!Number.isFinite(sucursalId)) {
     return NextResponse.json({ error: 'Sucursal inválida' }, { status: 400 });
   }
 
-  const res = await cargarKpisMensualesSucursal(admin, { sucursalId, ym, esDrogueria });
+  const res = await cargarKpisMensualesSucursal({ sucursalId, ym, esDrogueria });
   if ('error' in res) return NextResponse.json({ error: res.error }, { status: 400 });
 
   return NextResponse.json({

@@ -6,7 +6,7 @@
  */
 require('../src/load-env');
 
-const { createClient } = require('@supabase/supabase-js');
+const { insertRows, queryOne, withTransaction } = require('../src/lib/db/app-db-cjs.cjs');
 
 const SUCURSAL_ID = 5;
 const OPERADOR_ID = 140;
@@ -30,40 +30,23 @@ const PRODUCTO_IDS = [
   3003733940, 3003733829,
 ];
 
-function chunk(arr, size) {
-  const out = [];
-  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-  return out;
-}
-
 async function main() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) {
-    console.error('Faltan credenciales Supabase');
-    process.exit(1);
-  }
-
-  const admin = createClient(url, key);
   const { getFichasInventarioDiario } = await import('../src/lib/padron-productos-lookup.ts');
 
-  const { data: op, error: opErr } = await admin
-    .from('operadores')
-    .select('idoperador')
-    .eq('idoperador', OPERADOR_ID)
-    .maybeSingle();
-  if (opErr || !op) {
-    console.error('Operador 140 no encontrado', opErr?.message);
+  const op = await queryOne('select idoperador from operadores where idoperador = $1 limit 1', [
+    OPERADOR_ID,
+  ]);
+  if (!op) {
+    console.error('Operador 140 no encontrado');
     process.exit(1);
   }
 
-  const { data: suc, error: sucErr } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia, activa')
-    .eq('sucursal', SUCURSAL_ID)
-    .maybeSingle();
-  if (sucErr || !suc || !suc.activa) {
-    console.error('Sucursal 5 no disponible', sucErr?.message);
+  const suc = await queryOne(
+    'select sucursal, nombrefantasia, activa from sucursales where sucursal = $1 limit 1',
+    [SUCURSAL_ID]
+  );
+  if (!suc || !suc.activa) {
+    console.error('Sucursal 5 no disponible');
     process.exit(1);
   }
 
@@ -74,92 +57,58 @@ async function main() {
 
   const descripcion = `FARMA forzados Q32026 — excluidos por padrón (${ids.length} productos)`;
 
-  const { data: control, error: createError } = await admin
-    .from('controles_inventario')
-    .insert({
-      sucursal_id: SUCURSAL_ID,
-      usuario_id: OPERADOR_ID,
-      origen: 'Sucursal',
-      tipo: 'diario',
-      categoria_macro: CATEGORIA,
-      descripcion,
-      estado: 'en_progreso',
-    })
-    .select('id, sucursal_id, usuario_id, tipo, categoria_macro, estado, fecha_inicio, descripcion')
-    .single();
-
-  if (createError || !control) {
-    console.error('Error creando control:', createError?.message);
-    process.exit(1);
-  }
-
-  const controlId = control.id;
-  console.log('Control creado:', controlId);
-
-  const fichas = await getFichasInventarioDiario(admin, ids, {
+  // Con `sinPadron` ya completa desde onze_center.medicamentos lo que el padrón no tiene.
+  const fichas = await getFichasInventarioDiario(ids, {
     sinPadron: true,
     drogueria: false,
     trimestre: TRIMESTRE,
   });
 
-  // Completar descripciones desde medicamentos si quedó stub
-  const stubs = fichas.filter((f) => /^Producto \d+$/.test(String(f.descripcion ?? '')));
-  if (stubs.length > 0) {
-    const stubIds = stubs.map((f) => Number(f.producto_id_sistema));
-    for (const lote of chunk(stubIds, 400)) {
-      const { data: meds } = await admin
-        .from('medicamentos')
-        .select('codplex, codebar, producto, presentaci')
-        .in('codplex', lote);
-      const byId = new Map(
-        (meds ?? []).map((m) => [String(m.codplex), m])
-      );
-      for (const f of fichas) {
-        const m = byId.get(String(f.producto_id_sistema));
-        if (!m) continue;
-        if (/^Producto \d+$/.test(String(f.descripcion ?? ''))) {
-          f.descripcion = String(m.producto ?? '').trim() || f.descripcion;
-          f.codigo_barras = f.codigo_barras ?? m.codebar ?? null;
-          f.presentacion = f.presentacion ?? m.presentaci ?? null;
-        }
-      }
-    }
-  }
+  const { controlId, count, filas } = await withTransaction(async (db) => {
+    const [control] = await insertRows(
+      'controles_inventario',
+      [
+        {
+          sucursal_id: SUCURSAL_ID,
+          usuario_id: OPERADOR_ID,
+          origen: 'Sucursal',
+          tipo: 'diario',
+          categoria_macro: CATEGORIA,
+          descripcion,
+          estado: 'en_progreso',
+        },
+      ],
+      { returning: 'id', db }
+    );
+    console.log('Control creado:', control.id);
 
-  const filas = fichas.map((f) => ({
-    control_id: controlId,
-    producto_id_sistema: f.producto_id_sistema,
-    codigo_barras: f.codigo_barras,
-    descripcion: f.descripcion || `Producto ${f.producto_id_sistema}`,
-    presentacion: f.presentacion,
-    laboratorio: f.laboratorio,
-    sector: null,
-    modulo: null,
-    fila: null,
-    posicion: null,
-    stock_sistema: 0,
-    stock_sist_cajas: null,
-    stock_sist_unidades: null,
-    stock_real_cajas: null,
-    stock_real_unidades: null,
-    stock_real: 0,
-  }));
+    const filas = fichas.map((f) => ({
+      control_id: control.id,
+      producto_id_sistema: f.producto_id_sistema,
+      codigo_barras: f.codigo_barras,
+      descripcion: f.descripcion || `Producto ${f.producto_id_sistema}`,
+      presentacion: f.presentacion,
+      laboratorio: f.laboratorio,
+      sector: null,
+      modulo: null,
+      fila: null,
+      posicion: null,
+      stock_sistema: 0,
+      stock_sist_cajas: null,
+      stock_sist_unidades: null,
+      stock_real_cajas: null,
+      stock_real_unidades: null,
+      stock_real: 0,
+    }));
+    await insertRows('controles_inventario_detalle', filas, { db });
 
-  for (const lote of chunk(filas, 200)) {
-    const { error: insertError } = await admin
-      .from('controles_inventario_detalle')
-      .insert(lote);
-    if (insertError) {
-      console.error('Error insertando detalles:', insertError.message);
-      await admin.from('controles_inventario').delete().eq('id', controlId);
-      process.exit(1);
-    }
-  }
-
-  const { count } = await admin
-    .from('controles_inventario_detalle')
-    .select('*', { count: 'exact', head: true })
-    .eq('control_id', controlId);
+    const conteo = await queryOne(
+      'select count(*)::int as n from controles_inventario_detalle where control_id = $1',
+      [control.id],
+      db
+    );
+    return { controlId: control.id, count: conteo?.n, filas };
+  });
 
   console.log(
     JSON.stringify(
@@ -181,7 +130,9 @@ async function main() {
   );
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });

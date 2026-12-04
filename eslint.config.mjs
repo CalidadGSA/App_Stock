@@ -19,9 +19,8 @@ const eslintConfig = defineConfig([
     "src/db.js",
     "src/main.js",
     "src/load-env.js",
-    "src/lib/supabaseAdmin.js",
+    "src/lib/db/app-db-cjs.cjs",
     "scripts/**",
-    "scripts-diag-tmp*.js",
     "ecosystem.config.cjs",
   ]),
   {

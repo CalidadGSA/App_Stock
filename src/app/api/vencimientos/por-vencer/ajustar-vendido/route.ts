@@ -1,4 +1,3 @@
-import { createAdminClient } from '@/lib/supabase/server';
 import { getOperadorSession } from '@/lib/auth/session';
 import { ajustarCantidadVendidaDetalle } from '@/lib/vencimientos/ajustar-cantidad-vendida';
 import { NextRequest, NextResponse } from 'next/server';
@@ -26,9 +25,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'detalle_id requerido' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
   const result = await ajustarCantidadVendidaDetalle({
-    admin,
     detalleId,
     sucursalId: parseInt(sucursalCookie, 10),
     usuarioId: operador.idoperador,

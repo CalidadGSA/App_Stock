@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, insertRows, query } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import {
   getCategoriaPorSubrubroOnze,
@@ -38,7 +38,6 @@ const LIMITE_AUDITORIA_OTRAS = 50;
 const DIAS_VENCIMIENTO_AUDITORIA = 90;
 /** Diferencias de menos de este valor (cajas × costo) no se auditan. Los psicotrópicos, siempre. */
 const VALOR_MINIMO_AUDITORIA = 5000;
-const CHUNK_DETALLES = 1000;
 
 function clavesProductoId(id: string | number | null | undefined): string[] {
   const s = String(id ?? '').trim();
@@ -107,13 +106,10 @@ function detalleElegibleParaAuditoria(detalle: DetalleConDiferencia): boolean {
   return Number(detalle.con_diferencias ?? 0) === 1;
 }
 
-async function cargarPsicotropicosIds(
-  admin: Awaited<ReturnType<typeof createAdminClient>>,
-  codplexIds: string[]
-): Promise<Set<string>> {
+async function cargarPsicotropicosIds(codplexIds: string[]): Promise<Set<string>> {
   const psicotropicosIds = new Set<string>();
   const unicos = Array.from(new Set(codplexIds.map((id) => idProductoCanonico(id)).filter(Boolean)));
-  const { fichas } = await getFichasMedicamento(admin, unicos);
+  const { fichas } = await getFichasMedicamento(unicos);
   for (const [codplex, f] of fichas) {
     if (!esProductoControlado(f.idpsicofarmaco)) continue;
     for (const k of clavesProductoId(codplex)) psicotropicosIds.add(k);
@@ -121,38 +117,15 @@ async function cargarPsicotropicosIds(
   return psicotropicosIds;
 }
 
-/**
- * Máximo de uuids por `.in('control_id', …)`: van en la URL de PostgREST y con ~350
- * controles cerrados la request falla («fetch failed») y la auditoría quedaba vacía.
- */
-const CHUNK_CONTROLES_IN = 100;
-
-async function cargarDetallesCerradosParaAuditoria(
-  admin: Awaited<ReturnType<typeof createAdminClient>>,
-  idsCerrados: string[]
-): Promise<DetalleConDiferencia[]> {
-  const acumulado: DetalleConDiferencia[] = [];
-  for (let i = 0; i < idsCerrados.length; i += CHUNK_CONTROLES_IN) {
-    const loteIds = idsCerrados.slice(i, i + CHUNK_CONTROLES_IN);
-    let offset = 0;
-    while (true) {
-      const { data, error } = await admin
-        .from('controles_inventario_detalle')
-        .select(DETALLE_SELECT_AUDITORIA)
-        .in('control_id', loteIds)
-        .order('fecha_registro', { ascending: true })
-        .range(offset, offset + CHUNK_DETALLES - 1);
-
-      if (error) throw error;
-      const batch = (data ?? []) as DetalleConDiferencia[];
-      acumulado.push(...batch);
-      if (batch.length < CHUNK_DETALLES) break;
-      offset += CHUNK_DETALLES;
-    }
-  }
-  // El orden global por fecha_registro se pierde al lotear: restaurarlo (la deduplicación depende de él).
-  acumulado.sort((a, b) => fechaDetalleMs(a) - fechaDetalleMs(b));
-  return acumulado;
+/** Ordenadas por fecha_registro: la deduplicación depende de ese orden. */
+async function cargarDetallesCerradosParaAuditoria(idsCerrados: string[]): Promise<DetalleConDiferencia[]> {
+  return query<DetalleConDiferencia>(
+    `select ${DETALLE_SELECT_AUDITORIA}
+       from controles_inventario_detalle
+      where control_id = any($1::uuid[])
+      order by fecha_registro, id`,
+    [idsCerrados]
+  );
 }
 
 /**
@@ -204,17 +177,24 @@ export async function POST(request: Request) {
   const sucursalId = await getSucursalIdSesion();
   if (!sucursalId) return NextResponse.json({ error: 'Sucursal no seleccionada' }, { status: 400 });
 
-  const admin = await createAdminClient();
   const tipoObjetivo = 'auditoria';
 
-  const { data: controlesAbiertos, error: abiertosError } = await admin
-    .from('controles_inventario')
-    .select('id, origen, tipo, categoria_macro, descripcion')
-    .eq('sucursal_id', parseInt(sucursalId, 10))
-    .eq('estado', 'en_progreso');
-
-  if (abiertosError) {
-    return NextResponse.json({ error: abiertosError.message }, { status: 500 });
+  let controlesAbiertos: Array<{
+    id: string;
+    origen: string | null;
+    tipo: string | null;
+    categoria_macro: string | null;
+    descripcion: string | null;
+  }>;
+  try {
+    controlesAbiertos = await query(
+      `select id, origen, tipo, categoria_macro, descripcion
+         from controles_inventario
+        where sucursal_id = $1 and estado = 'en_progreso'`,
+      [parseInt(sucursalId, 10)]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
   let body: {
@@ -242,7 +222,7 @@ export async function POST(request: Request) {
   }
   const categoriaMacro: CategoriaMacro = categoriaMacroRaw;
 
-  const controlesAbiertosMismaCategoria = (controlesAbiertos ?? []).filter((control) => {
+  const controlesAbiertosMismaCategoria = controlesAbiertos.filter((control) => {
     if (inferirTipoControlInventario(control) !== tipoObjetivo) return false;
     return normalizarCategoriaMacro(control.categoria_macro) === categoriaMacro;
   });
@@ -267,24 +247,18 @@ export async function POST(request: Request) {
   const idsExcluidos = new Set<string>();
   if (controlesAbiertosMismaCategoria.length > 0) {
     const idsAbiertos = controlesAbiertosMismaCategoria.map((c) => c.id);
-    const { data: detallesAbiertos, error: detallesAbiertosError } = await admin
-      .from('controles_inventario_detalle')
-      .select('producto_id_sistema')
-      .in('control_id', idsAbiertos);
-
-    if (detallesAbiertosError) {
-      console.error(
-        'Error obteniendo productos de auditorías abiertas:',
-        detallesAbiertosError
+    try {
+      const detallesAbiertos = await query<{ producto_id_sistema: string | null }>(
+        'select producto_id_sistema from controles_inventario_detalle where control_id = any($1::uuid[])',
+        [idsAbiertos]
       );
-    } else {
-      for (const row of detallesAbiertos ?? []) {
-        for (const k of clavesProductoId(
-          (row as { producto_id_sistema?: string | null }).producto_id_sistema
-        )) {
+      for (const row of detallesAbiertos) {
+        for (const k of clavesProductoId(row.producto_id_sistema)) {
           idsExcluidos.add(k);
         }
       }
+    } catch (detallesAbiertosError) {
+      console.error('Error obteniendo productos de auditorías abiertas:', detallesAbiertosError);
     }
   }
 
@@ -294,38 +268,48 @@ export async function POST(request: Request) {
       : `Auditoría de inventario — ${categoriaMacro}`;
 
   // Crear el control de auditoría
-  const { data: control, error: createError } = await admin
-    .from('controles_inventario')
-    .insert({
-      sucursal_id: parseInt(sucursalId, 10),
-      usuario_id: operador.idoperador,
-      origen: 'Auditoria',
-      tipo: 'auditoria',
-      categoria_macro: categoriaMacro,
-      descripcion,
-    })
-    .select()
-    .single();
-
-  if (createError || !control) {
+  let control: Record<string, unknown> | undefined;
+  try {
+    [control] = await insertRows(
+      'controles_inventario',
+      [
+        {
+          sucursal_id: parseInt(sucursalId, 10),
+          usuario_id: operador.idoperador,
+          origen: 'Auditoria',
+          tipo: 'auditoria',
+          categoria_macro: categoriaMacro,
+          descripcion,
+        },
+      ],
+      { returning: '*' }
+    );
+  } catch (e) {
     return NextResponse.json(
-      { error: createError?.message ?? 'Error al crear auditoría' },
+      { error: e instanceof Error ? e.message : 'Error al crear auditoría' },
       { status: 500 }
     );
   }
+  if (!control) {
+    return NextResponse.json({ error: 'Error al crear auditoría' }, { status: 500 });
+  }
 
   const controlId = control.id as string;
+  // No dejar una auditoría vacía creada.
+  const borrarControl = () =>
+    execute('delete from controles_inventario where id = $1::uuid', [controlId]).catch((e) =>
+      console.error('[auditoria] no se pudo borrar la auditoría vacía:', e)
+    );
 
   // Traer productos con diferencias en controles cerrados de esta sucursal
-  const { data: controlesCerrados, error: cerradosError } = await admin
-    .from('controles_inventario')
-    .select('id, tipo')
-    .eq('sucursal_id', parseInt(sucursalId, 10))
-    .eq('estado', 'cerrado');
+  const controlesCerrados = await query<{ id: string; tipo: string | null }>(
+    `select id, tipo from controles_inventario where sucursal_id = $1 and estado = 'cerrado'`,
+    [parseInt(sucursalId, 10)]
+  ).catch(() => null);
 
   let totalInsertados = 0;
 
-  if (!cerradosError && controlesCerrados && controlesCerrados.length > 0) {
+  if (controlesCerrados && controlesCerrados.length > 0) {
     const idsCerrados = controlesCerrados
       .filter((c) => esControlOrigenParaAuditar(c))
       .map((c) => c.id);
@@ -333,11 +317,10 @@ export async function POST(request: Request) {
     if (idsCerrados.length > 0) {
       let detallesConDif: DetalleConDiferencia[];
       try {
-        detallesConDif = await cargarDetallesCerradosParaAuditoria(admin, idsCerrados);
+        detallesConDif = await cargarDetallesCerradosParaAuditoria(idsCerrados);
       } catch (difError) {
         const msg = difError instanceof Error ? difError.message : 'Error al buscar diferencias';
-        // No dejar una auditoría vacía creada.
-        await admin.from('controles_inventario').delete().eq('id', controlId);
+        await borrarControl();
         return NextResponse.json(
           { error: `Error al buscar diferencias para auditoría: ${msg}` },
           { status: 500 }
@@ -403,7 +386,7 @@ export async function POST(request: Request) {
         const subrubroPorCodplex = new Map<string, number | null>();
         if (codplexIds.length > 0) {
           try {
-            psicotropicosIds = await cargarPsicotropicosIds(admin, codplexIds);
+            psicotropicosIds = await cargarPsicotropicosIds(codplexIds);
           } catch (medsError) {
             const msg = medsError instanceof Error ? medsError.message : 'Error en medicamentos';
             return NextResponse.json(
@@ -415,7 +398,7 @@ export async function POST(request: Request) {
           const unicosMeds = Array.from(
             new Set(codplexIds.map((id) => idProductoCanonico(id)).filter(Boolean))
           );
-          const { fichas: fichasSub } = await getFichasMedicamento(admin, unicosMeds);
+          const { fichas: fichasSub } = await getFichasMedicamento(unicosMeds);
           for (const [codplex, f] of fichasSub) {
             for (const k of clavesProductoId(codplex)) {
               subrubroPorCodplex.set(k, f.idsubrubro);
@@ -584,13 +567,13 @@ export async function POST(request: Request) {
         }));
 
         if (filasInsert.length > 0) {
-          const { error: insertError } = await admin
-            .from('controles_inventario_detalle')
-            .insert(filasInsert);
-          if (insertError) {
-            await admin.from('controles_inventario').delete().eq('id', controlId);
+          try {
+            await insertRows('controles_inventario_detalle', filasInsert);
+          } catch (insertError) {
+            await borrarControl();
+            const msg = insertError instanceof Error ? insertError.message : String(insertError);
             return NextResponse.json(
-              { error: `Error al cargar productos de auditoría: ${insertError.message}` },
+              { error: `Error al cargar productos de auditoría: ${msg}` },
               { status: 500 }
             );
           }
@@ -598,14 +581,17 @@ export async function POST(request: Request) {
             .map((d) => d.id)
             .filter((detalleId): detalleId is string => Boolean(detalleId));
           if (detalleIdsAuditados.length > 0) {
-            const { error: marcarAuditadoError } = await admin
-              .from('controles_inventario_detalle')
-              .update({ auditado: 1 })
-              .in('id', detalleIdsAuditados);
-            if (marcarAuditadoError) {
-              await admin.from('controles_inventario').delete().eq('id', controlId);
+            try {
+              await execute(
+                'update controles_inventario_detalle set auditado = 1 where id = any($1::uuid[])',
+                [detalleIdsAuditados]
+              );
+            } catch (marcarAuditadoError) {
+              await borrarControl();
+              const msg =
+                marcarAuditadoError instanceof Error ? marcarAuditadoError.message : String(marcarAuditadoError);
               return NextResponse.json(
-                { error: `Error al marcar ítems auditados: ${marcarAuditadoError.message}` },
+                { error: `Error al marcar ítems auditados: ${msg}` },
                 { status: 500 }
               );
             }
@@ -617,7 +603,7 @@ export async function POST(request: Request) {
   }
 
   if (totalInsertados === 0) {
-    await admin.from('controles_inventario').delete().eq('id', controlId);
+    await borrarControl();
     return NextResponse.json(
       {
         error:

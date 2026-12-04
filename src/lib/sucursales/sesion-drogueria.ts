@@ -1,4 +1,3 @@
-import { createAdminClient } from '@/lib/supabase/server';
 import { esSucursalDrogueria, esSucursalDrogueriaPorId } from '@/lib/sucursales/drogueria';
 import { getSucursalSession } from '@/lib/sucursales/sucursal-session';
 
@@ -13,6 +12,5 @@ export async function esSesionDrogueria(): Promise<boolean> {
   if (Number.isNaN(sucursalNum)) return false;
   if (esSucursalDrogueriaPorId(sucursalNum)) return true;
 
-  const admin = await createAdminClient();
-  return esSucursalDrogueria(admin, sucursalNum);
+  return esSucursalDrogueria(sucursalNum);
 }

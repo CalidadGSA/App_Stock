@@ -1,7 +1,7 @@
 require('dotenv').config();
 
 const { pool, dbType } = require('../../db'); // MySQL (base externa)
-const { getSupabaseAdmin } = require('../../lib/supabaseAdmin'); // Supabase (interna)
+const { query, insertRows, upsertRows } = require('../../lib/db/app-db-cjs.cjs'); // Base de la app (interna)
 
 const SYNC_LIMIT = parseInt(process.env.SYNC_LIMIT || '0', 10);
 const BATCH_SIZE = parseInt(process.env.BATCH_SIZE_SUCURSALES || '5000', 10);
@@ -34,7 +34,7 @@ let syncState = {
 };
 
 /**
- * Sincroniza sucursales desde la base externa (MySQL) hacia Supabase.
+ * Sincroniza sucursales desde la base externa (MySQL) hacia la base de la app.
  * Soporta modos:
  *  - ALL  → todos los registros
  *  - LAST → últimos N registros según Sucursal
@@ -44,8 +44,6 @@ async function syncLegacyToSupabase({ mode, limit: limitParam } = {}) {
     console.warn('⚠️ syncLegacyToSupabase llamado con dbType !== mysql, se omite.');
     return { processed: 0, total: 0, duration: 0 };
   }
-
-  const supabase = getSupabaseAdmin();
 
   const requestedMode = (mode || process.env.SYNC_MODE || 'ALL').toUpperCase();
   let SYNC_MODE_LOCAL = requestedMode;
@@ -80,30 +78,17 @@ async function syncLegacyToSupabase({ mode, limit: limitParam } = {}) {
       `🔧 Modo: ${SYNC_MODE_LOCAL}, SYNC_LIMIT: ${SYNC_LIMIT}, limit param: ${limitParam}`
     );
 
-    // Marcamos estado inicial en Supabase
-    {
-      const { error } = await supabase
-        .from('sync_status')
-        .upsert(
-          { key: 'sucursales', completed: false },
-          { onConflict: 'key' }
-        );
-      if (error) {
-        throw error;
-      }
-    }
+    // Marcamos estado inicial en la base de la app
+    await upsertRows('sync_status', [{ key: 'sucursales', completed: false }], ['key']);
 
-    {
-      const { error } = await supabase.from('audit_log').insert({
+    await insertRows('audit_log', [
+      {
         entity: 'sucursales',
         action: 'sync',
         status: 'START',
         message: 'Inicio sincronización sucursales',
-      });
-      if (error) {
-        throw error;
-      }
-    }
+      },
+    ]);
 
     const [countRows] = await pool.query(
       'SELECT COUNT(*) AS total FROM sucursales'
@@ -189,17 +174,13 @@ async function syncLegacyToSupabase({ mode, limit: limitParam } = {}) {
         );
 
         const sucursalIds = rows.map((r) => r.sucursal);
-        const { data: existentes, error: fetchExistentesError } = await supabase
-          .from('sucursales')
-          .select('sucursal, contraseña')
-          .in('sucursal', sucursalIds);
-
-        if (fetchExistentesError) {
-          throw fetchExistentesError;
-        }
+        const existentes = await query(
+          'select sucursal, "contraseña" from sucursales where sucursal = any($1::int[])',
+          [sucursalIds]
+        );
 
         const passwordById = new Map(
-          (existentes ?? []).map((e) => [
+          existentes.map((e) => [
             Number(e.sucursal),
             e.contraseña != null && String(e.contraseña).length > 0
               ? String(e.contraseña)
@@ -261,13 +242,7 @@ async function syncLegacyToSupabase({ mode, limit: limitParam } = {}) {
           break;
         }
 
-        const { error: upsertError } = await supabase
-          .from('sucursales')
-          .upsert(batchToInsert, { onConflict: 'sucursal' });
-
-        if (upsertError) {
-          throw upsertError;
-        }
+        await upsertRows('sucursales', batchToInsert, ['sucursal']);
 
         lastSucursal = lastSucursalInBatch;
         syncState.processed += processedInBatch;
@@ -282,31 +257,18 @@ async function syncLegacyToSupabase({ mode, limit: limitParam } = {}) {
       }
     }
 
-    {
-      const { error } = await supabase
-        .from('sync_status')
-        .upsert(
-          { key: 'sucursales', completed: true },
-          { onConflict: 'key' }
-        );
-      if (error) {
-        throw error;
-      }
-    }
+    await upsertRows('sync_status', [{ key: 'sucursales', completed: true }], ['key']);
 
     syncState.completed = true;
 
-    {
-      const { error } = await supabase.from('audit_log').insert({
+    await insertRows('audit_log', [
+      {
         entity: 'sucursales',
         action: 'sync',
         status: 'SUCCESS',
         message: `Sync sucursales completado — ${syncState.processed} registros sincronizados`,
-      });
-      if (error) {
-        throw error;
-      }
-    }
+      },
+    ]);
 
     const duration = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(
@@ -321,21 +283,17 @@ async function syncLegacyToSupabase({ mode, limit: limitParam } = {}) {
   } catch (e) {
     console.error('🔥 Error sync sucursales:', e);
 
-    const supabase = getSupabaseAdmin();
+    // Si estas escrituras fallan, se relanza igual el error original del sync.
+    await upsertRows('sync_status', [{ key: 'sucursales', completed: false }], ['key']).catch(() => undefined);
 
-    await supabase
-      .from('sync_status')
-      .upsert(
-        { key: 'sucursales', completed: false },
-        { onConflict: 'key' }
-      );
-
-    await supabase.from('audit_log').insert({
-      entity: 'sucursales',
-      action: 'sync',
-      status: 'ERROR',
-      message: e.message || String(e),
-    });
+    await insertRows('audit_log', [
+      {
+        entity: 'sucursales',
+        action: 'sync',
+        status: 'ERROR',
+        message: e.message || String(e),
+      },
+    ]).catch(() => undefined);
 
     throw e;
   } finally {

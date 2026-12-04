@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, insertRows, queryOne } from '@/lib/db/app-db';
 import { canSeeAllInventarioTipos, getOperadorRbacContext } from '@/lib/auth/rbac';
 import {
   MAX_STOCK_REAL_CAJAS,
@@ -20,6 +20,34 @@ import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 import { valorizarYGuardarControl } from '@/lib/inventario/valorizar-control';
 import { cargarPeriodosAjustados, periodoYaAjustado } from '@/lib/inventario/periodos-ajustados';
 import { ymdDesdeIsoArgentina } from '@/lib/utils';
+
+type ControlParaDetalle = {
+  estado: string;
+  sucursal_id: number;
+  origen: string | null;
+  tipo: string | null;
+  categoria_macro: string | null;
+  descripcion: string | null;
+  fecha_fin: string | null;
+};
+
+/** Cabecera del control, o null si no existe (o el id no es un uuid válido). */
+function cargarControl(controlId: string): Promise<ControlParaDetalle | null> {
+  return queryOne<ControlParaDetalle>(
+    `select estado, sucursal_id, origen, tipo, categoria_macro, descripcion, fecha_fin
+       from controles_inventario
+      where id = $1::uuid
+      limit 1`,
+    [controlId]
+  ).catch(() => null);
+}
+
+function tocarControl(controlId: string, ahoraIso: string): Promise<unknown> {
+  return execute('update controles_inventario set updated_at = $2::timestamptz where id = $1::uuid', [
+    controlId,
+    ahoraIso,
+  ]).catch((e) => console.error('[inventario/detalles] updated_at:', e));
+}
 
 interface DetalleBody {
   producto_id_sistema: string;
@@ -59,14 +87,8 @@ export async function POST(
   const sucursalId = await getSucursalIdSesion();
   const esAdmin = canSeeAllInventarioTipos(rbac);
 
-  const admin = await createAdminClient();
-
   // Verificar que el control pertenece a la sucursal y está en progreso
-  const { data: control } = await admin
-    .from('controles_inventario')
-    .select('estado, sucursal_id, origen, tipo, categoria_macro, descripcion')
-    .eq('id', controlId)
-    .single();
+  const control = await cargarControl(controlId);
 
   if (!control) return NextResponse.json({ error: 'Control no encontrado' }, { status: 404 });
   const tipoControl = inferirTipoControlInventario(control);
@@ -147,38 +169,43 @@ export async function POST(
     conDiferencias = 1;
   }
 
-  const { data, error } = await admin
-    .from('controles_inventario_detalle')
-    .insert({
-      control_id: controlId,
-      producto_id_sistema: body.producto_id_sistema,
-      codigo_barras: body.codigo_barras ?? null,
-      descripcion: body.descripcion,
-      presentacion: body.presentacion ?? null,
-      laboratorio: body.laboratorio ?? null,
-      sector: body.sector ?? null,
-      modulo: body.modulo ?? null,
-      fila: body.fila ?? null,
-      posicion: body.posicion ?? null,
-      stock_sistema: body.stock_sistema,
-      stock_sist_cajas: sistCajas,
-      stock_sist_unidades: sistUnidades,
-      stock_real_cajas: cajas,
-      stock_real_unidades: unidadesSueltas,
-      stock_real: body.stock_real,
-      estado,
-      con_diferencias: conDiferencias,
-      auditado,
-      ajustado: 0,
-      verificado: 0,
-    })
-    .select()
-    .single();
-
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  let data: Record<string, unknown> | undefined;
+  try {
+    [data] = await insertRows(
+      'controles_inventario_detalle',
+      [
+        {
+          control_id: controlId,
+          producto_id_sistema: body.producto_id_sistema,
+          codigo_barras: body.codigo_barras ?? null,
+          descripcion: body.descripcion,
+          presentacion: body.presentacion ?? null,
+          laboratorio: body.laboratorio ?? null,
+          sector: body.sector ?? null,
+          modulo: body.modulo ?? null,
+          fila: body.fila ?? null,
+          posicion: body.posicion ?? null,
+          stock_sistema: body.stock_sistema,
+          stock_sist_cajas: sistCajas,
+          stock_sist_unidades: sistUnidades,
+          stock_real_cajas: cajas,
+          stock_real_unidades: unidadesSueltas,
+          stock_real: body.stock_real,
+          estado,
+          con_diferencias: conDiferencias,
+          auditado,
+          ajustado: 0,
+          verificado: 0,
+        },
+      ],
+      { returning: '*' }
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
 
   // Actualizar updated_at del control
-  await admin.from('controles_inventario').update({ updated_at: new Date().toISOString() }).eq('id', controlId);
+  await tocarControl(controlId, new Date().toISOString());
 
   return NextResponse.json({ data }, { status: 201 });
 }
@@ -195,13 +222,7 @@ export async function PATCH(
   const sucursalId = await getSucursalIdSesion();
   const esAdmin = canSeeAllInventarioTipos(rbac);
 
-  const admin = await createAdminClient();
-
-  const { data: control } = await admin
-    .from('controles_inventario')
-    .select('estado, sucursal_id, origen, tipo, categoria_macro, descripcion, fecha_fin')
-    .eq('id', controlId)
-    .single();
+  const control = await cargarControl(controlId);
 
   if (!control) return NextResponse.json({ error: 'Control no encontrado' }, { status: 404 });
   const tipoControl = inferirTipoControlInventario(control);
@@ -256,15 +277,27 @@ export async function PATCH(
   }
 
   // Obtener stock de sistema actual de la fila para recalcular diferencias
-  const { data: detalleActual } = await admin
-    .from('controles_inventario_detalle')
-    .select(
-      'stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, stock_sistema, verificado, estado, ajustado, producto_id_sistema, codigo_barras'
-    )
-    .eq('id', body.detalle_id)
-    // El detalle debe pertenecer al control validado arriba (evita editar líneas de otro control/sucursal).
-    .eq('control_id', controlId)
-    .maybeSingle();
+  const detalleActual = await queryOne<{
+    stock_sist_cajas: number | null;
+    stock_sist_unidades: number | null;
+    stock_real_cajas: number | null;
+    stock_real_unidades: number | null;
+    stock_sistema: number | null;
+    verificado: number | null;
+    estado: string | null;
+    ajustado: number | null;
+    producto_id_sistema: string | null;
+    codigo_barras: string | null;
+  }>(
+    `select stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, stock_sistema,
+            verificado, estado, ajustado, producto_id_sistema, codigo_barras
+       from controles_inventario_detalle
+      where id = $1::uuid
+        -- El detalle debe pertenecer al control validado arriba (evita editar líneas de otro control/sucursal).
+        and control_id = $2::uuid
+      limit 1`,
+    [body.detalle_id, controlId]
+  ).catch(() => null);
 
   if (!detalleActual) {
     return NextResponse.json({ error: 'Detalle no encontrado' }, { status: 404 });
@@ -302,7 +335,7 @@ export async function PATCH(
       (actual.stock_real_unidades ?? 0) === (detalleActual.stock_sist_unidades ?? 0);
     if (sinDiferencia && control.estado === 'cerrado' && control.fecha_fin) {
       const dia = ymdDesdeIsoArgentina(control.fecha_fin);
-      const periodos = await cargarPeriodosAjustados(admin, {
+      const periodos = await cargarPeriodosAjustados({
         sucursalId: control.sucursal_id,
         desde: dia,
         hasta: dia,
@@ -422,44 +455,46 @@ export async function PATCH(
           : (detalleActual?.verificado === 1 ? 1 : 0));
 
   const ahora = new Date().toISOString();
-  const cambios = {
-    stock_sistema: stockSistemaRecalculado,
-    stock_sist_cajas: sistCajas,
-    stock_sist_unidades: sistUnidades,
-    stock_real_cajas: cajas,
-    stock_real_unidades: unidadesSueltasFinal,
-    stock_real: stockRealRecalculado,
-    estado,
-    con_diferencias: conDiferencias,
-    auditado,
-    verificado: verificadoFinal,
-  };
-  const actualizar = (valores: Record<string, unknown>) =>
-    admin
-      .from('controles_inventario_detalle')
-      .update(valores)
-      .eq('id', body.detalle_id)
-      .eq('control_id', controlId)
-      .select()
-      .single();
 
-  // Quién y cuándo corrigió la línea (la fecha de conteo no se toca). Sin la migración 049 se guarda
-  // la corrección igual, sin esos datos.
-  let { data, error } = await actualizar({
-    ...cambios,
-    editado_por: rbac.operador.idoperador ?? null,
-    editado_at: ahora,
-  });
-  if (error?.message?.includes('editado_')) ({ data, error } = await actualizar(cambios));
-
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  // Quién y cuándo corrigió la línea (la fecha de conteo no se toca).
+  let data: Record<string, unknown> | null;
+  try {
+    data = await queryOne(
+      `update controles_inventario_detalle
+          set stock_sistema = $3, stock_sist_cajas = $4, stock_sist_unidades = $5,
+              stock_real_cajas = $6, stock_real_unidades = $7, stock_real = $8,
+              estado = $9, con_diferencias = $10, auditado = $11, verificado = $12,
+              editado_por = $13, editado_at = $14::timestamptz
+        where id = $1::uuid and control_id = $2::uuid
+        returning *`,
+      [
+        body.detalle_id,
+        controlId,
+        stockSistemaRecalculado,
+        sistCajas,
+        sistUnidades,
+        cajas,
+        unidadesSueltasFinal,
+        stockRealRecalculado,
+        estado,
+        conDiferencias,
+        auditado,
+        verificadoFinal,
+        rbac.operador.idoperador ?? null,
+        ahora,
+      ]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
+  if (!data) return NextResponse.json({ error: 'Detalle no encontrado' }, { status: 500 });
 
   // Actualizar updated_at del control
-  await admin.from('controles_inventario').update({ updated_at: ahora }).eq('id', controlId);
+  await tocarControl(controlId, ahora);
 
   // Control ya cerrado: los KPIs y el tablero usan la valorización guardada al cerrarlo, así que
   // se recalcula con la línea corregida (si no, quedaba la diferencia de antes de la edición).
-  if (control.estado === 'cerrado') await valorizarYGuardarControl(admin, controlId, ahora);
+  if (control.estado === 'cerrado') await valorizarYGuardarControl(controlId, ahora);
 
   return NextResponse.json({ data });
 }
@@ -479,12 +514,7 @@ export async function DELETE(
   const detalleId = new URL(request.url).searchParams.get('detalle_id');
   if (!detalleId) return NextResponse.json({ error: 'detalle_id requerido' }, { status: 400 });
 
-  const admin = await createAdminClient();
-  const { data: control } = await admin
-    .from('controles_inventario')
-    .select('estado, sucursal_id, origen, tipo, categoria_macro, descripcion')
-    .eq('id', controlId)
-    .single();
+  const control = await cargarControl(controlId);
 
   if (!control) return NextResponse.json({ error: 'Control no encontrado' }, { status: 404 });
   const tipoControl = inferirTipoControlInventario(control);
@@ -503,18 +533,20 @@ export async function DELETE(
   }
   if (control.estado !== 'en_progreso') return NextResponse.json({ error: 'Control cerrado' }, { status: 400 });
 
-  const { data: borrados, error } = await admin
-    .from('controles_inventario_detalle')
-    .delete()
-    .eq('id', detalleId)
-    .eq('control_id', controlId)
-    .select('id');
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  if (!borrados || borrados.length === 0) {
+  let borrados: number;
+  try {
+    borrados = await execute(
+      'delete from controles_inventario_detalle where id = $1::uuid and control_id = $2::uuid',
+      [detalleId, controlId]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
+  if (borrados === 0) {
     return NextResponse.json({ error: 'Detalle no encontrado' }, { status: 404 });
   }
 
-  await admin.from('controles_inventario').update({ updated_at: new Date().toISOString() }).eq('id', controlId);
+  await tocarControl(controlId, new Date().toISOString());
 
   return NextResponse.json({ ok: true });
 }

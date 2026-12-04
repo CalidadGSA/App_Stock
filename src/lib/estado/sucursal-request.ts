@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { queryOne } from '@/lib/db/app-db';
 import {
   getOperadorRbacContext,
   hasPermission,
@@ -54,16 +54,14 @@ export async function resolverSucursalEstado(
     if (!esAdmin) return err('Sin acceso a esa sucursal', 403);
     const nParam = parseInt(param, 10);
     if (!Number.isFinite(nParam) || !esSucursalVisibleEnLogin(nParam)) return err('sucursal_id inválido', 400);
-    const admin = await createAdminClient();
-    const { data: suc } = await admin
-      .from('sucursales')
-      .select('nombrefantasia')
-      .eq('sucursal', nParam)
-      .maybeSingle();
+    const suc = await queryOne<{ nombrefantasia: string | null }>(
+      'select nombrefantasia from sucursales where sucursal = $1',
+      [nParam]
+    );
     if (!suc) return err('Sucursal no encontrada', 404);
     sucursalId = nParam;
-    sucursalNombre = String((suc as { nombrefantasia?: string }).nombrefantasia ?? nParam);
-    esDrogueria = await esSucursalDrogueria(admin, nParam);
+    sucursalNombre = String(suc.nombrefantasia ?? nParam);
+    esDrogueria = await esSucursalDrogueria(nParam);
   }
   if (!Number.isFinite(sucursalId)) return err('Sucursal inválida', 400);
 

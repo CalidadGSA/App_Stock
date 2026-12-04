@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { queryOne } from '@/lib/db/app-db';
 import { canSeeAllInventarioTipos, getOperadorRbacContext } from '@/lib/auth/rbac';
 import { validarAccesoControlPorSucursal } from '@/lib/inventario/acceso-control-sucursal';
 import { cerrarControlInventario } from '@/lib/inventario/cerrar-control-inventario';
@@ -23,12 +23,21 @@ export async function POST(
   const sucursalId = await getSucursalIdSesion();
   const esAdmin = canSeeAllInventarioTipos(rbac);
 
-  const admin = await createAdminClient();
-  const { data: control } = await admin
-    .from('controles_inventario')
-    .select('estado, sucursal_id, categoria_macro, fecha_inicio, origen, tipo, descripcion')
-    .eq('id', controlId)
-    .single();
+  const control = await queryOne<{
+    estado: string;
+    sucursal_id: number;
+    categoria_macro: string | null;
+    fecha_inicio: string;
+    origen: string | null;
+    tipo: string | null;
+    descripcion: string | null;
+  }>(
+    `select estado, sucursal_id, categoria_macro, fecha_inicio, origen, tipo, descripcion
+       from controles_inventario
+      where id = $1::uuid
+      limit 1`,
+    [controlId]
+  ).catch(() => null);
 
   if (!control) return NextResponse.json({ error: 'Control no encontrado' }, { status: 404 });
   const tipoControl = inferirTipoControlInventario(control);
@@ -62,11 +71,7 @@ export async function POST(
       );
     }
     try {
-      await marcarNoControladosAuditoriaYLiberarOrigen(
-        admin,
-        controlId,
-        Number(control.sucursal_id)
-      );
+      await marcarNoControladosAuditoriaYLiberarOrigen(controlId, Number(control.sucursal_id));
     } catch (e) {
       console.error('marcar_no_controlados:', e);
       return NextResponse.json(
@@ -82,7 +87,7 @@ export async function POST(
   }
 
   const now = new Date().toISOString();
-  const result = await cerrarControlInventario(admin, controlId, {
+  const result = await cerrarControlInventario(controlId, {
     fechaCierreIso: now,
     consolidarDiferencias: true,
   });
@@ -92,7 +97,9 @@ export async function POST(
     return NextResponse.json({ error: result.message }, { status });
   }
 
-  const { data } = await admin.from('controles_inventario').select('*').eq('id', controlId).single();
+  const data = await queryOne('select * from controles_inventario where id = $1::uuid limit 1', [
+    controlId,
+  ]).catch(() => null);
 
   return NextResponse.json({ data });
 }

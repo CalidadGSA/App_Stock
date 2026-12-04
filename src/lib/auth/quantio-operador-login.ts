@@ -8,7 +8,7 @@ import {
   idOperadorQuantioDesdeLegacy,
   OPERADOR_FUENTE_QUANTIO,
 } from '@/lib/sucursales/drogueria';
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { execute, queryOne } from '@/lib/db/app-db';
 
 export type OperadorQuantioValidado = {
   idoperador: number;
@@ -93,25 +93,26 @@ export async function validarOperadorQuantioLive(
 }
 
 /** Fallback: operadores ya sincronizados a Supabase (fuente=quantio). */
-export async function validarOperadorQuantioEnSupabase(
-  admin: SupabaseClient,
+export async function validarOperadorQuantioEnBase(
   operador: string,
   codigo: number
 ): Promise<OperadorQuantioValidado | null> {
-  const { data, error } = await admin
-    .from('operadores')
-    .select('idoperador, operador, nombrecompleto, codigo, activo, rol, fuente')
-    .eq('fuente', OPERADOR_FUENTE_QUANTIO)
-    .eq('operador', operador)
-    .eq('codigo', codigo)
-    .eq('activo', 'S')
-    .maybeSingle();
-
-  if (error) {
-    if (error.message?.includes('fuente')) {
-      return null;
-    }
-    console.warn('validarOperadorQuantioEnSupabase:', error.message);
+  let data: {
+    idoperador: number;
+    operador: string;
+    nombrecompleto: string | null;
+    rol: string | null;
+  } | null;
+  try {
+    data = await queryOne(
+      `select idoperador, operador, nombrecompleto, rol::text as rol
+         from operadores
+        where fuente = $1 and operador = $2 and codigo = $3 and activo = 'S'
+        limit 1`,
+      [OPERADOR_FUENTE_QUANTIO, operador, codigo]
+    );
+  } catch (e) {
+    console.warn('validarOperadorQuantioEnBase:', e instanceof Error ? e.message : e);
     return null;
   }
   if (!data) return null;
@@ -141,51 +142,38 @@ export async function validarOperadorQuantioEnSupabase(
  * toca, igual que en el camino de onze_center. `Administrador` de `plexdr.usuarios` no se usa
  * para dar permisos; un usuario nuevo entra con el rol mínimo hasta que alguien se lo cambie.
  */
-export async function upsertOperadorQuantioEnSupabase(
-  admin: SupabaseClient,
+export async function upsertOperadorQuantio(
   op: OperadorQuantioValidado
 ): Promise<{ rol: RolOperador; app_role_id: number | null }> {
-  const { data: existente } = await admin
-    .from('operadores')
-    .select('idoperador, rol, app_role_id')
-    .eq('idoperador', op.idoperador)
-    .maybeSingle();
-
-  const fila = existente as { rol?: string | null; app_role_id?: number | null } | null;
+  const fila = await queryOne<{ rol: string | null; app_role_id: number | null }>(
+    'select rol::text as rol, app_role_id from operadores where idoperador = $1',
+    [op.idoperador]
+  );
 
   if (fila) {
-    // Solo datos de identidad: rol y app_role_id quedan como están en Supabase.
-    await admin
-      .from('operadores')
-      .update({
-        operador: op.operador,
-        nombrecompleto: op.nombrecompleto,
-        codigo: op.codigo,
-        activo: op.activo,
-      })
-      .eq('idoperador', op.idoperador)
-      .eq('fuente', OPERADOR_FUENTE_QUANTIO);
+    // Solo datos de identidad: rol y app_role_id quedan como están en la base de la app.
+    // Como antes, un error acá no corta el login.
+    await execute(
+      `update operadores set operador = $1, nombrecompleto = $2, codigo = $3, activo = $4
+        where idoperador = $5 and fuente = $6`,
+      [op.operador, op.nombrecompleto, op.codigo, op.activo, op.idoperador, OPERADOR_FUENTE_QUANTIO]
+    ).catch((e: unknown) => console.warn('upsertOperadorQuantio (update):', e instanceof Error ? e.message : e));
 
     const rol = (String(fila.rol ?? '').trim() || 'operador_sucursal') as RolOperador;
     return {
       rol,
-      app_role_id: fila.app_role_id ?? (await resolverAppRoleIdPorRol(admin, rol)),
+      app_role_id: fila.app_role_id ?? (await resolverAppRoleIdPorRol(rol)),
     };
   }
 
   const rol: RolOperador = 'operador_sucursal';
-  const appRoleId = await resolverAppRoleIdPorRol(admin, rol);
+  const appRoleId = await resolverAppRoleIdPorRol(rol);
 
-  await admin.from('operadores').insert({
-    idoperador: op.idoperador,
-    operador: op.operador,
-    nombrecompleto: op.nombrecompleto,
-    codigo: op.codigo,
-    activo: op.activo,
-    fuente: OPERADOR_FUENTE_QUANTIO,
-    rol,
-    app_role_id: appRoleId,
-  });
+  await execute(
+    `insert into operadores (idoperador, operador, nombrecompleto, codigo, activo, fuente, rol, app_role_id)
+     values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [op.idoperador, op.operador, op.nombrecompleto, op.codigo, op.activo, OPERADOR_FUENTE_QUANTIO, rol, appRoleId]
+  ).catch((e: unknown) => console.warn('upsertOperadorQuantio (insert):', e instanceof Error ? e.message : e));
 
   return { rol, app_role_id: appRoleId };
 }

@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
 import { getOperadorSession } from '@/lib/auth/session';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 import { detectarVentasPosteriores } from '@/lib/vencimientos/ventas-posteriores';
@@ -46,8 +45,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Sucursal no seleccionada' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
-  const res = await detectarVentasPosteriores(admin, sucursalId, detalleIds);
+  const res = await detectarVentasPosteriores(sucursalId, detalleIds);
 
   // Si la base legacy no responde, la pantalla sigue funcionando sin los badges.
   if (!res.ok) {

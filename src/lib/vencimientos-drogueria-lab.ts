@@ -1,13 +1,10 @@
 import { macroDesdeCategoriaStock } from '@/lib/inventario/categoria-stock';
-import type { createAdminClient } from '@/lib/supabase/server';
 import {
   esProductoControlado,
   nombreIndicaEstupefaciente,
   normalizarIdPsicofarmaco,
 } from '@/lib/medicamentos/clasificacion-controlados';
 import { fechaHoyArgentinaYmd, ymdDesdeIsoArgentina } from '@/lib/utils';
-
-type AdminClient = Awaited<ReturnType<typeof createAdminClient>>;
 
 /** Valor interno del filtro «Sin droguería asignada». */
 export const SIN_DROGUERIA_ASIGNADA = '__sin_drogueria_asignada__';
@@ -19,41 +16,6 @@ export const FILTRO_TRAZABLES = '__trazables__';
 
 export const TRAZABLE_LABEL = 'Trazable';
 export const FILTRO_TRAZABLES_LABEL = 'Trazables';
-
-/**
- * Carga el set de productos trazables (tabla `trazables.idproducto`).
- * Si la tabla no existe o falla, devuelve set vacío.
- */
-export async function cargarIdsTrazables(admin: AdminClient): Promise<Set<number>> {
-  const out = new Set<number>();
-  const chunkSize = 1000;
-  let from = 0;
-
-  while (true) {
-    const { data, error } = await admin
-      .from('trazables')
-      .select('idproducto')
-      .range(from, from + chunkSize - 1);
-
-    if (error) {
-      console.warn('cargarIdsTrazables:', error.message);
-      break;
-    }
-
-    const batch = data ?? [];
-    if (batch.length === 0) break;
-
-    for (const row of batch) {
-      const id = Number((row as { idproducto?: number }).idproducto);
-      if (Number.isFinite(id) && id > 0) out.add(id);
-    }
-
-    if (batch.length < chunkSize) break;
-    from += chunkSize;
-  }
-
-  return out;
-}
 
 export function esProductoTrazable(
   productoIdSistema: string | number | null | undefined,
@@ -281,37 +243,6 @@ export function esPsicotropicoOEstupefacienteParaBulto(
   return nombre.length > 0;
 }
 
-export async function cargarMapaDrogueriaPorCodlab(admin: AdminClient) {
-  const { data, error } = await admin
-    .from('vencimientos_drogueria_laboratorio')
-    .select('drogueria, laboratorio, codlab')
-    .order('drogueria')
-    .order('laboratorio');
-
-  if (error) {
-    throw new Error(error.message);
-  }
-
-  const rows = (data ?? []) as DrogueriaLaboratorioRow[];
-  const porCodlab = new Map<number, DrogueriaLaboratorioRow>();
-  const droguerias = new Set<string>();
-
-  for (const r of rows) {
-    const codlab = Number(r.codlab);
-    if (!Number.isFinite(codlab)) continue;
-    porCodlab.set(codlab, {
-      drogueria: String(r.drogueria ?? '').trim(),
-      laboratorio: String(r.laboratorio ?? '').trim(),
-      codlab,
-    });
-    if (r.drogueria) droguerias.add(String(r.drogueria).trim());
-  }
-
-  return {
-    porCodlab,
-    droguerias: Array.from(droguerias).sort((a, b) => a.localeCompare(b, 'es')),
-  };
-}
 
 
 

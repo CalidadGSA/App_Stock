@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, insertRows } from '@/lib/db/app-db';
 import { requirePermission } from '@/lib/auth/rbac';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 import { isPadronDatabaseConfigured } from '@/lib/padron-final-db';
@@ -9,7 +9,6 @@ import {
 } from '@/lib/inventario/inventario-laboratorio';
 
 const PERMISO = 'inventario.laboratorio';
-const LOTE_INSERT = 1000;
 
 /** Prefijo de `descripcion`: deja el laboratorio visible en el listado de inventarios. */
 const PREFIJO_DESCRIPCION_LABORATORIO = 'Inventario por laboratorio — ';
@@ -71,32 +70,39 @@ export async function POST(request: Request) {
   const extra = String(body.descripcion ?? '').trim();
   const descripcion = `${PREFIJO_DESCRIPCION_LABORATORIO}${productos[0].laboratorio}${extra ? ` · ${extra}` : ''}`;
 
-  const admin = await createAdminClient();
   // Origen auditoría: lo hace auditoría, y sus diferencias no vuelven a la auditoría de stock
   // (ver `esControlOrigenParaAuditar` / `esTipoOrigenDiferenciasParaAuditoria`).
-  const { data: control, error: createError } = await admin
-    .from('controles_inventario')
-    .insert({
-      sucursal_id: parseInt(sucursalId, 10),
-      usuario_id: operador.idoperador,
-      origen: 'Auditoria',
-      tipo: 'laboratorio',
-      descripcion,
-    })
-    .select()
-    .single();
-  if (createError || !control) {
+  let control: { id: string } | undefined;
+  try {
+    [control] = await insertRows<{ id: string }>(
+      'controles_inventario',
+      [
+        {
+          sucursal_id: parseInt(sucursalId, 10),
+          usuario_id: operador.idoperador,
+          origen: 'Auditoria',
+          tipo: 'laboratorio',
+          descripcion,
+        },
+      ],
+      { returning: 'id' }
+    );
+  } catch (e) {
     return NextResponse.json(
-      { error: createError?.message ?? 'Error al crear el inventario' },
+      { error: e instanceof Error ? e.message : 'Error al crear el inventario' },
       { status: 500 }
     );
   }
+  if (!control) {
+    return NextResponse.json({ error: 'Error al crear el inventario' }, { status: 500 });
+  }
+  const controlId = control.id;
 
   // Sin stock precargado: se consulta en vivo al abrir cada producto (como la auditoría).
   // fecha_registro escalonada para conservar el orden alfabético al recargar.
   const baseMs = Date.now();
   const filas = productos.map((p, i) => ({
-    control_id: control.id,
+    control_id: controlId,
     producto_id_sistema: p.idproducto,
     codigo_barras: p.codebar,
     descripcion: p.producto,
@@ -111,17 +117,13 @@ export async function POST(request: Request) {
     fecha_registro: new Date(baseMs + i).toISOString(),
   }));
 
-  for (let i = 0; i < filas.length; i += LOTE_INSERT) {
-    const { error } = await admin.from('controles_inventario_detalle').insert(filas.slice(i, i + LOTE_INSERT));
-    if (error) {
-      await admin.from('controles_inventario_detalle').delete().eq('control_id', control.id);
-      await admin.from('controles_inventario').delete().eq('id', control.id);
-      return NextResponse.json(
-        { error: `Error al cargar los productos: ${error.message}` },
-        { status: 500 }
-      );
-    }
+  try {
+    await insertRows('controles_inventario_detalle', filas);
+  } catch (e) {
+    await execute('delete from controles_inventario where id = $1::uuid', [controlId]).catch(() => undefined);
+    const msg = e instanceof Error ? e.message : String(e);
+    return NextResponse.json({ error: `Error al cargar los productos: ${msg}` }, { status: 500 });
   }
 
-  return NextResponse.json({ data: { id: control.id }, productos: filas.length }, { status: 201 });
+  return NextResponse.json({ data: { id: controlId }, productos: filas.length }, { status: 201 });
 }

@@ -2,8 +2,8 @@ import { getOperadorSession } from '@/lib/auth/session';
 import { requirePermission } from '@/lib/auth/rbac';
 import { parsearDirecciones } from '@/lib/microsoft/correo';
 import { resolverEmailInformes, type OrigenEmailInformes } from '@/lib/sucursales/email-informes';
-import { filtroSucursalesExcluidasLogin } from '@/lib/sucursales/login-sucursales';
-import { createAdminClient } from '@/lib/supabase/server';
+import { SUCURSALES_EXCLUIDAS_LOGIN } from '@/lib/sucursales/login-sucursales';
+import { query, queryOne } from '@/lib/db/app-db';
 import { NextRequest, NextResponse } from 'next/server';
 
 export type CorreoSucursalRow = {
@@ -19,8 +19,6 @@ export type CorreoSucursalRow = {
 
 type Fila = { sucursal: number; nombrefantasia: string | null; email: string | null; email_informes: string | null };
 
-const FALTA_MIGRACION =
-  'Falta la columna sucursales.email_informes. Aplicá la migración 048_sucursales_email_informes.sql en Supabase.';
 
 function aRow(r: Fila): CorreoSucursalRow {
   const destino = resolverEmailInformes(r.email_informes, r.email);
@@ -42,22 +40,18 @@ export async function GET() {
   const guard = await requirePermission('admin.correos_sucursales');
   if (!guard.ok) return guard.response;
 
-  const admin = await createAdminClient();
-  const { data, error } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia, email, email_informes')
-    .eq('activa', true)
-    .not('sucursal', 'in', filtroSucursalesExcluidasLogin())
-    .order('sucursal');
-
-  if (error) {
-    if (error.message?.includes('email_informes')) {
-      return NextResponse.json({ error: FALTA_MIGRACION }, { status: 503 });
-    }
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  try {
+    const data = await query<Fila>(
+      `select sucursal, nombrefantasia, email, email_informes
+         from sucursales
+        where activa and sucursal <> all($1::int[])
+        order by sucursal`,
+      [SUCURSALES_EXCLUIDAS_LOGIN]
+    );
+    return NextResponse.json({ data: data.map(aRow) });
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
-
-  return NextResponse.json({ data: ((data ?? []) as Fila[]).map(aRow) });
 }
 
 /** PATCH /api/admin/sucursales/correos — `{ sucursal_id, email_informes }` (vacío lo borra). */
@@ -87,22 +81,18 @@ export async function PATCH(request: NextRequest) {
   }
   const direcciones = parsearDirecciones(partes.join(','));
 
-  const admin = await createAdminClient();
-  const { data, error } = await admin
-    .from('sucursales')
-    .update({ email_informes: direcciones.length ? direcciones.join(', ') : null })
-    .eq('sucursal', sucursalId)
-    .eq('activa', true)
-    .select('sucursal, nombrefantasia, email, email_informes')
-    .maybeSingle();
-
-  if (error) {
-    if (error.message?.includes('email_informes')) {
-      return NextResponse.json({ error: FALTA_MIGRACION }, { status: 503 });
-    }
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  let data: Fila | null;
+  try {
+    data = await queryOne<Fila>(
+      `update sucursales set email_informes = $1
+        where sucursal = $2 and activa
+        returning sucursal, nombrefantasia, email, email_informes`,
+      [direcciones.length ? direcciones.join(', ') : null, sucursalId]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
   if (!data) return NextResponse.json({ error: 'Sucursal no encontrada o inactiva' }, { status: 404 });
 
-  return NextResponse.json({ data: aRow(data as Fila) });
+  return NextResponse.json({ data: aRow(data) });
 }

@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, queryOne } from '@/lib/db/app-db';
 
 export type AppMaintenanceStatus = {
   isActive: boolean;
@@ -9,7 +9,7 @@ export const MAINTENANCE_ROW_ID = 1;
 
 /**
  * Caché in-memory corto: /api/app-status lo consulta cada cliente cada 15 s (más el sidebar
- * y el login), así que sin esto cada usuario conectado generaba ~4-6 lecturas/min a Supabase.
+ * y el login), así que sin esto cada usuario conectado generaba ~4-6 lecturas/min a la base.
  * Los endpoints que cambian el modo llaman a `invalidarCacheMantenimiento()`; en otros nodos
  * el cambio se ve a lo sumo con este retraso.
  */
@@ -21,15 +21,13 @@ export function invalidarCacheMantenimiento(): void {
 }
 
 async function leerAppMaintenanceStatus(): Promise<AppMaintenanceStatus> {
-  const admin = await createAdminClient();
-  const { data, error } = await admin
-    .from('modo_mantenimiento')
-    .select('is_active, updated_at')
-    .eq('id', MAINTENANCE_ROW_ID)
-    .maybeSingle();
-
-  if (error) {
-    throw new Error(`No se pudo obtener modo_mantenimiento: ${error.message}`);
+  let data: { is_active: number | null; updated_at: string | null } | null;
+  try {
+    data = await queryOne('select is_active, updated_at from modo_mantenimiento where id = $1', [
+      MAINTENANCE_ROW_ID,
+    ]);
+  } catch (e) {
+    throw new Error(`No se pudo obtener modo_mantenimiento: ${e instanceof Error ? e.message : e}`);
   }
 
   return {
@@ -50,12 +48,16 @@ export async function getAppMaintenanceStatus(opts?: { fresh?: boolean }): Promi
 
 /** Guarda el flag y refresca la caché en este proceso. */
 export async function setAppMaintenanceActive(isActive: 0 | 1): Promise<{ error: string | null }> {
-  const admin = await createAdminClient();
   const now = new Date().toISOString();
-  const { error } = await admin
-    .from('modo_mantenimiento')
-    .upsert({ id: MAINTENANCE_ROW_ID, is_active: isActive, updated_at: now }, { onConflict: 'id' });
-  if (error) return { error: error.message };
+  try {
+    await execute(
+      `insert into modo_mantenimiento (id, is_active, updated_at) values ($1, $2, $3)
+       on conflict (id) do update set is_active = excluded.is_active, updated_at = excluded.updated_at`,
+      [MAINTENANCE_ROW_ID, isActive, now]
+    );
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
   statusCache = { value: { isActive: isActive === 1, updatedAt: now }, expiresAt: Date.now() + STATUS_CACHE_TTL_MS };
   return { error: null };
 }

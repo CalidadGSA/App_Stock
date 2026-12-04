@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { embed, query } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 
-/** Cabecera de devolución tal como la devuelve PostgREST (con joins). */
+/** Cabecera de devolución con sus joins (`sucursales`, `operadores`). */
 type DevolucionCabeceraJoin = {
   id?: string;
   fecha?: string;
@@ -31,25 +31,26 @@ type DevolucionRow = {
   lineas_con_observacion?: number;
 };
 
-async function adjuntarResumenObservaciones(
-  admin: Awaited<ReturnType<typeof createAdminClient>>,
-  items: DevolucionRow[]
-): Promise<DevolucionRow[]> {
+const COLUMNAS_CABECERA = `v.id, v.fecha, v.sucursal_id, v.usuario_id,
+  ${embed('sucursales', ['nombrefantasia'], 'sucursal', 'v.sucursal_id')},
+  ${embed('operadores', ['nombrecompleto'], 'idoperador', 'v.usuario_id')}`;
+
+async function adjuntarResumenObservaciones(items: DevolucionRow[]): Promise<DevolucionRow[]> {
   if (items.length === 0) return items;
   const ids = items.map((i) => i.id);
-  const { data: dets, error } = await admin
-    .from('devoluciones_vencimientos_detalle')
-    .select('devolucion_id, accion_observacion')
-    .in('devolucion_id', ids);
-
-  if (error) {
+  let dets: Array<{ devolucion_id: string; accion_observacion: string | null }>;
+  try {
+    dets = await query(
+      'select devolucion_id, accion_observacion from devoluciones_vencimientos_detalle where devolucion_id = any($1::uuid[])',
+      [ids]
+    );
+  } catch (error) {
     console.error('adjuntarResumenObservaciones', error);
     return items;
   }
 
   const stats = new Map<string, { total: number; conObs: number }>();
-  for (const row of dets ?? []) {
-    const r = row as { devolucion_id: string; accion_observacion: string | null };
+  for (const r of dets) {
     const did = String(r.devolucion_id);
     const s = stats.get(did) ?? { total: 0, conObs: 0 };
     s.total++;
@@ -83,97 +84,83 @@ export async function GET(request: NextRequest) {
   const hasta = searchParams.get('hasta') || undefined;
   const categoriaMacro = searchParams.get('categoria_macro') || undefined;
 
-  const admin = await createAdminClient();
+  const params: unknown[] = [parseInt(sucursalId, 10)];
+  const filtros = ['v.sucursal_id = $1'];
+  if (desde) {
+    params.push(desde);
+    filtros.push(`v.fecha >= $${params.length}::timestamptz`);
+  }
+  if (hasta) {
+    params.push(hasta);
+    filtros.push(`v.fecha <= $${params.length}::timestamptz`);
+  }
 
   // Si se filtra por categoría, usamos la tabla de detalle y deduplicamos en memoria
   if (categoriaMacro) {
-    const query = admin
-      .from('devoluciones_vencimientos_detalle')
-      .select(
-        'categoria_macro, devoluciones_vencimientos!inner(id, fecha, sucursal_id, usuario_id, sucursales(nombrefantasia), operadores(nombrecompleto))'
-      )
-      .eq('devoluciones_vencimientos.sucursal_id', parseInt(sucursalId, 10))
-      .eq('categoria_macro', categoriaMacro);
-
-    if (desde) {
-      query.gte('devoluciones_vencimientos.fecha', desde);
-    }
-    if (hasta) {
-      query.lte('devoluciones_vencimientos.fecha', hasta);
-    }
-
-    const { data, error } = await query;
-
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
+    params.push(categoriaMacro);
+    let rows: Array<DevolucionCabeceraJoin & { categoria_macro: string | null }>;
+    try {
+      rows = await query(
+        `select d.categoria_macro, ${COLUMNAS_CABECERA}
+           from devoluciones_vencimientos_detalle d
+           join devoluciones_vencimientos v on v.id = d.devolucion_id
+          where ${filtros.join(' and ')} and d.categoria_macro = $${params.length}`,
+        params
+      );
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
     }
 
-    const rows = (data ?? []) as Array<{
-      categoria_macro?: string | null;
-      devoluciones_vencimientos?: DevolucionCabeceraJoin | null;
-    }>;
     const mapa = new Map<string, DevolucionRow>();
 
     for (const r of rows) {
-      const cab = r.devoluciones_vencimientos;
-      if (!cab?.id) continue;
-      const id = cab.id;
+      if (!r.id) continue;
+      const id = r.id;
       if (!mapa.has(id)) {
         mapa.set(id, {
           id,
-          fecha: String(cab.fecha ?? ''),
-          sucursal_id: Number(cab.sucursal_id ?? 0),
-          usuario_id: Number(cab.usuario_id ?? 0),
-          sucursales: cab.sucursales ?? null,
-          operadores: cab.operadores ?? null,
+          fecha: String(r.fecha ?? ''),
+          sucursal_id: Number(r.sucursal_id ?? 0),
+          usuario_id: Number(r.usuario_id ?? 0),
+          sucursales: r.sucursales ?? null,
+          operadores: r.operadores ?? null,
           categoria_macro: r.categoria_macro ?? null,
         });
       }
     }
 
-    const enriched = await adjuntarResumenObservaciones(
-      admin,
-      Array.from(mapa.values())
-    );
+    const enriched = await adjuntarResumenObservaciones(Array.from(mapa.values()));
     return NextResponse.json({
       data: enriched,
     });
   }
 
   // Sin filtro de categoría: listamos directamente las devoluciones
-  const query = admin
-    .from('devoluciones_vencimientos')
-    .select('id, fecha, sucursal_id, usuario_id, sucursales(nombrefantasia), operadores(nombrecompleto)')
-    .eq('sucursal_id', parseInt(sucursalId, 10))
-    .order('fecha', { ascending: false });
-
-  if (desde) {
-    query.gte('fecha', desde);
-  }
-  if (hasta) {
-    query.lte('fecha', hasta);
-  }
-
-  const { data, error } = await query;
-
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  let data: DevolucionCabeceraJoin[];
+  try {
+    data = await query<DevolucionCabeceraJoin>(
+      `select ${COLUMNAS_CABECERA}
+         from devoluciones_vencimientos v
+        where ${filtros.join(' and ')}
+        order by v.fecha desc, v.id`,
+      params
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
-  const items: DevolucionRow[] =
-    ((data ?? []) as DevolucionCabeceraJoin[]).map((r) => ({
-      id: String(r.id ?? ''),
-      fecha: String(r.fecha ?? ''),
-      sucursal_id: Number(r.sucursal_id ?? 0),
-      usuario_id: Number(r.usuario_id ?? 0),
-      sucursales: r.sucursales ?? null,
-      operadores: r.operadores ?? null,
-      categoria_macro: null, // solo se completa cuando se filtra por categoría
-    }));
+  const items: DevolucionRow[] = data.map((r) => ({
+    id: String(r.id ?? ''),
+    fecha: String(r.fecha ?? ''),
+    sucursal_id: Number(r.sucursal_id ?? 0),
+    usuario_id: Number(r.usuario_id ?? 0),
+    sucursales: r.sucursales ?? null,
+    operadores: r.operadores ?? null,
+    categoria_macro: null, // solo se completa cuando se filtra por categoría
+  }));
 
-  const enriched = await adjuntarResumenObservaciones(admin, items);
+  const enriched = await adjuntarResumenObservaciones(items);
   return NextResponse.json({
     data: enriched,
   });
 }
-

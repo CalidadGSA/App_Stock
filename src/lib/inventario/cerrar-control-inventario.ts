@@ -1,9 +1,9 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { execute, query, queryOne } from '@/lib/db/app-db';
 import { valorizarYGuardarControl } from '@/lib/inventario/valorizar-control';
 import {
   CATEGORIA_MACRO_SIN_PADRON,
   esCategoriaMacroSinPadron,
-  filtrarQueryBaseProductosPorMacro,
+  sqlFiltroMacro,
 } from '@/lib/inventario/categoria-macro';
 import { consolidarDiferenciasDetalleControl } from '@/lib/inventario/consolidar-diferencias-detalle';
 import { esTipoCierreParcial, esTipoDiario, inferirTipoControlInventario } from '@/lib/inventario/tipo-control';
@@ -42,22 +42,28 @@ export type CerrarControlInventarioResponse =
   | CerrarControlInventarioResult
   | CerrarControlInventarioError;
 
+function mensajeError(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 export async function cerrarControlInventario(
-  admin: SupabaseClient,
   controlId: string,
   opts?: {
     fechaCierreIso?: string;
     consolidarDiferencias?: boolean;
   }
 ): Promise<CerrarControlInventarioResponse> {
-  const { data: control, error: loadErr } = await admin
-    .from('controles_inventario')
-    .select('id, estado, sucursal_id, categoria_macro, fecha_inicio, origen, tipo, descripcion')
-    .eq('id', controlId)
-    .maybeSingle();
-
-  if (loadErr) {
-    return { ok: false, controlId, code: 'error', message: loadErr.message };
+  let control: ControlInventarioParaCerrar | null;
+  try {
+    control = await queryOne<ControlInventarioParaCerrar>(
+      `select id, estado, sucursal_id, categoria_macro, fecha_inicio, origen, tipo, descripcion
+         from controles_inventario
+        where id = $1::uuid
+        limit 1`,
+      [controlId]
+    );
+  } catch (e) {
+    return { ok: false, controlId, code: 'error', message: mensajeError(e) };
   }
   if (!control) {
     return { ok: false, controlId, code: 'no_encontrado', message: 'Control no encontrado' };
@@ -72,48 +78,51 @@ export async function cerrarControlInventario(
   // Inventario por laboratorio y de stock negativo: se cierran hasta donde se llegó. Lo que no
   // se contó se quita, para que no figure como inventariado ni genere diferencias.
   if (esTipoCierreParcial(inferirTipoControlInventario(control))) {
-    const { error: limpiarErr } = await admin
-      .from('controles_inventario_detalle')
-      .delete()
-      .eq('control_id', controlId)
-      .is('stock_real_cajas', null)
-      .is('stock_real_unidades', null);
-    if (limpiarErr) {
-      return { ok: false, controlId, code: 'error', message: limpiarErr.message };
+    try {
+      await execute(
+        `delete from controles_inventario_detalle
+          where control_id = $1::uuid and stock_real_cajas is null and stock_real_unidades is null`,
+        [controlId]
+      );
+    } catch (e) {
+      return { ok: false, controlId, code: 'error', message: mensajeError(e) };
     }
   }
 
   let lineasConDiferencia = 0;
   if (consolidar) {
-    const res = await consolidarDiferenciasDetalleControl(admin, controlId);
+    const res = await consolidarDiferenciasDetalleControl(controlId);
     lineasConDiferencia = res.lineasConDiferencia;
   }
 
-  const { error: closeErr } = await admin
-    .from('controles_inventario')
-    .update({ estado: 'cerrado', fecha_fin: fechaCierre, updated_at: fechaCierre })
-    .eq('id', controlId);
-
-  if (closeErr) {
-    return { ok: false, controlId, code: 'error', message: closeErr.message };
+  try {
+    await execute(
+      `update controles_inventario
+          set estado = 'cerrado', fecha_fin = $2::timestamptz, updated_at = $2::timestamptz
+        where id = $1::uuid`,
+      [controlId, fechaCierre]
+    );
+  } catch (e) {
+    return { ok: false, controlId, code: 'error', message: mensajeError(e) };
   }
 
   // Valorizar lo controlado para los KPIs. Si falla, el control igual queda cerrado:
   // se puede recalcular después con scripts/valorizar-controles-cerrados.cjs.
-  await valorizarYGuardarControl(admin, controlId, fechaCierre);
+  await valorizarYGuardarControl(controlId, fechaCierre);
 
-  const { error: detalleCloseError } = await admin
-    .from('controles_inventario_detalle')
-    .update({ fecha_registro: fechaCierre })
-    .eq('control_id', controlId)
-    .eq('con_diferencias', 1);
-
-  if (detalleCloseError) {
-    return { ok: false, controlId, code: 'error', message: detalleCloseError.message };
+  try {
+    await execute(
+      `update controles_inventario_detalle
+          set fecha_registro = $2::timestamptz
+        where control_id = $1::uuid and con_diferencias = 1`,
+      [controlId, fechaCierre]
+    );
+  } catch (e) {
+    return { ok: false, controlId, code: 'error', message: mensajeError(e) };
   }
 
-  const tipoControl = inferirTipoControlInventario(control as ControlInventarioParaCerrar);
-  const categoriaMacro = control.categoria_macro as string | null;
+  const tipoControl = inferirTipoControlInventario(control);
+  const categoriaMacro = control.categoria_macro ?? null;
   const sucursalNum = Number(control.sucursal_id);
 
   if (esTipoDiario(tipoControl) && categoriaMacro && Number.isFinite(sucursalNum)) {
@@ -121,61 +130,69 @@ export async function cerrarControlInventario(
     const macroBase = esCategoriaMacroSinPadron(categoriaMacro)
       ? CATEGORIA_MACRO_SIN_PADRON
       : categoriaMacro;
-    const esDrogueria = await esSucursalDrogueria(admin, sucursalNum);
+    const esDrogueria = await esSucursalDrogueria(sucursalNum);
 
     let trimestre: string | null = null;
 
     if (esDrogueria) {
-      const trDro = await obtenerTrimestreVigenteDrogueria(admin, fechaControl, macroBase);
+      const trDro = await obtenerTrimestreVigenteDrogueria(fechaControl, macroBase);
       trimestre = trDro?.trimestre ?? null;
     } else {
-      const { data: trRows, error: trError } = await filtrarQueryBaseProductosPorMacro(
-        admin
-          .from('base_productos')
-          .select('trimestre')
-          .eq('idsucursal', sucursalNum)
-          .lte('fechainicio', fechaControl)
-          .gte('fechafin', fechaControl)
-          .limit(1),
-        macroBase
-      );
-
-      if (!trError && trRows && trRows.length > 0) {
-        trimestre = (trRows[0] as { trimestre: string }).trimestre;
+      const filtroMacro = sqlFiltroMacro(macroBase, '$3');
+      try {
+        const trRow = await queryOne<{ trimestre: string }>(
+          `select trimestre
+             from base_productos
+            where idsucursal = $1 and fechainicio <= $2::date and fechafin >= $2::date
+              and ${filtroMacro.sql}
+            limit 1`,
+          [sucursalNum, fechaControl, filtroMacro.valor]
+        );
+        trimestre = trRow?.trimestre ?? null;
+      } catch {
+        // Sin trimestre no se incrementa vecesinventariado (igual que antes ante un error).
       }
     }
 
     if (trimestre) {
-      const { data: detRows, error: detError } = await admin
-        .from('controles_inventario_detalle')
-        .select('producto_id_sistema, stock_real_cajas, stock_real_unidades')
-        .eq('control_id', controlId);
+      let detRows: Array<{
+        producto_id_sistema: string;
+        stock_real_cajas: number | null;
+        stock_real_unidades: number | null;
+      }> = [];
+      try {
+        detRows = await query(
+          `select producto_id_sistema, stock_real_cajas, stock_real_unidades
+             from controles_inventario_detalle
+            where control_id = $1::uuid`,
+          [controlId]
+        );
+      } catch {
+        detRows = [];
+      }
 
-      if (!detError && detRows && detRows.length > 0) {
+      if (detRows.length > 0) {
         const idProductos = Array.from(
           new Set(
             detRows
-              .filter(
-                (d: { stock_real_cajas: number | null; stock_real_unidades: number | null }) =>
-                  d.stock_real_cajas != null || d.stock_real_unidades != null
-              )
-              .map((d: { producto_id_sistema: string }) => Number(d.producto_id_sistema))
-              .filter((n: number) => !Number.isNaN(n))
+              .filter((d) => d.stock_real_cajas != null || d.stock_real_unidades != null)
+              .map((d) => Number(d.producto_id_sistema))
+              .filter((n) => !Number.isNaN(n))
           )
-        ) as number[];
+        );
 
         if (idProductos.length > 0) {
           if (esDrogueria) {
-            await incrementarVecesInventariadoDrogueria(admin, trimestre, idProductos);
+            await incrementarVecesInventariadoDrogueria(trimestre, idProductos);
           } else {
-            const { error: rpcError } = await admin.rpc('incrementar_veces_inventariado', {
-              p_sucursal_id: sucursalNum,
-              p_categoria_macro: categoriaMacro,
-              p_trimestre: trimestre,
-              p_id_productos: idProductos,
-            });
-
-            if (rpcError) {
+            try {
+              await execute(
+                `select incrementar_veces_inventariado(
+                   p_sucursal_id => $1::int, p_categoria_macro => $2::text,
+                   p_trimestre => $3::text, p_id_productos => $4::bigint[])`,
+                [sucursalNum, categoriaMacro, trimestre, idProductos]
+              );
+            } catch (rpcError) {
               console.error('Error al incrementar vecesInventariado en base_productos:', rpcError);
             }
           }

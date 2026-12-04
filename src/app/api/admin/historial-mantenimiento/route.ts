@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import { getOperadorRbacContext, isSuperAdminContext } from '@/lib/auth/rbac';
 import { fechaHoyArgentinaYmd, rangoFechasArgentinaIso } from '@/lib/utils';
 
@@ -23,22 +23,23 @@ export async function GET() {
 
   const hoy = fechaHoyArgentinaYmd();
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(hoy, hoy);
-  const admin = await createAdminClient();
-
-  const { data, error } = await admin
-    .from('historial_modo_mantenimiento')
-    .select('id, origen, notas, inicio_at, fin_at')
-    .gte('inicio_at', desdeIso)
-    .lte('inicio_at', hastaIso)
-    .order('inicio_at', { ascending: false });
-
-  if (error) {
-    console.error('historial-mantenimiento:', error.message);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  let data: HistorialMantenimientoRow[];
+  try {
+    data = await query<HistorialMantenimientoRow>(
+      `select id, origen, notas, inicio_at, fin_at
+         from historial_modo_mantenimiento
+        where inicio_at >= $1 and inicio_at <= $2
+        order by inicio_at desc`,
+      [desdeIso, hastaIso]
+    );
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error('historial-mantenimiento:', msg);
+    return NextResponse.json({ error: msg }, { status: 500 });
   }
 
   return NextResponse.json({
     fecha: hoy,
-    data: (data ?? []) as HistorialMantenimientoRow[],
+    data,
   });
 }

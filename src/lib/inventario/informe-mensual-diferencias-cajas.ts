@@ -1,4 +1,4 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query } from '@/lib/db/app-db';
 import {
   costosMedicamentosPorCodplex,
   rangoMesCalendarioYm,
@@ -93,7 +93,6 @@ function pasaFiltroSigno(diffTotal: number, signo: SignoDiferenciaCajas): boolea
  * fracción de caja (`medicamentos.Unidades`), para que los fraccionados no queden sin valorizar.
  */
 export async function cargarDetalleDiferenciasCajasValor(
-  admin: SupabaseClient,
   year: number,
   month1_12: number,
   opts?: { sucursalId?: number | null; signo?: SignoDiferenciaCajas }
@@ -107,60 +106,54 @@ export async function cargarDetalleDiferenciasCajasValor(
 
   const filas: DiferenciaCajasValorFila[] = [];
   const totales = vacioTotales();
-  let offset = 0;
   const excluidos = await productosExcluidosDeMetricasDiferencias();
 
-  while (true) {
-    let q = admin
-      .from('controles_inventario_detalle')
-      .select(
-        `id,
-        producto_id_sistema,
-        codigo_barras,
-        descripcion,
-        presentacion,
-        laboratorio,
-        stock_sist_cajas,
-        stock_sist_unidades,
-        stock_real_cajas,
-        stock_real_unidades,
-        controles_inventario!inner(
-          id,
-          sucursal_id,
-          tipo,
-          estado,
-          fecha_fin,
-          sucursales(nombrefantasia)
-        )`
-      )
-      .eq('controles_inventario.estado', 'cerrado')
-      .eq('con_diferencias', 1)
-      // Diferencias marcadas como no imputables a la sucursal (ver migración 044).
-      .eq('excluida_metricas', false)
-      .gte('controles_inventario.fecha_fin', desdeIso)
-      .lte('controles_inventario.fecha_fin', hastaIso)
-      .order('id', { ascending: true })
-      .range(offset, offset + CHUNK - 1);
+  const params: unknown[] = [desdeIso, hastaIso];
+  let filtroSucursal = '';
+  if (sucursalId != null) {
+    params.push(sucursalId);
+    filtroSucursal = `and c.sucursal_id = $${params.length}`;
+  }
 
-    if (sucursalId != null) {
-      q = q.eq('controles_inventario.sucursal_id', sucursalId);
-    }
+  let todas: Record<string, unknown>[] = [];
+  try {
+    todas = await query(
+      `select d.id, d.producto_id_sistema, d.codigo_barras, d.descripcion, d.presentacion,
+              d.laboratorio, d.stock_sist_cajas, d.stock_sist_unidades, d.stock_real_cajas,
+              d.stock_real_unidades,
+              json_build_object(
+                'id', c.id,
+                'sucursal_id', c.sucursal_id,
+                'tipo', c.tipo,
+                'estado', c.estado,
+                'fecha_fin', c.fecha_fin,
+                'sucursales', (select json_build_object('nombrefantasia', s.nombrefantasia)
+                                 from sucursales s where s.sucursal = c.sucursal_id)
+              ) as controles_inventario
+         from controles_inventario_detalle d
+         join controles_inventario c on c.id = d.control_id
+        where c.estado = 'cerrado'
+          and d.con_diferencias = 1
+          -- Diferencias marcadas como no imputables a la sucursal (ver migración 044).
+          and d.excluida_metricas = false
+          and c.fecha_fin >= $1
+          and c.fecha_fin <= $2
+          ${filtroSucursal}
+        order by d.id`,
+      params
+    );
+  } catch (e) {
+    console.error('cargarDetalleDiferenciasCajasValor:', e instanceof Error ? e.message : String(e));
+  }
 
-    const { data, error } = await q;
-
-    if (error) {
-      console.error('cargarDetalleDiferenciasCajasValor:', error.message);
-      break;
-    }
-
-    const batch = data ?? [];
-    if (batch.length === 0) break;
+  for (let offset = 0; offset < todas.length; offset += CHUNK) {
+    const batch = todas.slice(offset, offset + CHUNK);
 
     const productoIds = batch
       .map((r) => String((r as { producto_id_sistema?: string }).producto_id_sistema ?? '').trim())
       .filter(Boolean);
     const [costos, unidadesPorCaja] = await Promise.all([
-      costosMedicamentosPorCodplex(admin, productoIds),
+      costosMedicamentosPorCodplex(productoIds),
       getUnidadesPorCajaOnze(productoIds),
     ]);
 
@@ -223,9 +216,6 @@ export async function cargarDetalleDiferenciasCajasValor(
         tipo_control: r.controles_inventario?.tipo ?? null,
       });
     }
-
-    if (batch.length < CHUNK) break;
-    offset += CHUNK;
   }
 
   filas.sort(
@@ -247,14 +237,13 @@ export async function cargarDetalleDiferenciasCajasValor(
  * que no tienen la valorización guardada.
  */
 export async function cargarDiferenciasCajasValorPorSucursal(
-  admin: SupabaseClient,
   year: number,
   month1_12: number
 ): Promise<Map<number, DiferenciasValorAgregado>> {
   const porSucursal = new Map<number, DiferenciasValorAgregado>();
 
   const [controles, excluidos] = await Promise.all([
-    cargarControlesCerradosDelMes(admin, year, month1_12),
+    cargarControlesCerradosDelMes(year, month1_12),
     productosExcluidosDeMetricasDiferencias(),
   ]);
   if (controles.length === 0) return porSucursal;
@@ -271,7 +260,6 @@ export async function cargarDiferenciasCajasValorPorSucursal(
   };
 
   await recorrerDetallesConDiferencia<Fila>(
-    admin,
     controles.map((c) => c.id),
     'control_id, producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades',
     async (batch) => {
@@ -279,7 +267,7 @@ export async function cargarDiferenciasCajasValorPorSucursal(
         .map((r) => String(r.producto_id_sistema ?? '').trim())
         .filter(Boolean);
       const [costos, unidadesPorCaja] = await Promise.all([
-        costosMedicamentosPorCodplex(admin, productoIds),
+        costosMedicamentosPorCodplex(productoIds),
         getUnidadesPorCajaOnze(productoIds),
       ]);
 

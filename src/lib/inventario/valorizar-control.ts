@@ -14,15 +14,13 @@
  * decenas de miles de líneas. Además queda con el costo del momento del conteo.
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { execute, query } from '@/lib/db/app-db';
 import { getCostosMedicamentosOnze, getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
 import { cajasEquivalentes } from '@/lib/inventario/diferencia-valorizada';
 import {
   excluidoDeMetricasDiferencias,
   productosExcluidosDeMetricasDiferencias,
 } from '@/lib/inventario/exclusion-metricas-diferencias';
-
-const DETALLE_CHUNK = 1000;
 
 export interface ValorizacionControl {
   lineas_controladas: number;
@@ -47,28 +45,15 @@ function n(v: unknown): number {
 }
 
 /** Recorre el detalle del control y lo valoriza con los costos de onze_center. */
-export async function calcularValorizacionControl(
-  admin: SupabaseClient,
-  controlId: string
-): Promise<ValorizacionControl> {
-  const filas: FilaDetalle[] = [];
-  let offset = 0;
-
-  while (true) {
-    const { data, error } = await admin
-      .from('controles_inventario_detalle')
-      .select(
-        'producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, excluida_metricas'
-      )
-      .eq('control_id', controlId)
-      .range(offset, offset + DETALLE_CHUNK - 1);
-
-    if (error) throw new Error(error.message);
-    const lote = (data ?? []) as FilaDetalle[];
-    filas.push(...lote);
-    if (lote.length < DETALLE_CHUNK) break;
-    offset += DETALLE_CHUNK;
-  }
+export async function calcularValorizacionControl(controlId: string): Promise<ValorizacionControl> {
+  const filas = await query<FilaDetalle>(
+    `select producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas,
+            stock_real_unidades, con_diferencias, excluida_metricas
+       from controles_inventario_detalle
+      where control_id = $1
+      order by id`,
+    [controlId]
+  );
 
   if (filas.length === 0) {
     return {
@@ -141,21 +126,29 @@ export async function calcularValorizacionControl(
  * de dato en vez de como cero.
  */
 export async function valorizarYGuardarControl(
-  admin: SupabaseClient,
   controlId: string,
   fechaIso: string
 ): Promise<ValorizacionControl | null> {
   try {
-    const valores = await calcularValorizacionControl(admin, controlId);
+    const valores = await calcularValorizacionControl(controlId);
 
-    const { error } = await admin
-      .from('controles_inventario')
-      .update({ ...valores, valorizado_at: fechaIso })
-      .eq('id', controlId);
-
-    if (error) {
-      // La columna puede no existir todavía (migración 033 sin aplicar).
-      console.warn('valorizarYGuardarControl:', error.message, { controlId });
+    try {
+      await execute(
+        `update controles_inventario
+            set lineas_controladas = $1, stock_controlado_costo = $2, dif_negativa_costo = $3,
+                dif_positiva_costo = $4, valorizado_at = $5
+          where id = $6`,
+        [
+          valores.lineas_controladas,
+          valores.stock_controlado_costo,
+          valores.dif_negativa_costo,
+          valores.dif_positiva_costo,
+          fechaIso,
+          controlId,
+        ]
+      );
+    } catch (e) {
+      console.warn('valorizarYGuardarControl:', e instanceof Error ? e.message : e, { controlId });
       return null;
     }
 
@@ -167,7 +160,9 @@ export async function valorizarYGuardarControl(
       { controlId }
     );
     // Si ya estaba valorizado (recálculo tras editar), no dejar el monto viejo como bueno.
-    await admin.from('controles_inventario').update({ valorizado_at: null }).eq('id', controlId);
+    await execute('update controles_inventario set valorizado_at = null where id = $1', [controlId]).catch(
+      () => undefined
+    );
     return null;
   }
 }
@@ -196,39 +191,29 @@ export function valorizacionVacia(): ValorizacionSucursalMes {
 /**
  * Suma por sucursal lo valorizado en los controles cerrados del período.
  *
- * Una fila por control, pero con todas las sucursales un mes pasa de 1000 controles: se pagina,
- * porque PostgREST corta en 1000 filas aunque se pida más (`limit` no alcanza).
+ * Una fila por control.
  * Devuelve `null` si las columnas todavía no existen (migración 033 sin aplicar).
  */
 export async function sumarValorizacionPorSucursal(
-  admin: SupabaseClient,
   desdeIso: string,
   hastaIso: string,
   sucursalIds?: number[]
 ): Promise<Map<number, ValorizacionSucursalMes> | null> {
-  const PAGINA = 1000;
-  const data: unknown[] = [];
-  for (let offset = 0; ; offset += PAGINA) {
-    let q = admin
-      .from('controles_inventario')
-      .select(
-        'id, sucursal_id, lineas_controladas, stock_controlado_costo, dif_negativa_costo, dif_positiva_costo, valorizado_at'
-      )
-      .eq('estado', 'cerrado')
-      .gte('fecha_fin', desdeIso)
-      .lte('fecha_fin', hastaIso);
-
-    if (sucursalIds && sucursalIds.length > 0) q = q.in('sucursal_id', sucursalIds);
-
-    const { data: pagina, error } = await q.order('id', { ascending: true }).range(offset, offset + PAGINA - 1);
-
-    if (error) {
-      if (/stock_controlado_costo|valorizado_at|column/i.test(error.message)) return null;
-      console.warn('sumarValorizacionPorSucursal:', error.message);
-      return null;
-    }
-    data.push(...(pagina ?? []));
-    if ((pagina ?? []).length < PAGINA) break;
+  const conSucursales = Boolean(sucursalIds && sucursalIds.length > 0);
+  let data: unknown[];
+  try {
+    data = await query(
+      `select id, sucursal_id, lineas_controladas, stock_controlado_costo, dif_negativa_costo,
+              dif_positiva_costo, valorizado_at
+         from controles_inventario
+        where estado = 'cerrado' and fecha_fin >= $1 and fecha_fin <= $2
+          ${conSucursales ? 'and sucursal_id = any($3::int[])' : ''}
+        order by id`,
+      conSucursales ? [desdeIso, hastaIso, sucursalIds] : [desdeIso, hastaIso]
+    );
+  } catch (e) {
+    console.warn('sumarValorizacionPorSucursal:', e instanceof Error ? e.message : e);
+    return null;
   }
 
   type Fila = {

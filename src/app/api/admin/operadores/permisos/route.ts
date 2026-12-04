@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requirePermission } from '@/lib/auth/rbac';
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, query, queryOne, upsertRows } from '@/lib/db/app-db';
 import {
   ALL_PERMISSION_CODES,
   permisosDeRolPredeterminado,
@@ -13,6 +13,10 @@ const PERMISO = 'admin.roles_manage';
 /** La migración 034 todavía no está aplicada. */
 function faltaLaTabla(mensaje: string): boolean {
   return /operador_permisos|schema cache|does not exist/i.test(mensaje);
+}
+
+function mensajeDe(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 /**
@@ -28,18 +32,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'idoperador inválido' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
-
-  const { data: op, error: opErr } = await admin
-    .from('operadores')
-    .select('idoperador, operador, nombrecompleto, rol, app_role_id, activo')
-    .eq('idoperador', idoperador)
-    .maybeSingle();
-
-  if (opErr) return NextResponse.json({ error: opErr.message }, { status: 500 });
-  if (!op) return NextResponse.json({ error: 'Operador no encontrado' }, { status: 404 });
-
-  const operador = op as {
+  type OperadorRow = {
     idoperador: number;
     operador: string;
     nombrecompleto: string;
@@ -48,31 +41,43 @@ export async function GET(request: NextRequest) {
     activo: string;
   };
 
+  let operador: OperadorRow | null;
+  try {
+    operador = await queryOne<OperadorRow>(
+      `select idoperador, operador, nombrecompleto, rol, app_role_id, activo
+         from operadores where idoperador = $1 limit 1`,
+      [idoperador],
+    );
+  } catch (e) {
+    return NextResponse.json({ error: mensajeDe(e) }, { status: 500 });
+  }
+  if (!operador) return NextResponse.json({ error: 'Operador no encontrado' }, { status: 404 });
+
   // Permisos que trae el rol que tiene asignado hoy.
   let delRol: string[] = [];
   if (operador.app_role_id) {
-    const { data: rolePerms } = await admin
-      .from('app_role_permissions')
-      .select('permission_codigo')
-      .eq('role_id', operador.app_role_id);
-    delRol = (rolePerms ?? []).map((r) => String((r as { permission_codigo: string }).permission_codigo));
+    const rolePerms = await query<{ permission_codigo: string }>(
+      'select permission_codigo from app_role_permissions where role_id = $1',
+      [operador.app_role_id],
+    ).catch(() => [] as { permission_codigo: string }[]);
+    delRol = rolePerms.map((r) => String(r.permission_codigo));
   }
   if (delRol.length === 0) delRol = permisosDeRolPredeterminado(operador.rol);
 
-  const { data: ajustesRows, error: ajErr } = await admin
-    .from('operador_permisos')
-    .select('permission_codigo, concedido, motivo')
-    .eq('idoperador', idoperador);
-
-  if (ajErr && !faltaLaTabla(ajErr.message)) {
-    return NextResponse.json({ error: ajErr.message }, { status: 500 });
+  type AjusteRow = { permission_codigo: string; concedido: boolean; motivo: string | null };
+  let ajustes: AjusteRow[] = [];
+  let ajErr: string | null = null;
+  try {
+    ajustes = await query<AjusteRow>(
+      'select permission_codigo, concedido, motivo from operador_permisos where idoperador = $1',
+      [idoperador],
+    );
+  } catch (e) {
+    ajErr = mensajeDe(e);
+    if (!faltaLaTabla(ajErr)) {
+      return NextResponse.json({ error: ajErr }, { status: 500 });
+    }
   }
-
-  const ajustes = (ajustesRows ?? []) as Array<{
-    permission_codigo: string;
-    concedido: boolean;
-    motivo: string | null;
-  }>;
 
   const efectivos = new Set(delRol);
   for (const a of ajustes) {
@@ -125,16 +130,13 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: 'estado debe ser rol, conceder o revocar' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
-
   // Al superadmin no se le pueden sacar permisos: el código le da acceso total igual, así que
   // guardar un "revocar" solo generaría confusión en la pantalla.
-  const { data: op } = await admin
-    .from('operadores')
-    .select('rol')
-    .eq('idoperador', idoperador)
-    .maybeSingle();
-  if (String((op as { rol?: string } | null)?.rol ?? '').toLowerCase() === 'superadmin') {
+  const op = await queryOne<{ rol: string | null }>(
+    'select rol from operadores where idoperador = $1 limit 1',
+    [idoperador],
+  ).catch(() => null);
+  if (String(op?.rol ?? '').toLowerCase() === 'superadmin') {
     return NextResponse.json(
       { error: 'El superadministrador tiene acceso total y no admite ajustes por permiso.' },
       { status: 400 }
@@ -142,33 +144,38 @@ export async function PUT(request: NextRequest) {
   }
 
   if (estado === 'rol') {
-    const { error } = await admin
-      .from('operador_permisos')
-      .delete()
-      .eq('idoperador', idoperador)
-      .eq('permission_codigo', permiso);
-    if (error) {
-      const status = faltaLaTabla(error.message) ? 503 : 500;
-      return NextResponse.json({ error: error.message }, { status });
+    try {
+      await execute('delete from operador_permisos where idoperador = $1 and permission_codigo = $2', [
+        idoperador,
+        permiso,
+      ]);
+    } catch (e) {
+      const msg = mensajeDe(e);
+      const status = faltaLaTabla(msg) ? 503 : 500;
+      return NextResponse.json({ error: msg }, { status });
     }
     return NextResponse.json({ ok: true, estado });
   }
 
-  const { error } = await admin.from('operador_permisos').upsert(
-    {
-      idoperador,
-      permission_codigo: permiso,
-      concedido: estado === 'conceder',
-      motivo: typeof body.motivo === 'string' ? body.motivo.trim() || null : null,
-      creado_por: guard.ctx.operador.idoperador,
-      creado: new Date().toISOString(),
-    },
-    { onConflict: 'idoperador,permission_codigo' }
-  );
-
-  if (error) {
-    const status = faltaLaTabla(error.message) ? 503 : 500;
-    return NextResponse.json({ error: error.message }, { status });
+  try {
+    await upsertRows(
+      'operador_permisos',
+      [
+        {
+          idoperador,
+          permission_codigo: permiso,
+          concedido: estado === 'conceder',
+          motivo: typeof body.motivo === 'string' ? body.motivo.trim() || null : null,
+          creado_por: guard.ctx.operador.idoperador,
+          creado: new Date().toISOString(),
+        },
+      ],
+      ['idoperador', 'permission_codigo'],
+    );
+  } catch (e) {
+    const msg = mensajeDe(e);
+    const status = faltaLaTabla(msg) ? 503 : 500;
+    return NextResponse.json({ error: msg }, { status });
   }
 
   return NextResponse.json({ ok: true, estado });

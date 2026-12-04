@@ -47,6 +47,21 @@ type QueryConFiltroMacro = {
   or: (filters: string) => QueryConFiltroMacro;
 };
 
+/**
+ * Versión SQL de `filtrarQueryBaseProductosPorMacro`: `campo ilike any($n::text[])` con la macro
+ * (o las variantes de Sin padrón). Devuelve el fragmento y el valor a pasar como parámetro.
+ */
+export function sqlFiltroMacro(
+  categoriaMacro: string,
+  param: string,
+  campoMacro = 'categoriamacro'
+): { sql: string; valor: string[] } {
+  const valor = esCategoriaMacroSinPadron(categoriaMacro)
+    ? [...VARIANTES_CATEGORIA_MACRO_SIN_PADRON]
+    : [categoriaMacro];
+  return { sql: `${campoMacro} ilike any(${param}::text[])`, valor };
+}
+
 /** Aplica ilike por macro de padrón o `.or` de variantes Sin padrón. */
 export function filtrarQueryBaseProductosPorMacro<Q extends QueryConFiltroMacro>(
   query: Q,

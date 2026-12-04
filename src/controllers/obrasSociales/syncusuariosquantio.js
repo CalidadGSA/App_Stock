@@ -1,7 +1,7 @@
 require('dotenv').config();
 
 const mysql = require('mysql2/promise');
-const { getSupabaseAdmin } = require('../../lib/supabaseAdmin');
+const { query, queryOne, execute, insertRows, upsertRows } = require('../../lib/db/app-db-cjs.cjs');
 
 const QUANTIO_OPERADOR_ID_OFFSET = 10_000_000;
 const BATCH_SIZE = parseInt(process.env.BATCH_SIZE_USUARIOS_QUANTIO || '500', 10);
@@ -79,9 +79,20 @@ function mapUsuarioRow(r) {
   };
 }
 
-async function resolverAppRoleIdPorRol(supabase, rol) {
-  const { data } = await supabase.from('app_roles').select('id').eq('codigo', rol).maybeSingle();
+async function resolverAppRoleIdPorRol(rol) {
+  const data = await queryOne('select id from app_roles where codigo = $1 limit 1', [rol]).catch(
+    () => null
+  );
   return data?.id ?? null;
+}
+
+/** Un mismo sync consulta pocos roles distintos: se resuelve cada uno una sola vez. */
+function crearResolverAppRoleId() {
+  const cache = new Map();
+  return (rol) => {
+    if (!cache.has(rol)) cache.set(rol, resolverAppRoleIdPorRol(rol));
+    return cache.get(rol);
+  };
 }
 
 async function syncUsuariosQuantioToSupabase() {
@@ -98,7 +109,7 @@ async function syncUsuariosQuantioToSupabase() {
     };
   }
 
-  const supabase = getSupabaseAdmin();
+  const appRoleIdPorRol = crearResolverAppRoleId();
   syncUsuariosQuantioState.inProgress = true;
   syncUsuariosQuantioState.completed = false;
   syncUsuariosQuantioState.processed = 0;
@@ -109,9 +120,10 @@ async function syncUsuariosQuantioToSupabase() {
     const [countRows] = await quantioPool.query('SELECT COUNT(*) AS total FROM usuarios');
     syncUsuariosQuantioState.total = Number(countRows[0]?.total) || 0;
 
-    await supabase
-      .from('sync_status')
-      .upsert({ key: 'usuarios_quantio', completed: false }, { onConflict: 'key' });
+    // Un fallo al marcar sync_status no corta el sync.
+    await upsertRows('sync_status', [{ key: 'usuarios_quantio', completed: false }], ['key']).catch(
+      (e) => console.error('⚠️ No se pudo marcar sync_status usuarios_quantio:', e.message || e)
+    );
 
     let lastId = 0;
     let batchNumber = 0;
@@ -152,15 +164,13 @@ async function syncUsuariosQuantioToSupabase() {
       }
 
       const ids = batch.map((b) => b.idoperador);
-      const { data: existentes, error: fetchError } = await supabase
-        .from('operadores')
-        .select('idoperador, rol')
-        .in('idoperador', ids);
-
-      if (fetchError) throw fetchError;
+      const existentes = await query(
+        'select idoperador, rol from operadores where idoperador = any($1::int[])',
+        [ids]
+      );
 
       const existingById = new Map(
-        (existentes ?? []).map((e) => [Number(e.idoperador), e])
+        existentes.map((e) => [Number(e.idoperador), e])
       );
 
       const nuevos = [];
@@ -176,15 +186,13 @@ async function syncUsuariosQuantioToSupabase() {
       }
 
       if (nuevos.length) {
+        const filasNuevas = [];
         for (const row of nuevos) {
-          const appRoleId = await resolverAppRoleIdPorRol(supabase, row.rol);
+          const appRoleId = await appRoleIdPorRol(row.rol);
           const { administrador: _adm, ...insertRow } = row;
-          const { error: insertError } = await supabase.from('operadores').insert({
-            ...insertRow,
-            app_role_id: appRoleId,
-          });
-          if (insertError) throw insertError;
+          filasNuevas.push({ ...insertRow, app_role_id: appRoleId });
         }
+        await insertRows('operadores', filasNuevas);
       }
 
       for (const { row, existente } of actualizar) {
@@ -193,26 +201,24 @@ async function syncUsuariosQuantioToSupabase() {
           rolExistente === 'superadmin'
             ? 'superadmin'
             : rolDesdeAdministradorQuantio(row.administrador);
-        const appRoleId = await resolverAppRoleIdPorRol(supabase, rolFinal);
-
-        const updatePayload = {
-          operador: row.operador,
-          nombrecompleto: row.nombrecompleto,
-          codigo: row.codigo,
-          activo: row.activo,
-        };
+        const appRoleId = await appRoleIdPorRol(rolFinal);
 
         if (rolExistente !== 'superadmin') {
-          updatePayload.rol = rolFinal;
-          updatePayload.app_role_id = appRoleId;
+          await execute(
+            `update operadores
+                set operador = $1, nombrecompleto = $2, codigo = $3, activo = $4,
+                    rol = $5::rol_usuario, app_role_id = $6
+              where idoperador = $7 and fuente = 'quantio'`,
+            [row.operador, row.nombrecompleto, row.codigo, row.activo, rolFinal, appRoleId, row.idoperador]
+          );
+        } else {
+          await execute(
+            `update operadores
+                set operador = $1, nombrecompleto = $2, codigo = $3, activo = $4
+              where idoperador = $5 and fuente = 'quantio'`,
+            [row.operador, row.nombrecompleto, row.codigo, row.activo, row.idoperador]
+          );
         }
-
-        const { error: updateError } = await supabase
-          .from('operadores')
-          .update(updatePayload)
-          .eq('idoperador', row.idoperador)
-          .eq('fuente', 'quantio');
-        if (updateError) throw updateError;
       }
 
       syncUsuariosQuantioState.processed += batch.length;
@@ -223,9 +229,9 @@ async function syncUsuariosQuantioToSupabase() {
       if (rows.length < BATCH_SIZE) break;
     }
 
-    await supabase
-      .from('sync_status')
-      .upsert({ key: 'usuarios_quantio', completed: true }, { onConflict: 'key' });
+    await upsertRows('sync_status', [{ key: 'usuarios_quantio', completed: true }], ['key']).catch(
+      (e) => console.error('⚠️ No se pudo marcar sync_status usuarios_quantio:', e.message || e)
+    );
 
     syncUsuariosQuantioState.completed = true;
     const duration = ((Date.now() - startTime) / 1000).toFixed(1);

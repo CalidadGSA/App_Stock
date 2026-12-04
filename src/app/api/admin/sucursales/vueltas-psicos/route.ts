@@ -4,8 +4,8 @@ import {
   normalizarVueltasPsicos,
   VUELTAS_PSICOS_DEFAULT,
 } from '@/lib/inventario/vueltas-psicos-sucursal';
-import { filtroSucursalesExcluidasLogin } from '@/lib/sucursales/login-sucursales';
-import { createAdminClient } from '@/lib/supabase/server';
+import { SUCURSALES_EXCLUIDAS_LOGIN } from '@/lib/sucursales/login-sucursales';
+import { query, queryOne } from '@/lib/db/app-db';
 import { NextRequest, NextResponse } from 'next/server';
 
 export type VueltasPsicosSucursalRow = {
@@ -15,6 +15,10 @@ export type VueltasPsicosSucursalRow = {
   es_drogueria: boolean;
 };
 
+function mensajeDe(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 /** GET /api/admin/sucursales/vueltas-psicos */
 export async function GET() {
   const operador = await getOperadorSession();
@@ -23,16 +27,24 @@ export async function GET() {
   const guard = await requirePermission('admin.resumen_trimestral');
   if (!guard.ok) return guard.response;
 
-  const admin = await createAdminClient();
-  const { data, error } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia, vueltas_psicos, es_drogueria, activa')
-    .eq('activa', true)
-    .not('sucursal', 'in', filtroSucursalesExcluidasLogin())
-    .order('nombrefantasia');
-
-  if (error) {
-    const msg = error.message ?? '';
+  type Fila = {
+    sucursal: number;
+    nombrefantasia: string;
+    vueltas_psicos?: number | null;
+    es_drogueria?: boolean | null;
+  };
+  let data: Fila[];
+  try {
+    data = await query<Fila>(
+      `select sucursal, nombrefantasia, vueltas_psicos, es_drogueria, activa
+         from sucursales
+        where activa = true
+          and sucursal <> all($1::int[])
+        order by nombrefantasia`,
+      [SUCURSALES_EXCLUIDAS_LOGIN]
+    );
+  } catch (e) {
+    const msg = mensajeDe(e);
     if (msg.includes('vueltas_psicos')) {
       return NextResponse.json(
         {
@@ -42,22 +54,15 @@ export async function GET() {
         { status: 503 }
       );
     }
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: msg }, { status: 500 });
   }
 
-  const rows: VueltasPsicosSucursalRow[] = (data ?? []).map(
-    (r: {
-      sucursal: number;
-      nombrefantasia: string;
-      vueltas_psicos?: number | null;
-      es_drogueria?: boolean | null;
-    }) => ({
-      sucursal_id: Number(r.sucursal),
-      nombre: String(r.nombrefantasia ?? '').trim() || `Sucursal ${r.sucursal}`,
-      vueltas_psicos: normalizarVueltasPsicos(r.vueltas_psicos ?? VUELTAS_PSICOS_DEFAULT),
-      es_drogueria: Boolean(r.es_drogueria),
-    })
-  );
+  const rows: VueltasPsicosSucursalRow[] = data.map((r) => ({
+    sucursal_id: Number(r.sucursal),
+    nombre: String(r.nombrefantasia ?? '').trim() || `Sucursal ${r.sucursal}`,
+    vueltas_psicos: normalizarVueltasPsicos(r.vueltas_psicos ?? VUELTAS_PSICOS_DEFAULT),
+    es_drogueria: Boolean(r.es_drogueria),
+  }));
 
   return NextResponse.json({ data: rows, default: VUELTAS_PSICOS_DEFAULT });
 }
@@ -91,29 +96,37 @@ export async function PATCH(request: NextRequest) {
     );
   }
 
-  const admin = await createAdminClient();
-
-  const { data: existente, error: fetchError } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia')
-    .eq('sucursal', sucursalId)
-    .eq('activa', true)
-    .maybeSingle();
-
-  if (fetchError) return NextResponse.json({ error: fetchError.message }, { status: 500 });
+  let existente: { sucursal: number } | null;
+  try {
+    existente = await queryOne<{ sucursal: number }>(
+      'select sucursal, nombrefantasia from sucursales where sucursal = $1 and activa = true limit 1',
+      [sucursalId]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: mensajeDe(e) }, { status: 500 });
+  }
   if (!existente) {
     return NextResponse.json({ error: 'Sucursal no encontrada o inactiva' }, { status: 404 });
   }
 
-  const { data, error } = await admin
-    .from('sucursales')
-    .update({ vueltas_psicos: vueltas })
-    .eq('sucursal', sucursalId)
-    .select('sucursal, nombrefantasia, vueltas_psicos, es_drogueria')
-    .single();
-
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  type Actualizada = {
+    sucursal: number;
+    nombrefantasia: string | null;
+    vueltas_psicos: number | null;
+    es_drogueria: boolean | null;
+  };
+  let data: Actualizada | null;
+  try {
+    data = await queryOne<Actualizada>(
+      `update sucursales set vueltas_psicos = $1 where sucursal = $2
+       returning sucursal, nombrefantasia, vueltas_psicos, es_drogueria`,
+      [vueltas, sucursalId]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: mensajeDe(e) }, { status: 500 });
+  }
+  if (!data) {
+    return NextResponse.json({ error: 'Sucursal no encontrada o inactiva' }, { status: 500 });
   }
 
   const row: VueltasPsicosSucursalRow = {

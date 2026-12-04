@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import {
   DESDE_PENDIENTES,
   enviosPendientesDeRecibir,
@@ -40,7 +40,6 @@ export async function GET(request: NextRequest) {
   if (!r.ok) return r.res;
   const { sucursalId, sucursalNombre, esDrogueria, esAdmin, sucursalSesion } = r.data;
 
-  const admin = await createAdminClient();
   const noAplica = { estado: 'no_aplica' as const, error: 'La droguería no usa el ERP de sucursales' };
 
   const [
@@ -52,7 +51,7 @@ export async function GET(request: NextRequest) {
     resumenFacturas,
     conDiferencia,
     resumenConDiferencia,
-    { data: sucursales },
+    sucursales,
   ] = await Promise.all([
     esDrogueria ? Promise.resolve(noAplica) : seccion(() => enviosPendientesDeRecibir(sucursalId), 'envíos'),
     esDrogueria ? Promise.resolve(noAplica) : seccion(() => valesPendientesDeEntrega(sucursalId), 'vales'),
@@ -64,11 +63,11 @@ export async function GET(request: NextRequest) {
     seccion(() => facturasSinCargar(sucursalId), 'facturas sin cargar'),
     esAdmin ? seccion(() => resumenFacturasSinCargar(), 'resumen facturas') : Promise.resolve(null),
     // La droguería (13) lee sus compras en plexdr; el resto, en onze_center.
-    seccion(() => facturasCargadasConDiferencia(admin, sucursalId), 'cargadas con diferencia'),
+    seccion(() => facturasCargadasConDiferencia(sucursalId), 'cargadas con diferencia'),
     esAdmin
-      ? seccion(() => resumenFacturasCargadasConDiferencia(admin), 'resumen cargadas con diferencia')
+      ? seccion(() => resumenFacturasCargadasConDiferencia(), 'resumen cargadas con diferencia')
       : Promise.resolve(null),
-    admin.from('sucursales').select('sucursal, nombrefantasia'),
+    query<{ sucursal: number; nombrefantasia: string | null }>('select sucursal, nombrefantasia from sucursales'),
   ]);
 
   // Nombres de los productos de envíos y vales, desde el padrón.
@@ -95,7 +94,7 @@ export async function GET(request: NextRequest) {
   }
 
   const nombreSucursal: Record<string, string> = {};
-  for (const s of (sucursales ?? []) as Array<{ sucursal: number; nombrefantasia: string | null }>) {
+  for (const s of sucursales) {
     nombreSucursal[String(s.sucursal)] = String(s.nombrefantasia ?? s.sucursal);
   }
 

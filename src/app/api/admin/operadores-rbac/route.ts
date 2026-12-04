@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { canManageSuperadminRole, requireRolesManageRbac } from '@/lib/auth/rbac';
 
-import { createAdminClient } from '@/lib/supabase/server';
+import { embed, query } from '@/lib/db/app-db';
 
 import type { RolOperador } from '@/lib/auth/roles';
 
@@ -48,47 +48,43 @@ export async function GET(request: NextRequest) {
 
 
 
-  const admin = await createAdminClient();
+  type FilaOperador = {
 
-  const { data, error } = await admin
+    idoperador: number;
 
-    .from('operadores')
+    operador: string;
 
-    .select(`
+    nombrecompleto: string;
 
-      idoperador,
+    rol: string;
 
-      operador,
+    activo: string;
 
-      nombrecompleto,
+    app_role_id: number | null;
 
-      rol,
+    app_roles: { id: number; codigo: string; nombre: string; es_sistema: boolean } | null;
 
-      activo,
+  };
 
-      app_role_id,
+  let data: FilaOperador[];
 
-      app_roles (
+  try {
 
-        id,
+    data = await query<FilaOperador>(
 
-        codigo,
+      `select o.idoperador, o.operador, o.nombrecompleto, o.rol, o.activo, o.app_role_id,
 
-        nombre,
+              ${embed('app_roles', ['id', 'codigo', 'nombre', 'es_sistema'], 'id', 'o.app_role_id')}
 
-        es_sistema
+         from operadores o
 
-      )
+        where o.activo = 'S'
 
-    `)
+        order by o.operador asc`,
 
-    .eq('activo', 'S')
+    );
 
-    .order('operador', { ascending: true });
-
-
-
-  if (error) {
+  } catch {
 
     return NextResponse.json({ error: 'Error al cargar operadores' }, { status: 500 });
 
@@ -100,17 +96,9 @@ export async function GET(request: NextRequest) {
 
 
 
-  const list: OperadorRbacRow[] = (data ?? []).map((row) => {
+  const list: OperadorRbacRow[] = data.map((row) => {
 
-    const roleRaw = row.app_roles as
-
-      | { id: number; codigo: string; nombre: string; es_sistema: boolean }
-
-      | { id: number; codigo: string; nombre: string; es_sistema: boolean }[]
-
-      | null;
-
-    const role = Array.isArray(roleRaw) ? roleRaw[0] : roleRaw;
+    const role = row.app_roles;
 
     return {
 
@@ -199,4 +187,3 @@ export async function GET(request: NextRequest) {
   return NextResponse.json(payload);
 
 }
-

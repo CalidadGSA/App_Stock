@@ -10,7 +10,7 @@
  * los datos de identidad, conservando siempre lo que administra la app.
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { execute, queryOne } from '@/lib/db/app-db';
 import { getOnzePool } from '@/lib/legacy-db/mysql-stock';
 import { conTimeout } from '@/lib/legacy-db/ventas-legacy-types';
 import { OPERADOR_FUENTE_ONZE } from '@/lib/sucursales/drogueria';
@@ -104,68 +104,60 @@ export type DatosSesionOperador = {
  * Nombre de login libre para un operador nuevo: si otro legajo ya ocupa ese nombre en la misma
  * fuente, el nuevo entra como `nombre__ex<id>`, igual que la sincronización de operadores.
  */
-async function nombreLoginDisponible(
-  admin: SupabaseClient,
-  op: OperadorErpValidado,
-  fuente: string
-): Promise<string> {
-  const { data } = await admin
-    .from('operadores')
-    .select('idoperador')
-    .eq('fuente', fuente)
-    .eq('operador', op.operador)
-    .neq('idoperador', op.idoperador)
-    .maybeSingle();
-  return data ? `${op.operador}__ex${op.idoperador}` : op.operador;
+async function nombreLoginDisponible(op: OperadorErpValidado, fuente: string): Promise<string> {
+  const ocupado = await queryOne(
+    'select 1 from operadores where fuente = $1 and operador = $2 and idoperador <> $3 limit 1',
+    [fuente, op.operador, op.idoperador]
+  );
+  return ocupado ? `${op.operador}__ex${op.idoperador}` : op.operador;
 }
 
-export async function upsertOperadorErpEnSupabase(
-  admin: SupabaseClient,
+export async function upsertOperadorErp(
   op: OperadorErpValidado,
   fuente: string = OPERADOR_FUENTE_ONZE
 ): Promise<DatosSesionOperador> {
-  const { data: existente } = await admin
-    .from('operadores')
-    .select('rol, app_role_id, session_version')
-    .eq('idoperador', op.idoperador)
-    .maybeSingle();
-
-  const fila = existente as
-    | { rol?: string | null; app_role_id?: number | null; session_version?: number | null }
-    | null;
+  const fila = await queryOne<{
+    rol: string | null;
+    app_role_id: number | null;
+    session_version: number | null;
+  }>('select rol::text as rol, app_role_id, session_version from operadores where idoperador = $1', [
+    op.idoperador,
+  ]).catch((e: unknown) => {
+    console.warn('upsertOperadorErp (lectura):', e instanceof Error ? e.message : e);
+    return null;
+  });
 
   const rol = (String(fila?.rol ?? '').trim() || 'operador_sucursal') as RolOperador;
   const sessionVersion = Number(fila?.session_version ?? 0) || 0;
-  const appRoleId = fila?.app_role_id ?? (await resolverAppRoleIdPorRol(admin, rol));
+  const appRoleId = fila?.app_role_id ?? (await resolverAppRoleIdPorRol(rol));
 
-  if (fila) {
-    // `operador` no se toca: la sincronización de operadores renombra a `nombre__ex<id>` al
-    // perdedor cuando dos legajos comparten nombre, y pisarlo rompería el único (operador, fuente).
-    const { error } = await admin
-      .from('operadores')
-      .update({
-        nombrecompleto: op.nombrecompleto,
-        codigo: op.codigo,
-        activo: op.activo,
-      })
-      .eq('idoperador', op.idoperador);
-    if (error) console.warn('upsertOperadorErpEnSupabase (update):', error.message);
-    return { rol, app_role_id: appRoleId, session_version: sessionVersion };
-  }
-
-  const { error } = await admin.from('operadores').insert({
-    idoperador: op.idoperador,
-    operador: await nombreLoginDisponible(admin, op, fuente),
-    nombrecompleto: op.nombrecompleto,
-    codigo: op.codigo,
-    activo: op.activo,
-    fuente,
-    rol,
-    app_role_id: appRoleId,
-  });
-  if (error) {
+  try {
+    if (fila) {
+      // `operador` no se toca: la sincronización de operadores renombra a `nombre__ex<id>` al
+      // perdedor cuando dos legajos comparten nombre, y pisarlo rompería el único (operador, fuente).
+      await execute(
+        'update operadores set nombrecompleto = $1, codigo = $2, activo = $3 where idoperador = $4',
+        [op.nombrecompleto, op.codigo, op.activo, op.idoperador]
+      );
+    } else {
+      await execute(
+        `insert into operadores (idoperador, operador, nombrecompleto, codigo, activo, fuente, rol, app_role_id)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          op.idoperador,
+          await nombreLoginDisponible(op, fuente),
+          op.nombrecompleto,
+          op.codigo,
+          op.activo,
+          fuente,
+          rol,
+          appRoleId,
+        ]
+      );
+    }
+  } catch (e) {
     // El login no debe caerse porque no se pudo espejar el operador.
-    console.warn('upsertOperadorErpEnSupabase (insert):', error.message);
+    console.warn(`upsertOperadorErp (${fila ? 'update' : 'insert'}):`, e instanceof Error ? e.message : e);
   }
 
   return { rol, app_role_id: appRoleId, session_version: sessionVersion };

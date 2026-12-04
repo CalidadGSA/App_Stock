@@ -1,4 +1,4 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { queryOne } from '@/lib/db/app-db';
 
 export const OPERADOR_FUENTE_ONZE = 'onze';
 export const OPERADOR_FUENTE_QUANTIO = 'quantio';
@@ -23,29 +23,20 @@ export function esSucursalDrogueriaPorId(sucursalId: number): boolean {
   return Number(sucursalId) === SUCURSAL_ID_DROGUERIA;
 }
 
-export async function esSucursalDrogueria(
-  admin: SupabaseClient,
-  sucursalId: number
-): Promise<boolean> {
+export async function esSucursalDrogueria(sucursalId: number): Promise<boolean> {
   if (!Number.isFinite(sucursalId)) return false;
   if (esSucursalDrogueriaPorId(sucursalId)) return true;
 
-  const { data, error } = await admin
-    .from('sucursales')
-    .select('es_drogueria')
-    .eq('sucursal', sucursalId)
-    .maybeSingle();
-
-  if (error) {
-    // Columna es_drogueria aún no migrada: id 13 sigue siendo droguería.
-    if (error.message?.includes('es_drogueria')) {
-      return esSucursalDrogueriaPorId(sucursalId);
-    }
-    console.warn('esSucursalDrogueria:', error.message, { sucursalId });
+  try {
+    const row = await queryOne<{ es_drogueria: boolean | null }>(
+      'select es_drogueria from sucursales where sucursal = $1',
+      [sucursalId]
+    );
+    return Boolean(row?.es_drogueria);
+  } catch (e) {
+    console.warn('esSucursalDrogueria:', e instanceof Error ? e.message : e, { sucursalId });
     return false;
   }
-
-  return Boolean((data as { es_drogueria?: boolean } | null)?.es_drogueria);
 }
 
 export function fuenteOperadorParaSucursal(esDrogueria: boolean): string {

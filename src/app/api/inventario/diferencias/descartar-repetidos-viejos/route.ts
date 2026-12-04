@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, query } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { requirePermission } from '@/lib/auth/rbac';
 import { idsDuplicadosMasViejosADescartar } from '@/lib/inventario/ajustes-duplicados';
@@ -38,51 +38,37 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const admin = await createAdminClient();
   const { desdeIso, hastaIso } = rangoUtcAjustesInventario(desde, hasta);
 
-  let query = admin
-    .from('controles_inventario_detalle')
-    .select(
-      'id, producto_id_sistema, codigo_barras, fecha_registro, controles_inventario!inner(fecha_fin, sucursal_id, origen, estado)'
-    )
-    .eq('controles_inventario.sucursal_id', sucursalId)
-    .eq('controles_inventario.estado', 'cerrado')
-    .not('controles_inventario.fecha_fin', 'is', null)
-    .gte('controles_inventario.fecha_fin', desdeIso)
-    .lte('controles_inventario.fecha_fin', hastaIso)
-    .eq('con_diferencias', 1)
-    .eq('ajustado', 0);
-
+  const params: unknown[] = [sucursalId, desdeIso, hastaIso];
+  let filtroOrigen = '';
   if (origen === 'Sucursal' || origen === 'Auditoria') {
-    query = query.eq('controles_inventario.origen', origen);
-  }
-
-  const { data, error } = await query;
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    params.push(origen);
+    filtroOrigen = ' and c.origen = $4';
   }
 
   type Row = {
     id: string;
     producto_id_sistema: string;
     codigo_barras: string | null;
-    fecha_registro?: string | null;
-    controles_inventario?: { fecha_fin?: string | null } | { fecha_fin?: string | null }[] | null;
+    fecha_registro: string | null;
+    fecha_fin_control: string | null;
   };
 
-  const filas = (data ?? []) as Row[];
-  const items = filas.map((r) => {
-    const ctrlRaw = r.controles_inventario;
-    const ctrl = Array.isArray(ctrlRaw) ? ctrlRaw[0] : ctrlRaw;
-    return {
-      id: r.id,
-      producto_id_sistema: r.producto_id_sistema,
-      codigo_barras: r.codigo_barras,
-      fecha_registro: r.fecha_registro,
-      fecha_fin_control: ctrl?.fecha_fin ?? null,
-    };
-  });
+  let items: Row[];
+  try {
+    items = await query<Row>(
+      `select d.id, d.producto_id_sistema, d.codigo_barras, d.fecha_registro, c.fecha_fin as fecha_fin_control
+         from controles_inventario_detalle d
+         join controles_inventario c on c.id = d.control_id
+        where c.sucursal_id = $1 and c.estado = 'cerrado' and c.fecha_fin is not null
+          and c.fecha_fin >= $2::timestamptz and c.fecha_fin <= $3::timestamptz
+          and d.con_diferencias = 1 and d.ajustado = 0${filtroOrigen}`,
+      params
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
 
   const idsDescartar = idsDuplicadosMasViejosADescartar(items);
   if (idsDescartar.length === 0) {
@@ -94,19 +80,16 @@ export async function POST(request: NextRequest) {
     });
   }
 
-  const chunkSize = 200;
-  for (let i = 0; i < idsDescartar.length; i += chunkSize) {
-    const lote = idsDescartar.slice(i, i + chunkSize);
-    // estado: 'descartado' deja registro de que la fila no fue realmente exportada/corregida
-    // (solo descartada por ser una diferencia repetida más vieja), para que no habilite
-    // la línea para una futura auditoría.
-    const { error: updErr } = await admin
-      .from('controles_inventario_detalle')
-      .update({ ajustado: 1, estado: 'descartado' })
-      .in('id', lote);
-    if (updErr) {
-      return NextResponse.json({ error: updErr.message }, { status: 500 });
-    }
+  // estado: 'descartado' deja registro de que la fila no fue realmente exportada/corregida
+  // (solo descartada por ser una diferencia repetida más vieja), para que no habilite
+  // la línea para una futura auditoría.
+  try {
+    await execute(
+      `update controles_inventario_detalle set ajustado = 1, estado = 'descartado' where id = any($1::uuid[])`,
+      [idsDescartar]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
   const gruposConRepetidos = new Set(

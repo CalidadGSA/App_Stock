@@ -1,6 +1,6 @@
 require('dotenv').config();
 
-const { getSupabaseAdmin } = require('../../lib/supabaseAdmin');
+const { query, queryOne } = require('../../lib/db/app-db-cjs.cjs');
 const { pool, dbType } = require('../../db');
 const { syncLegacyToSupabase, syncState } = require('./syncdatos');
 const {
@@ -20,8 +20,26 @@ const {
   syncProductosQuantioState,
 } = require('./syncproductosquantio');
 
+/**
+ * Página de `tabla` + total (equivale a `.select(..., { count: 'exact' }).range(...)`).
+ * `where` usa $1 como patrón de búsqueda cuando hay `search`.
+ */
+async function paginar({ tabla, columnas, where, orderBy, search, limit, offset }) {
+  const params = search ? [`%${search}%`] : [];
+  const filtro = search ? `where ${where}` : '';
+  const n = params.length;
+  const [totalRow, data] = await Promise.all([
+    queryOne(`select count(*)::int as total from ${tabla} ${filtro}`, params),
+    query(
+      `select ${columnas} from ${tabla} ${filtro} order by ${orderBy} limit $${n + 1} offset $${n + 2}`,
+      [...params, limit, offset]
+    ),
+  ]);
+  return { total: totalRow ? totalRow.total : 0, data };
+}
+
 /* ======================================================
-   📡 GET /api/datos  (sucursales en Supabase)
+   📡 GET /api/datos  (sucursales en la base de la app)
    👉 SOLO LECTURA + estado de sync
 ====================================================== */
 exports.getdatos = async (req, res) => {
@@ -31,37 +49,21 @@ exports.getdatos = async (req, res) => {
   const offset = (page - 1) * limit;
 
   try {
-    const supabase = getSupabaseAdmin();
-
-    const hasSearch = !!search;
-    let query = supabase
-      .from('sucursales')
-      .select('sucursal, nombrefantasia, domicilio, telefono, email, _codpostal', {
-        count: 'exact',
-      });
-
-    if (hasSearch) {
-      // Búsqueda básica por nombre de fantasía o código de sucursal
-      query = query.or(
-        `nombrefantasia.ilike.%${search}%,sucursal::text.ilike.%${search}%`
-      );
-    }
-
-    query = query.order('sucursal', { ascending: true }).range(
+    // Búsqueda básica por nombre de fantasía o código de sucursal
+    const { total, data } = await paginar({
+      tabla: 'sucursales',
+      columnas: 'sucursal, nombrefantasia, domicilio, telefono, email, _codpostal',
+      where: '(nombrefantasia ilike $1 or sucursal::text ilike $1)',
+      orderBy: 'sucursal',
+      search,
+      limit,
       offset,
-      offset + limit - 1
-    );
-
-    const { data, count, error } = await query;
-
-    if (error) {
-      throw error;
-    }
+    });
 
     res.json({
       page,
       limit,
-      total: count || 0,
+      total: total || 0,
       data: data || [],
       sync: {
         inProgress: syncState.inProgress,
@@ -75,7 +77,7 @@ exports.getdatos = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('💥 Error leyendo sucursales desde Supabase:', error);
+    console.error('💥 Error leyendo sucursales desde la base de la app:', error);
     res.status(500).json({ message: 'Error al obtener sucursales' });
   }
 };
@@ -125,7 +127,7 @@ exports.syncproductosquantio = (_req, res) => {
 
 /* ======================================================
    📡 GET /api/datos/externos  (sucursales en base legacy MySQL)
-   👉 SOLO LECTURA (sin pasar por Supabase)
+   👉 SOLO LECTURA (sin pasar por la base de la app)
 ====================================================== */
 exports.getdatosExternos = async (req, res) => {
   const page = parseInt(req.query.page || '1', 10);
@@ -198,7 +200,7 @@ exports.getdatosExternos = async (req, res) => {
 };
 
 /* ======================================================
-   📡 GET /api/datos/operadores  (operadores en Supabase)
+   📡 GET /api/datos/operadores  (operadores en la base de la app)
    👉 SOLO LECTURA + estado de sync
 ====================================================== */
 exports.getoperadores = async (req, res) => {
@@ -208,35 +210,20 @@ exports.getoperadores = async (req, res) => {
   const offset = (page - 1) * limit;
 
   try {
-    const supabase = getSupabaseAdmin();
-
-    const hasSearch = !!search;
-    let query = supabase
-      .from('operadores')
-      .select('idoperador, operador, nombrecompleto, codigo, activo', {
-        count: 'exact',
-      });
-
-    if (hasSearch) {
-      query = query.or(
-        `operador.ilike.%${search}%,nombrecompleto.ilike.%${search}%,idoperador::text.ilike.%${search}%`
-      );
-    }
-
-    query = query
-      .order('idoperador', { ascending: true })
-      .range(offset, offset + limit - 1);
-
-    const { data, count, error } = await query;
-
-    if (error) {
-      throw error;
-    }
+    const { total, data } = await paginar({
+      tabla: 'operadores',
+      columnas: 'idoperador, operador, nombrecompleto, codigo, activo',
+      where: '(operador ilike $1 or nombrecompleto ilike $1 or idoperador::text ilike $1)',
+      orderBy: 'idoperador',
+      search,
+      limit,
+      offset,
+    });
 
     res.json({
       page,
       limit,
-      total: count || 0,
+      total: total || 0,
       data: data || [],
       sync: {
         inProgress: syncOperadoresState.inProgress,
@@ -253,7 +240,7 @@ exports.getoperadores = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('💥 Error leyendo operadores desde Supabase:', error);
+    console.error('💥 Error leyendo operadores desde la base de la app:', error);
     res.status(500).json({ message: 'Error al obtener operadores' });
   }
 };
@@ -262,7 +249,7 @@ exports.getoperadores = async (req, res) => {
 
 
 /* ======================================================
-   📡 GET /api/datos/stock  (stock en Supabase)
+   📡 GET /api/datos/stock  (stock en la base de la app)
    👉 SOLO LECTURA + estado de sync
 ====================================================== */
 exports.getstock = async (req, res) => {
@@ -272,36 +259,20 @@ exports.getstock = async (req, res) => {
   const offset = (page - 1) * limit;
 
   try {
-    const supabase = getSupabaseAdmin();
-
-    const hasSearch = !!search;
-    let query = supabase
-      .from('stock')
-      .select('Sucursal, IDProducto, Cantidad, Unidades, UnidadesProd', {
-        count: 'exact',
-      });
-
-    if (hasSearch) {
-      query = query.or(
-        [
-          `Sucursal::text.ilike.%${search}%`,
-          `IDProducto::text.ilike.%${search}%`,
-        ].join(',')
-      );
-    }
-
-    query = query
-      .order('Sucursal', { ascending: true })
-      .order('IDProducto', { ascending: true })
-      .range(offset, offset + limit - 1);
-
-    const { data, count, error } = await query;
-    if (error) throw error;
+    const { total, data } = await paginar({
+      tabla: 'stock',
+      columnas: '"Sucursal", "IDProducto", "Cantidad", "Unidades", "UnidadesProd"',
+      where: '("Sucursal"::text ilike $1 or "IDProducto"::text ilike $1)',
+      orderBy: '"Sucursal", "IDProducto"',
+      search,
+      limit,
+      offset,
+    });
 
     res.json({
       page,
       limit,
-      total: count || 0,
+      total: total || 0,
       data: data || [],
       sync: {
         inProgress: syncStockState.inProgress,
@@ -315,13 +286,13 @@ exports.getstock = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('💥 Error leyendo stock desde Supabase:', error);
+    console.error('💥 Error leyendo stock desde la base de la app:', error);
     res.status(500).json({ message: 'Error al obtener stock' });
   }
 };
 
 /* ======================================================
-   🔄 POST /api/sync/stock  (dispara sync legacy → Supabase)
+   🔄 POST /api/sync/stock  (dispara sync legacy → base de la app)
 ====================================================== */
 exports.syncstock = async (req, res) => {
   const limit = req.body?.limit ? Number(req.body.limit) : undefined;
@@ -426,13 +397,9 @@ exports.syncoperadores = (req, res) => {
 ====================================================== */
 exports.getSyncDebug = async (_req, res) => {
   try {
-    const supabase = getSupabaseAdmin();
-
-    const { data: statusRow } = await supabase
-      .from('sync_status')
-      .select('key, completed, updated_at')
-      .eq('key', 'sucursales')
-      .maybeSingle();
+    const statusRow = await queryOne(
+      "select key, completed, updated_at from sync_status where key = 'sucursales' limit 1"
+    ).catch(() => null);
 
     res.json({
       cronExpression:

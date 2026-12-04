@@ -1,7 +1,7 @@
 require('dotenv').config();
 
 const { pool, dbType } = require('../../db'); // MySQL (base externa)
-const { getSupabaseAdmin } = require('../../lib/supabaseAdmin'); // Supabase (interna)
+const { insertRows, upsertRows } = require('../../lib/db/app-db-cjs.cjs'); // Base de la app (interna)
 
 const SYNC_LIMIT = parseInt(process.env.SYNC_LIMIT || '0', 10);
 const BATCH_SIZE = parseInt(process.env.BATCH_SIZE_STOCK || '5000', 10);
@@ -20,7 +20,7 @@ let syncStockState = {
 };
 
 /**
- * Sincroniza stock desde la base externa (MySQL) hacia Supabase.
+ * Sincroniza stock desde la base externa (MySQL) hacia la base de la app.
  * Modo simple: recorre toda la tabla `stock` de la base legacy en lotes
  * y hace upsert sobre la tabla `stock` interna (Sucursal + IDProducto).
  */
@@ -29,8 +29,6 @@ async function syncStockLegacyToSupabase({ mode, limit: limitParam } = {}) {
     console.warn('⚠️ syncStockLegacyToSupabase llamado con dbType !== mysql, se omite.');
     return { processed: 0, total: 0, duration: 0 };
   }
-
-  const supabase = getSupabaseAdmin();
 
   // Modo de sync: ALL (todos) o LAST (últimos N según límite)
   const requestedMode = (mode || process.env.SYNC_MODE || 'ALL').toUpperCase();
@@ -70,23 +68,17 @@ async function syncStockLegacyToSupabase({ mode, limit: limitParam } = {}) {
       `🔧 Modo: ${SYNC_MODE_LOCAL}, SYNC_LIMIT: ${SYNC_LIMIT}, limit param: ${limitParam}`
     );
 
-    // Marcamos estado inicial en Supabase
-    {
-      const { error } = await supabase
-        .from('sync_status')
-        .upsert({ key: 'stock', completed: false }, { onConflict: 'key' });
-      if (error) throw error;
-    }
+    // Marcamos estado inicial en la base de la app
+    await upsertRows('sync_status', [{ key: 'stock', completed: false }], ['key']);
 
-    {
-      const { error } = await supabase.from('audit_log').insert({
+    await insertRows('audit_log', [
+      {
         entity: 'stock',
         action: 'sync',
         status: 'START',
         message: 'Inicio sincronización stock',
-      });
-      if (error) throw error;
-    }
+      },
+    ]);
 
     const [countRows] = await pool.query('SELECT COUNT(*) AS total FROM stock');
     const totalExterno = Number(countRows[0]?.total || 0);
@@ -160,13 +152,7 @@ async function syncStockLegacyToSupabase({ mode, limit: limitParam } = {}) {
           actualizado: new Date().toISOString(),
         }));
 
-        const { error: upsertError } = await supabase
-          .from('stock')
-          .upsert(batchToInsert, { onConflict: 'sucursal,idproducto' });
-
-        if (upsertError) {
-          throw upsertError;
-        }
+        await upsertRows('stock', batchToInsert, ['sucursal', 'idproducto']);
 
         syncStockState.processed += rows.length;
 
@@ -179,24 +165,18 @@ async function syncStockLegacyToSupabase({ mode, limit: limitParam } = {}) {
       }
     }
 
-    {
-      const { error } = await supabase
-        .from('sync_status')
-        .upsert({ key: 'stock', completed: true }, { onConflict: 'key' });
-      if (error) throw error;
-    }
+    await upsertRows('sync_status', [{ key: 'stock', completed: true }], ['key']);
 
     syncStockState.completed = true;
 
-    {
-      const { error } = await supabase.from('audit_log').insert({
+    await insertRows('audit_log', [
+      {
         entity: 'stock',
         action: 'sync',
         status: 'SUCCESS',
         message: `Sync stock completado — ${syncStockState.processed} registros sincronizados`,
-      });
-      if (error) throw error;
-    }
+      },
+    ]);
 
     const duration = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(
@@ -211,14 +191,15 @@ async function syncStockLegacyToSupabase({ mode, limit: limitParam } = {}) {
   } catch (error) {
     console.error('💥 Error en sync stock:', error);
 
-    await getSupabaseAdmin()
-      .from('audit_log')
-      .insert({
+    // Si esta escritura falla, se relanza igual el error original del sync.
+    await insertRows('audit_log', [
+      {
         entity: 'stock',
         action: 'sync',
         status: 'ERROR',
         message: error.message || String(error),
-      });
+      },
+    ]).catch(() => undefined);
 
     throw error;
   } finally {

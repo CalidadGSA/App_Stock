@@ -11,7 +11,7 @@
  * revaloriza el control entero, que cambiaría el costo del resto de las líneas.
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { execute, query, withTransaction, type Db } from '@/lib/db/app-db';
 import { getCostosMedicamentosOnze, getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
 import { cajasEquivalentes } from '@/lib/inventario/diferencia-valorizada';
 import {
@@ -38,45 +38,66 @@ function n(v: unknown): number {
 
 const r2 = (v: number) => Math.round(v * 100) / 100;
 
-export async function marcarExclusionDiferencias(
-  admin: SupabaseClient,
-  opts: { ids: string[]; excluir: boolean; motivo: string | null; operadorId: number }
-): Promise<{ cambiadas: number; sinCambio: number }> {
+export async function marcarExclusionDiferencias(opts: {
+  ids: string[];
+  excluir: boolean;
+  motivo: string | null;
+  operadorId: number;
+}): Promise<{ cambiadas: number; sinCambio: number }> {
   const ids = [...new Set(opts.ids.map(String).filter(Boolean))];
-  const lineas: Linea[] = [];
-  for (let i = 0; i < ids.length; i += 100) {
-    const { data, error } = await admin
-      .from('controles_inventario_detalle')
-      .select(
-        'id, control_id, producto_id_sistema, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, excluida_metricas'
-      )
-      .in('id', ids.slice(i, i + 100));
-    if (error) throw new Error(error.message);
-    lineas.push(...((data ?? []) as Linea[]));
-  }
+  if (ids.length === 0) return { cambiadas: 0, sinCambio: 0 };
+
+  const lineas = await query<Linea>(
+    `select id, control_id, producto_id_sistema,
+            stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades,
+            con_diferencias, excluida_metricas
+       from controles_inventario_detalle
+      where id = any($1::uuid[])`,
+    [ids]
+  );
+
   // Solo las que cambian de estado (evita restar dos veces si se excluye algo ya excluido).
   const aCambiar = lineas.filter((l) => Boolean(l.excluida_metricas) !== opts.excluir);
   if (aCambiar.length === 0) return { cambiadas: 0, sinCambio: lineas.length };
 
+  const idsCambiar = aCambiar.map((l) => l.id);
   const ahora = new Date().toISOString();
-  const cambio = opts.excluir
-    ? { excluida_metricas: true, excluida_motivo: opts.motivo, excluida_por: opts.operadorId, excluida_at: ahora }
-    : { excluida_metricas: false, excluida_motivo: null, excluida_por: null, excluida_at: null };
-  for (let i = 0; i < aCambiar.length; i += 100) {
-    const { error } = await admin
-      .from('controles_inventario_detalle')
-      .update(cambio)
-      .in('id', aCambiar.slice(i, i + 100).map((l) => l.id))
-      .eq('excluida_metricas', !opts.excluir);
-    if (error) throw new Error(error.message);
-  }
 
-  await ajustarValorizacion(admin, aCambiar, opts.excluir);
+  await withTransaction(async (db) => {
+    if (opts.excluir) {
+      await execute(
+        `update controles_inventario_detalle
+            set excluida_metricas = true,
+                excluida_motivo = $2,
+                excluida_por = $3,
+                excluida_at = $4::timestamptz
+          where id = any($1::uuid[])
+            and excluida_metricas = false`,
+        [idsCambiar, opts.motivo, opts.operadorId, ahora],
+        db
+      );
+    } else {
+      await execute(
+        `update controles_inventario_detalle
+            set excluida_metricas = false,
+                excluida_motivo = null,
+                excluida_por = null,
+                excluida_at = null
+          where id = any($1::uuid[])
+            and excluida_metricas = true`,
+        [idsCambiar],
+        db
+      );
+    }
+
+    await ajustarValorizacion(aCambiar, opts.excluir, db);
+  });
+
   return { cambiadas: aCambiar.length, sinCambio: lineas.length - aCambiar.length };
 }
 
 /** Resta (al excluir) o suma (al volver a incluir) el valor de las diferencias en sus controles. */
-async function ajustarValorizacion(admin: SupabaseClient, lineas: Linea[], excluir: boolean): Promise<void> {
+async function ajustarValorizacion(lineas: Linea[], excluir: boolean, db: Db): Promise<void> {
   const conDif = lineas.filter((l) => n(l.con_diferencias) === 1);
   if (conDif.length === 0) return;
   const pids = [...new Set(conDif.map((l) => String(l.producto_id_sistema ?? '').trim()).filter(Boolean))];
@@ -106,28 +127,35 @@ async function ajustarValorizacion(admin: SupabaseClient, lineas: Linea[], exclu
   }
   if (porControl.size === 0) return;
 
-  const { data: controles, error } = await admin
-    .from('controles_inventario')
-    .select('id, dif_negativa_costo, dif_positiva_costo, valorizado_at')
-    .in('id', [...porControl.keys()]);
-  if (error) throw new Error(error.message);
-  const signo = excluir ? -1 : 1;
-  for (const c of (controles ?? []) as Array<{
+  const controles = await query<{
     id: string;
     dif_negativa_costo: number | null;
     dif_positiva_costo: number | null;
     valorizado_at: string | null;
-  }>) {
+  }>(
+    `select id, dif_negativa_costo, dif_positiva_costo, valorizado_at
+       from controles_inventario
+      where id = any($1::uuid[])`,
+    [[...porControl.keys()]],
+    db
+  );
+
+  const signo = excluir ? -1 : 1;
+  for (const c of controles) {
     // Sin valorizar (abierto o viejo): se va a calcular entero al cerrarlo, ya sin la línea.
     if (!c.valorizado_at) continue;
     const d = porControl.get(c.id)!;
-    const { error: e } = await admin
-      .from('controles_inventario')
-      .update({
-        dif_negativa_costo: r2(Math.max(0, n(c.dif_negativa_costo) + signo * d.neg)),
-        dif_positiva_costo: r2(Math.max(0, n(c.dif_positiva_costo) + signo * d.pos)),
-      })
-      .eq('id', c.id);
-    if (e) throw new Error(e.message);
+    await execute(
+      `update controles_inventario
+          set dif_negativa_costo = $2,
+              dif_positiva_costo = $3
+        where id = $1::uuid`,
+      [
+        c.id,
+        r2(Math.max(0, n(c.dif_negativa_costo) + signo * d.neg)),
+        r2(Math.max(0, n(c.dif_positiva_costo) + signo * d.pos)),
+      ],
+      db
+    );
   }
 }

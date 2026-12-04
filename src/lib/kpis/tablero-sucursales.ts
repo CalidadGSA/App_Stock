@@ -17,7 +17,6 @@
  * Todo sale de consultas por lote: una llamada por fuente, no una por sucursal.
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
 import { rangoFechasArgentinaIso, ymdAddDays } from '@/lib/utils';
 import { rangoMesCalendarioYm } from '@/lib/inventario/informe-mensual-metricas';
 import { contarDiasHabiles } from '@/lib/fechas/feriados-argentina';
@@ -106,7 +105,6 @@ function pct(numerador: number, denominador: number): number | null {
 }
 
 async function cargarAvanceTablero(
-  admin: SupabaseClient,
   params: {
     ym: string;
     trimestre: string;
@@ -132,10 +130,9 @@ async function cargarAvanceTablero(
     progresoDrogueria: ProgresoTrimestreMacro[];
   }> {
     const [progreso, progresoDrogueria] = await Promise.all([
-      cargarProgresoBasePorSucursal(admin, trimestre, vueltasPsicos),
+      cargarProgresoBasePorSucursal(trimestre, vueltasPsicos),
       drogueria
         ? obtenerProgresoPorMacroDrogueria(
-            admin,
             trimestre,
             vueltasPsicos.get(drogueria.sucursal) ?? VUELTAS_PSICOS_DEFAULT
           ).catch(() => [])
@@ -153,7 +150,7 @@ async function cargarAvanceTablero(
   }
 
   // Mes cerrado: preferir la foto guardada ese mes (misma fuente que KPIs).
-  const snaps = await leerSnapshotsAvanceMensual(admin, ym, ids);
+  const snaps = await leerSnapshotsAvanceMensual(ym, ids);
   if (!snaps) {
     avisos.push(
       'No se pudieron leer las fotos de avance del mes; se muestra el avance actual como aproximado.'
@@ -211,7 +208,6 @@ async function cargarAvanceTablero(
 }
 
 async function cargarStockTablero(
-  admin: SupabaseClient,
   params: {
     ym: string;
     esMesActual: boolean;
@@ -238,7 +234,7 @@ async function cargarStockTablero(
     return { stock: live.data, avisos, ok: true };
   }
 
-  const snaps = await leerSnapshotsStockValorizadoMensual(admin, ym, idsFarmacia);
+  const snaps = await leerSnapshotsStockValorizadoMensual(ym, idsFarmacia);
   if (!snaps) {
     avisos.push(
       'No se pudieron leer las fotos de stock del mes; se muestra el stock actual como aproximado.'
@@ -270,7 +266,6 @@ async function cargarStockTablero(
 }
 
 export async function cargarTableroSucursales(
-  admin: SupabaseClient,
   params: {
     year: number;
     month: number;
@@ -300,10 +295,10 @@ export async function cargarTableroSucursales(
 
   const avisos: string[] = [];
 
-  const vueltasPsicos = await leerVueltasPsicos(admin, ids);
+  const vueltasPsicos = await leerVueltasPsicos(ids);
 
   const [avance, valorizacion, bajasRes, bajasDrogueriaRes, factRes, valesRes, stockTablero] = await Promise.all([
-    cargarAvanceTablero(admin, {
+    cargarAvanceTablero({
       ym,
       trimestre,
       triFin,
@@ -313,7 +308,7 @@ export async function cargarTableroSucursales(
       sucursales,
       vueltasPsicos,
     }),
-    sumarValorizacionPorSucursal(admin, desdeIso, hastaIso, ids),
+    sumarValorizacionPorSucursal(desdeIso, hastaIso, ids),
     queryBajasPorSucursalYMotivo(idsFarmacia, mesInicio, hastaExclusivo),
     // La droguería opera con Quantio: sus bajas salen de ahí (no de onze_center).
     sucursales.some((s) => s.es_drogueria)
@@ -321,7 +316,7 @@ export async function cargarTableroSucursales(
       : Promise.resolve(null),
     queryFacturacionPorSucursal(idsFarmacia, mesInicio, hastaExclusivo),
     queryValesPorSucursal(idsFarmacia, mesInicio, hastaExclusivo),
-    cargarStockTablero(admin, { ym, esMesActual, idsFarmacia }),
+    cargarStockTablero({ ym, esMesActual, idsFarmacia }),
   ]);
 
   avisos.push(...avance.avisos);

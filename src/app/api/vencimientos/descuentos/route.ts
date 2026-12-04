@@ -1,12 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, query, queryOne } from '@/lib/db/app-db';
 import { requirePermission } from '@/lib/auth/rbac';
 import { serializarCsvDescuentos } from '@/lib/csv-descuentos';
 import { getPadronOpcionesPerfumeria } from '@/lib/padron-final-db';
-import {
-  esSucursalVisibleEnLogin,
-  filtroSucursalesExcluidasLogin,
-} from '@/lib/sucursales/login-sucursales';
+import { esSucursalVisibleEnLogin, SUCURSALES_EXCLUIDAS_LOGIN } from '@/lib/sucursales/login-sucursales';
 import { listarProductosConDescuentoAplicado } from '@/lib/vencimientos-por-vencer-list';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 
@@ -23,29 +20,7 @@ type DescuentoPayload = {
   dias_max: number;
 };
 
-type ReglaColumnas = {
-  diasMinField: string;
-  diasMaxField: string;
-};
-
-const DIAS_MIN_FIELDS = ['dias_min', 'diasmin', 'diasMin', 'fecha_min'] as const;
-const DIAS_MAX_FIELDS = ['dias_max', 'diasmax', 'diasMax', 'fecha_max'] as const;
 const SUBRUBRO_TODOS = '-';
-
-async function resolverColumnasReglas(
-  admin: Awaited<ReturnType<typeof createAdminClient>>
-): Promise<ReglaColumnas | null> {
-  for (const dMin of DIAS_MIN_FIELDS) {
-    for (const dMax of DIAS_MAX_FIELDS) {
-      const { error } = await admin
-        .from('descuentos_vencimientos_reglas')
-        .select(`id, id_categoriafinal, descuento, ${dMin}, ${dMax}`)
-        .limit(1);
-      if (!error) return { diasMinField: dMin, diasMaxField: dMax };
-    }
-  }
-  return null;
-}
 
 async function requireAdmin() {
   const guard = await requirePermission('vencimientos.descuentos');
@@ -57,14 +32,6 @@ export async function GET(request: NextRequest) {
   const auth = await requireAdmin();
   if ('error' in auth) return auth.error;
 
-  const admin = await createAdminClient();
-  const reglaCols = await resolverColumnasReglas(admin);
-  if (!reglaCols) {
-    return NextResponse.json(
-      { error: 'No se pudieron resolver columnas de días en descuentos_vencimientos_reglas' },
-      { status: 500 }
-    );
-  }
   const sucursalId = await getSucursalIdSesion();
   const sucursalParam = request.nextUrl.searchParams.get('sucursal');
   const sucursalFromQuery = Number(sucursalParam ?? 0);
@@ -82,20 +49,29 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const { data: categoriasFinales, error: catErr } = await admin
-    .from('categorias_finales')
-    .select('id, subrubro_nombre, categoria, categoria_final, created_at')
-    .order('id', { ascending: false });
-  if (catErr) return NextResponse.json({ error: catErr.message }, { status: 500 });
-
-  const { data: descuentos, error: descErr } = await admin
-    .from('descuentos_vencimientos_reglas')
-    .select(
-      `id, id_categoriafinal, descuento, ${reglaCols.diasMinField}, ${reglaCols.diasMaxField}, categorias_finales!inner(id, categoria_final)`
-    )
-    .order('id', { ascending: false });
-  if (descErr) return NextResponse.json({ error: descErr.message }, { status: 500 });
-  const descuentosRows = (descuentos ?? []) as unknown as Array<Record<string, unknown>>;
+  let categoriasFinales: Array<Record<string, unknown>>;
+  type ReglaRow = {
+    id: number;
+    id_categoriafinal: number;
+    descuento: number;
+    dias_min: number | null;
+    dias_max: number | null;
+    categoria_final: string | null;
+  };
+  let descuentosRows: ReglaRow[];
+  try {
+    [categoriasFinales, descuentosRows] = await Promise.all([
+      query('select id, subrubro_nombre, categoria, categoria_final, created_at from categorias_finales order by id desc'),
+      query<ReglaRow>(
+        `select r.id, r.id_categoriafinal, r.descuento, r.dias_min, r.dias_max, cf.categoria_final
+           from descuentos_vencimientos_reglas r
+           join categorias_finales cf on cf.id = r.id_categoriafinal
+          order by r.id desc`
+      ),
+    ]);
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
 
   const modoAplicarReal = request.nextUrl.searchParams.get('modo') === 'aplicar';
   const csvReal = request.nextUrl.searchParams.get('csv') === '1';
@@ -113,7 +89,6 @@ export async function GET(request: NextRequest) {
     const daysMin = Number.isNaN(daysMinRaw) ? 0 : Math.max(0, Math.min(daysMinRaw, days));
 
     const listado = await listarProductosConDescuentoAplicado({
-      admin,
       sucursalId: sucursalNum,
       days,
       daysMin,
@@ -122,23 +97,21 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: listado.error }, { status: listado.status });
     }
 
-    const { data: sucursalRow } = await admin
-      .from('sucursales')
-      .select('nombrefantasia')
-      .eq('sucursal', sucursalNum)
-      .maybeSingle();
-    const { data: sucursalesRows } = await admin
-      .from('sucursales')
-      .select('sucursal, nombrefantasia')
-      .eq('activa', true)
-      .not('sucursal', 'in', filtroSucursalesExcluidasLogin())
-      .order('nombrefantasia');
+    const [sucursalRow, sucursalesRows] = await Promise.all([
+      queryOne<{ nombrefantasia: string | null }>('select nombrefantasia from sucursales where sucursal = $1', [
+        sucursalNum,
+      ]),
+      query<{ sucursal: number; nombrefantasia: string | null }>(
+        'select sucursal, nombrefantasia from sucursales where activa and sucursal <> all($1::int[]) order by nombrefantasia',
+        [SUCURSALES_EXCLUIDAS_LOGIN]
+      ),
+    ]);
 
     const hoy = new Date();
     const mesNombre = hoy.toLocaleString('es-ES', { month: 'long' });
     const anio = hoy.getFullYear();
     const sucursalNombre = String(
-      (sucursalRow as { nombrefantasia?: string | null } | null)?.nombrefantasia ?? `Sucursal_${sucursalNum}`
+      sucursalRow?.nombrefantasia ?? `Sucursal_${sucursalNum}`
     ).trim();
     const sanitize = (name: string) =>
       name.replace(/[\\/:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim();
@@ -169,46 +142,30 @@ export async function GET(request: NextRequest) {
         daysMin,
       },
       sucursales:
-        (sucursalesRows ?? []).map((s) => ({
-          sucursal: Number((s as { sucursal?: number | string | null }).sucursal ?? 0),
-          nombrefantasia: String((s as { nombrefantasia?: string | null }).nombrefantasia ?? ''),
-        })) ?? [],
+        sucursalesRows.map((s) => ({
+          sucursal: Number(s.sucursal ?? 0),
+          nombrefantasia: String(s.nombrefantasia ?? ''),
+        })),
     });
   }
 
   return NextResponse.json({
     opciones_padron: padron,
-    categorias_finales: categoriasFinales ?? [],
-    descuentos: descuentosRows.map((d) => {
-      const row = d as unknown as Record<string, unknown> & {
-        id: number;
-        id_categoriafinal: number;
-        descuento: number;
-        categorias_finales?: { id: number; categoria_final: string } | null;
-      };
-      return {
-        id: row.id,
-        categoria_final_id: row.id_categoriafinal,
-        categoria_final: row.categorias_finales?.categoria_final ?? '',
-        descuento: Number(row.descuento ?? 0),
-        dias_min: Number(row[reglaCols.diasMinField] ?? 0),
-        dias_max: Number(row[reglaCols.diasMaxField] ?? 0),
-      };
-    }),
+    categorias_finales: categoriasFinales,
+    descuentos: descuentosRows.map((row) => ({
+      id: row.id,
+      categoria_final_id: row.id_categoriafinal,
+      categoria_final: row.categoria_final ?? '',
+      descuento: Number(row.descuento ?? 0),
+      dias_min: Number(row.dias_min ?? 0),
+      dias_max: Number(row.dias_max ?? 0),
+    })),
   });
 }
 
 export async function POST(request: NextRequest) {
   const auth = await requireAdmin();
   if ('error' in auth) return auth.error;
-  const admin = await createAdminClient();
-  const reglaCols = await resolverColumnasReglas(admin);
-  if (!reglaCols) {
-    return NextResponse.json(
-      { error: 'No se pudieron resolver columnas de días en descuentos_vencimientos_reglas' },
-      { status: 500 }
-    );
-  }
 
   const body = (await request.json()) as
     | { tipo: 'categoria_final'; payload: CategoriaFinalPayload }
@@ -226,40 +183,22 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { data: existente } = await admin
-      .from('categorias_finales')
-      .select('id')
-      .eq('subrubro_nombre', subrubro)
-      .eq('categoria', categoria)
-      .maybeSingle();
-
-    if (existente?.id) {
-      const { error } = await admin
-        .from('categorias_finales')
-        .update({ categoria_final: categoriaFinal })
-        .eq('id', existente.id);
-      if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    } else {
-      // Evitar duplicado exacto de categoría final para la misma clave funcional.
-      const { data: repetidaExacta } = await admin
-        .from('categorias_finales')
-        .select('id')
-        .eq('subrubro_nombre', subrubro)
-        .eq('categoria', categoria)
-        .eq('categoria_final', categoriaFinal)
-        .maybeSingle();
-      if (repetidaExacta?.id) {
-        return NextResponse.json(
-          { error: 'Ya existe una categoría final igual para esa categoría/subrubro.' },
-          { status: 409 }
-        );
+    try {
+      const existente = await queryOne<{ id: number }>(
+        'select id from categorias_finales where subrubro_nombre = $1 and categoria = $2 limit 1',
+        [subrubro, categoria]
+      );
+      if (existente?.id) {
+        await execute('update categorias_finales set categoria_final = $1 where id = $2', [categoriaFinal, existente.id]);
+      } else {
+        await execute('insert into categorias_finales (subrubro_nombre, categoria, categoria_final) values ($1, $2, $3)', [
+          subrubro,
+          categoria,
+          categoriaFinal,
+        ]);
       }
-      const { error } = await admin.from('categorias_finales').insert({
-        subrubro_nombre: subrubro,
-        categoria,
-        categoria_final: categoriaFinal,
-      });
-      if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
     }
     return NextResponse.json({ ok: true });
   }
@@ -284,27 +223,24 @@ export async function POST(request: NextRequest) {
     }
 
     // Validación de duplicados: misma categoría final + mismo rango de días.
-    const { data: repetidoRango } = await admin
-      .from('descuentos_vencimientos_reglas')
-      .select('id')
-      .eq('id_categoriafinal', categoriaFinalId)
-      .eq(reglaCols.diasMinField, diasMin)
-      .eq(reglaCols.diasMaxField, diasMax)
-      .maybeSingle();
-    if (repetidoRango?.id) {
-      return NextResponse.json(
-        { error: 'Ya existe un descuento para esa categoría final con ese rango de días.' },
-        { status: 409 }
+    try {
+      const repetidoRango = await queryOne(
+        'select id from descuentos_vencimientos_reglas where id_categoriafinal = $1 and dias_min = $2 and dias_max = $3 limit 1',
+        [categoriaFinalId, diasMin, diasMax]
       );
+      if (repetidoRango) {
+        return NextResponse.json(
+          { error: 'Ya existe un descuento para esa categoría final con ese rango de días.' },
+          { status: 409 }
+        );
+      }
+      await execute(
+        'insert into descuentos_vencimientos_reglas (id_categoriafinal, descuento, dias_min, dias_max) values ($1, $2, $3, $4)',
+        [categoriaFinalId, descuento, diasMin, diasMax]
+      );
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
     }
-
-    const { error } = await admin.from('descuentos_vencimientos_reglas').insert({
-      id_categoriafinal: categoriaFinalId,
-      descuento,
-      [reglaCols.diasMinField]: diasMin,
-      [reglaCols.diasMaxField]: diasMax,
-    });
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     return NextResponse.json({ ok: true });
   }
 
@@ -314,14 +250,6 @@ export async function POST(request: NextRequest) {
 export async function PATCH(request: NextRequest) {
   const auth = await requireAdmin();
   if ('error' in auth) return auth.error;
-  const admin = await createAdminClient();
-  const reglaCols = await resolverColumnasReglas(admin);
-  if (!reglaCols) {
-    return NextResponse.json(
-      { error: 'No se pudieron resolver columnas de días en descuentos_vencimientos_reglas' },
-      { status: 500 }
-    );
-  }
   const body = (await request.json()) as
     | { tipo: 'categoria_final'; id: number; categoria_final: string }
     | { tipo: 'descuento'; id: number; descuento: number; dias_min: number; dias_max: number };
@@ -332,11 +260,11 @@ export async function PATCH(request: NextRequest) {
     if (!Number.isFinite(id) || id <= 0 || !categoriaFinal) {
       return NextResponse.json({ error: 'id y categoria_final son requeridos' }, { status: 400 });
     }
-    const { error } = await admin
-      .from('categorias_finales')
-      .update({ categoria_final: categoriaFinal })
-      .eq('id', id);
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    try {
+      await execute('update categorias_finales set categoria_final = $1 where id = $2', [categoriaFinal, id]);
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+    }
     return NextResponse.json({ ok: true });
   }
 
@@ -355,41 +283,38 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: 'Rango de días inválido' }, { status: 400 });
     }
     // Evitar colisión de rangos al editar.
-    const { data: actual } = await admin
-      .from('descuentos_vencimientos_reglas')
-      .select(`id, id_categoriafinal`)
-      .eq('id', id)
-      .maybeSingle();
-    if (!actual) {
-      return NextResponse.json({ error: 'Descuento no encontrado' }, { status: 404 });
-    }
-    const categoriaFinalId = Number((actual as { id_categoriafinal?: number }).id_categoriafinal ?? 0);
-    if (!Number.isFinite(categoriaFinalId) || categoriaFinalId <= 0) {
-      return NextResponse.json({ error: 'Categoría final inválida en el descuento' }, { status: 400 });
-    }
-    const { data: repetidoRango } = await admin
-      .from('descuentos_vencimientos_reglas')
-      .select('id')
-      .eq('id_categoriafinal', categoriaFinalId)
-      .eq(reglaCols.diasMinField, diasMin)
-      .eq(reglaCols.diasMaxField, diasMax)
-      .neq('id', id)
-      .maybeSingle();
-    if (repetidoRango?.id) {
-      return NextResponse.json(
-        { error: 'Ya existe otro descuento con ese rango de días para la misma categoría final.' },
-        { status: 409 }
+    try {
+      const actual = await queryOne<{ id_categoriafinal: number | null }>(
+        'select id_categoriafinal from descuentos_vencimientos_reglas where id = $1',
+        [id]
       );
-    }
-    const { error } = await admin
-      .from('descuentos_vencimientos_reglas')
-      .update({
+      if (!actual) {
+        return NextResponse.json({ error: 'Descuento no encontrado' }, { status: 404 });
+      }
+      const categoriaFinalId = Number(actual.id_categoriafinal ?? 0);
+      if (!Number.isFinite(categoriaFinalId) || categoriaFinalId <= 0) {
+        return NextResponse.json({ error: 'Categoría final inválida en el descuento' }, { status: 400 });
+      }
+      const repetidoRango = await queryOne(
+        `select id from descuentos_vencimientos_reglas
+          where id_categoriafinal = $1 and dias_min = $2 and dias_max = $3 and id <> $4 limit 1`,
+        [categoriaFinalId, diasMin, diasMax, id]
+      );
+      if (repetidoRango) {
+        return NextResponse.json(
+          { error: 'Ya existe otro descuento con ese rango de días para la misma categoría final.' },
+          { status: 409 }
+        );
+      }
+      await execute('update descuentos_vencimientos_reglas set descuento = $1, dias_min = $2, dias_max = $3 where id = $4', [
         descuento,
-        [reglaCols.diasMinField]: diasMin,
-        [reglaCols.diasMaxField]: diasMax,
-      })
-      .eq('id', id);
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+        diasMin,
+        diasMax,
+        id,
+      ]);
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+    }
     return NextResponse.json({ ok: true });
   }
 
@@ -399,7 +324,6 @@ export async function PATCH(request: NextRequest) {
 export async function DELETE(request: NextRequest) {
   const auth = await requireAdmin();
   if ('error' in auth) return auth.error;
-  const admin = await createAdminClient();
 
   const body = (await request.json()) as
     | { tipo: 'categoria_final'; id: number }
@@ -410,8 +334,11 @@ export async function DELETE(request: NextRequest) {
     if (!Number.isFinite(id) || id <= 0) {
       return NextResponse.json({ error: 'id inválido' }, { status: 400 });
     }
-    const { error } = await admin.from('categorias_finales').delete().eq('id', id);
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    try {
+      await execute('delete from categorias_finales where id = $1', [id]);
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+    }
     return NextResponse.json({ ok: true });
   }
 
@@ -420,8 +347,11 @@ export async function DELETE(request: NextRequest) {
     if (!Number.isFinite(id) || id <= 0) {
       return NextResponse.json({ error: 'id inválido' }, { status: 400 });
     }
-    const { error } = await admin.from('descuentos_vencimientos_reglas').delete().eq('id', id);
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    try {
+      await execute('delete from descuentos_vencimientos_reglas where id = $1', [id]);
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+    }
     return NextResponse.json({ ok: true });
   }
 

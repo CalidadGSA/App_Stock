@@ -1,9 +1,9 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { execute, query, queryOne } from '@/lib/db/app-db';
 import type { PadronProductoFicha } from '@/lib/padron-productos-lookup';
 import {
   esCategoriaMacro,
   esCategoriaMacroSinPadron,
-  filtrarQueryBaseProductosPorMacro,
+  sqlFiltroMacro,
   type CategoriaMacroInventarioDiario,
 } from '@/lib/inventario/categoria-macro';
 import { leerVueltasPsicosSucursal } from '@/lib/inventario/vueltas-psicos-sucursal';
@@ -33,29 +33,23 @@ export type BaseProductoDrogueriaRow = {
 };
 
 export async function obtenerTrimestreVigenteDrogueria(
-  admin: SupabaseClient,
   hoyYmd: string,
   categoriaMacro?: string | null
 ): Promise<{ trimestre: string; fechainicio: string; fechafin: string } | null> {
-  let query = admin
-    .from(TABLA_BASE_PRODUCTOS_DROGUERIA)
-    .select('trimestre, fechainicio, fechafin')
-    .lte('fechainicio', hoyYmd)
-    .gte('fechafin', hoyYmd)
-    .limit(1);
-
-  if (categoriaMacro && !esCategoriaMacroSinPadron(categoriaMacro)) {
-    query = query.ilike('categoriamacro', categoriaMacro);
-  }
-
-  const { data, error } = await query;
-  if (error) {
-    console.error('obtenerTrimestreVigenteDrogueria:', error.message);
+  const conMacro = Boolean(categoriaMacro && !esCategoriaMacroSinPadron(categoriaMacro));
+  let row: { trimestre: string; fechainicio: string; fechafin: string } | null;
+  try {
+    row = await queryOne(
+      `select trimestre, fechainicio, fechafin
+         from base_productos_drogueria
+        where fechainicio <= $1 and fechafin >= $1 ${conMacro ? 'and categoriamacro ilike $2' : ''}
+        limit 1`,
+      conMacro ? [hoyYmd, categoriaMacro] : [hoyYmd]
+    );
+  } catch (e) {
+    console.error('obtenerTrimestreVigenteDrogueria:', e instanceof Error ? e.message : e);
     return null;
   }
-  const row = data?.[0] as
-    | { trimestre?: string; fechainicio?: string; fechafin?: string }
-    | undefined;
   const trimestre = String(row?.trimestre ?? '').trim();
   if (!trimestre) return null;
   return {
@@ -66,7 +60,6 @@ export async function obtenerTrimestreVigenteDrogueria(
 }
 
 export async function seleccionarIdsInventarioDiarioDrogueria(
-  admin: SupabaseClient,
   categoriaMacro: CategoriaMacroInventarioDiario,
   trimestreActual: string,
   objetivo: number,
@@ -78,24 +71,15 @@ export async function seleccionarIdsInventarioDiarioDrogueria(
   const vistos = new Set<number>();
 
   if (categoriaMacro === 'PSICOTROPICOS') {
-    const vueltasMax = await leerVueltasPsicosSucursal(admin, 13);
+    const vueltasMax = await leerVueltasPsicosSucursal(13);
 
-    const { data: baseRows, error } = await admin
-      .from(TABLA_BASE_PRODUCTOS_DROGUERIA)
-      .select('idproducto, vecesinventariado, sector, modulo, fila, posicion, orden')
-      .ilike('categoriamacro', categoriaMacro)
-      .eq('trimestre', trimestreActual)
-      .lt('vecesinventariado', vueltasMax)
-      .order('vecesinventariado', { ascending: true })
-      .order('sector', { ascending: true })
-      .order('modulo', { ascending: true })
-      .order('fila', { ascending: true })
-      .order('posicion', { ascending: true })
-      .order('orden', { ascending: true });
-
-    if (error) throw error;
-
-    const rows = (baseRows ?? []) as Array<{ idproducto: number; vecesinventariado: number }>;
+    const rows = await query<{ idproducto: number; vecesinventariado: number }>(
+      `select idproducto, vecesinventariado
+         from base_productos_drogueria
+        where categoriamacro ilike $1 and trimestre = $2 and vecesinventariado < $3
+        order by vecesinventariado, sector, modulo, fila, posicion, orden`,
+      [categoriaMacro, trimestreActual, vueltasMax]
+    );
     const niveles = Array.from(new Set(rows.map((row) => Number(row.vecesinventariado) || 0)));
 
     for (const nivel of niveles) {
@@ -121,28 +105,21 @@ export async function seleccionarIdsInventarioDiarioDrogueria(
 
   let offset = 0;
   const fetchSize = 200;
+  const filtroMacro = sqlFiltroMacro(categoriaMacro, '$2');
 
   while (seleccionados.length < objetivo) {
-    const { data: baseRows, error } = await filtrarQueryBaseProductosPorMacro(
-      admin
-        .from(TABLA_BASE_PRODUCTOS_DROGUERIA)
-        .select('idproducto')
-        .eq('trimestre', trimestreActual)
-        .eq('vecesinventariado', 0)
-        .order('sector', { ascending: true })
-        .order('modulo', { ascending: true })
-        .order('fila', { ascending: true })
-        .order('posicion', { ascending: true })
-        .order('orden', { ascending: true })
-        .range(offset, offset + fetchSize - 1),
-      categoriaMacro
+    const baseRows = await query<{ idproducto: number }>(
+      `select idproducto
+         from base_productos_drogueria
+        where trimestre = $1 and vecesinventariado = 0 and ${filtroMacro.sql}
+        order by sector, modulo, fila, posicion, orden
+        limit $3 offset $4`,
+      [trimestreActual, filtroMacro.valor, fetchSize, offset]
     );
-
-    if (error) throw error;
-    if (!baseRows || baseRows.length === 0) break;
+    if (baseRows.length === 0) break;
 
     const candidatos: number[] = [];
-    for (const r of baseRows as Array<{ idproducto: number }>) {
+    for (const r of baseRows) {
       const id = Number(r.idproducto);
       if (!Number.isFinite(id) || vistos.has(id) || idsExcluidos.has(id)) continue;
       vistos.add(id);
@@ -166,7 +143,6 @@ export async function seleccionarIdsInventarioDiarioDrogueria(
 }
 
 export async function getUbicacionesDrogueriaPorIds(
-  admin: SupabaseClient,
   ids: number[],
   trimestre?: string | null
 ): Promise<Map<number, UbicacionDrogueria & { producto?: string | null; presentacion?: string | null }>> {
@@ -177,36 +153,38 @@ export async function getUbicacionesDrogueriaPorIds(
   const unicos = Array.from(new Set(ids.filter((n) => Number.isFinite(n) && n > 0)));
   if (unicos.length === 0) return out;
 
-  const chunkSize = 500;
-  for (let i = 0; i < unicos.length; i += chunkSize) {
-    const lote = unicos.slice(i, i + chunkSize);
-    let q = admin
-      .from(TABLA_BASE_PRODUCTOS_DROGUERIA)
-      .select('idproducto, sector, modulo, fila, posicion, producto, presentacion, trimestre')
-      .in('idproducto', lote);
+  let data: Array<{
+    idproducto: number;
+    sector: number | null;
+    modulo: string | null;
+    fila: number | null;
+    posicion: number | null;
+    producto: string | null;
+    presentacion: string | null;
+  }>;
+  try {
+    data = await query(
+      `select idproducto, sector, modulo, fila, posicion, producto, presentacion
+         from base_productos_drogueria
+        where idproducto = any($1::bigint[]) ${trimestre ? 'and trimestre = $2' : ''}`,
+      trimestre ? [unicos, trimestre] : [unicos]
+    );
+  } catch (e) {
+    console.warn('getUbicacionesDrogueriaPorIds:', e instanceof Error ? e.message : e);
+    return out;
+  }
 
-    if (trimestre) {
-      q = q.eq('trimestre', trimestre);
-    }
-
-    const { data, error } = await q;
-    if (error) {
-      console.warn('getUbicacionesDrogueriaPorIds:', error.message);
-      continue;
-    }
-
-    for (const row of data ?? []) {
-      const id = Number((row as { idproducto: number }).idproducto);
-      if (!Number.isFinite(id) || out.has(id)) continue;
-      out.set(id, {
-        sector: (row as { sector?: number | null }).sector ?? null,
-        modulo: (row as { modulo?: string | null }).modulo ?? null,
-        fila: (row as { fila?: number | null }).fila ?? null,
-        posicion: (row as { posicion?: number | null }).posicion ?? null,
-        producto: (row as { producto?: string | null }).producto ?? null,
-        presentacion: (row as { presentacion?: string | null }).presentacion ?? null,
-      });
-    }
+  for (const row of data) {
+    const id = Number(row.idproducto);
+    if (!Number.isFinite(id) || out.has(id)) continue;
+    out.set(id, {
+      sector: row.sector ?? null,
+      modulo: row.modulo ?? null,
+      fila: row.fila ?? null,
+      posicion: row.posicion ?? null,
+      producto: row.producto ?? null,
+      presentacion: row.presentacion ?? null,
+    });
   }
 
   return out;
@@ -214,7 +192,6 @@ export async function getUbicacionesDrogueriaPorIds(
 
 /** Completa sector/módulo/fila/posición (y nombre) desde el padrón trimestral vigente. */
 export async function enriquecerFichaConUbicacionDrogueria(
-  admin: SupabaseClient,
   ficha: PadronProductoFicha,
   hoyYmd?: string
 ): Promise<PadronProductoFicha> {
@@ -224,8 +201,8 @@ export async function enriquecerFichaConUbicacionDrogueria(
   const hoy =
     hoyYmd ??
     new Date().toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' });
-  const vigente = await obtenerTrimestreVigenteDrogueria(admin, hoy);
-  const map = await getUbicacionesDrogueriaPorIds(admin, [id], vigente?.trimestre ?? null);
+  const vigente = await obtenerTrimestreVigenteDrogueria(hoy);
+  const map = await getUbicacionesDrogueriaPorIds([id], vigente?.trimestre ?? null);
   const ub = map.get(id);
   if (!ub) return ficha;
 
@@ -244,13 +221,12 @@ export async function enriquecerFichaConUbicacionDrogueria(
 }
 
 export async function getFichasDesdeBaseProductosDrogueria(
-  admin: SupabaseClient,
   ids: number[],
   trimestre?: string | null
 ): Promise<PadronProductoFicha[]> {
-  const ubicaciones = await getUbicacionesDrogueriaPorIds(admin, ids, trimestre);
+  const ubicaciones = await getUbicacionesDrogueriaPorIds(ids, trimestre);
   const { getFichasDesdeProductosQuantio } = await import('@/lib/quantio-productos-lookup');
-  const quantio = await getFichasDesdeProductosQuantio(admin, ids);
+  const quantio = await getFichasDesdeProductosQuantio(ids);
   const quantioPorId = new Map(quantio.map((f) => [Number(f.producto_id_sistema), f]));
 
   return ids.flatMap((id) => {
@@ -287,79 +263,47 @@ export async function getFichasDesdeBaseProductosDrogueria(
   });
 }
 
-/** Incrementa vecesinventariado en base_productos_drogueria (sin RPC). */
+/** Incrementa vecesinventariado en base_productos_drogueria. */
 export async function incrementarVecesInventariadoDrogueria(
-  admin: SupabaseClient,
   trimestre: string,
   idProductos: number[]
 ): Promise<void> {
   const unicos = Array.from(new Set(idProductos.filter((n) => Number.isFinite(n) && n > 0)));
-  for (const id of unicos) {
-    const { data, error } = await admin
-      .from(TABLA_BASE_PRODUCTOS_DROGUERIA)
-      .select('vecesinventariado')
-      .eq('idproducto', id)
-      .eq('trimestre', trimestre)
-      .maybeSingle();
-
-    if (error) {
-      console.warn('incrementarVecesInventariadoDrogueria read:', error.message, { id });
-      continue;
-    }
-
-    const actual = Number((data as { vecesinventariado?: number } | null)?.vecesinventariado ?? 0);
-    const { error: updError } = await admin
-      .from(TABLA_BASE_PRODUCTOS_DROGUERIA)
-      .update({ vecesinventariado: actual + 1 })
-      .eq('idproducto', id)
-      .eq('trimestre', trimestre);
-
-    if (updError) {
-      console.warn('incrementarVecesInventariadoDrogueria update:', updError.message, { id });
-    }
+  if (unicos.length === 0) return;
+  try {
+    // Un solo update atómico (antes: leer y escribir producto por producto).
+    await execute(
+      `update base_productos_drogueria
+          set vecesinventariado = vecesinventariado + 1
+        where trimestre = $1 and idproducto = any($2::bigint[])`,
+      [trimestre, unicos]
+    );
+  } catch (e) {
+    console.warn('incrementarVecesInventariadoDrogueria:', e instanceof Error ? e.message : e);
   }
 }
 
 export async function sumarVecesInventariadoPsicotropicosDrogueria(
-  admin: SupabaseClient,
   trimestreDb: string
 ): Promise<{ cantidadProductos: number; sumaVecesInventariado: number }> {
-  const chunkSize = 1000;
-  let offset = 0;
-  let cantidadProductos = 0;
-  let sumaVecesInventariado = 0;
-
-  while (true) {
-    const { data, error } = await admin
-      .from(TABLA_BASE_PRODUCTOS_DROGUERIA)
-      .select('vecesinventariado')
-      .eq('trimestre', trimestreDb)
-      .ilike('categoriamacro', 'PSICOTROPICOS')
-      .range(offset, offset + chunkSize - 1);
-
-    if (error) {
-      console.error('sumarVecesInventariadoPsicotropicosDrogueria:', error.message);
-      break;
-    }
-
-    const batch = data ?? [];
-    if (batch.length === 0) break;
-
-    for (const row of batch) {
-      const veces = Number((row as { vecesinventariado?: number }).vecesinventariado ?? 0);
-      cantidadProductos += 1;
-      sumaVecesInventariado += Number.isFinite(veces) && veces > 0 ? veces : 0;
-    }
-
-    if (batch.length < chunkSize) break;
-    offset += chunkSize;
+  try {
+    const fila = await queryOne<{ cantidad: number; suma: number }>(
+      `select count(*) as cantidad, coalesce(sum(greatest(vecesinventariado, 0)), 0) as suma
+         from base_productos_drogueria
+        where trimestre = $1 and categoriamacro ilike 'PSICOTROPICOS'`,
+      [trimestreDb]
+    );
+    return {
+      cantidadProductos: Number(fila?.cantidad ?? 0),
+      sumaVecesInventariado: Number(fila?.suma ?? 0),
+    };
+  } catch (e) {
+    console.error('sumarVecesInventariadoPsicotropicosDrogueria:', e instanceof Error ? e.message : e);
+    return { cantidadProductos: 0, sumaVecesInventariado: 0 };
   }
-
-  return { cantidadProductos, sumaVecesInventariado };
 }
 
 export async function obtenerProgresoPorMacroDrogueria(
-  admin: SupabaseClient,
   trimestreDb: string,
   vueltasPsicos: number
 ): Promise<
@@ -380,7 +324,7 @@ export async function obtenerProgresoPorMacroDrogueria(
   for (const macro of macros) {
     if (macro === 'PSICOTROPICOS') {
       const { cantidadProductos, sumaVecesInventariado } =
-        await sumarVecesInventariadoPsicotropicosDrogueria(admin, trimestreDb);
+        await sumarVecesInventariadoPsicotropicosDrogueria(trimestreDb);
       const psico = calcularProgresoPsicotropicos(
         cantidadProductos,
         sumaVecesInventariado,
@@ -390,25 +334,20 @@ export async function obtenerProgresoPorMacroDrogueria(
       continue;
     }
 
-    const { count: total, error: errTotal } = await admin
-      .from(TABLA_BASE_PRODUCTOS_DROGUERIA)
-      .select('*', { count: 'exact', head: true })
-      .eq('trimestre', trimestreDb)
-      .ilike('categoriamacro', macro);
+    let fila: { total: number; inventariados: number } | null;
+    try {
+      fila = await queryOne(
+        `select count(*) as total, count(*) filter (where vecesinventariado > 0) as inventariados
+           from base_productos_drogueria
+          where trimestre = $1 and categoriamacro ilike $2`,
+        [trimestreDb, macro]
+      );
+    } catch {
+      continue;
+    }
 
-    if (errTotal) continue;
-
-    const { count: inventariados, error: errInv } = await admin
-      .from(TABLA_BASE_PRODUCTOS_DROGUERIA)
-      .select('*', { count: 'exact', head: true })
-      .eq('trimestre', trimestreDb)
-      .ilike('categoriamacro', macro)
-      .gt('vecesinventariado', 0);
-
-    if (errInv) continue;
-
-    const t = total ?? 0;
-    const inv = inventariados ?? 0;
+    const t = Number(fila?.total ?? 0);
+    const inv = Number(fila?.inventariados ?? 0);
     porMacro.push({
       macro,
       total: t,

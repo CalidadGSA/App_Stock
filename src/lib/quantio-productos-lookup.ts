@@ -2,7 +2,7 @@ import type { PadronProductoFicha } from '@/lib/padron-productos-lookup';
 import { getQuantioPool, isQuantioDatabaseConfigured } from '@/lib/legacy-db/quantio-mysql';
 import { getNombresLaboratoriosPorCodlab } from '@/lib/legacy-db/onze-catalogos';
 import type { ProductoLegacy } from '@/types';
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query, queryOne } from '@/lib/db/app-db';
 import { normalizarTextoBusqueda } from '@/lib/text-normalize';
 
 export type ProductoQuantioRow = {
@@ -91,7 +91,6 @@ export function productoQuantioAFicha(
 
 /** Resuelve nombres de laboratorio (Supabase `laboratorios`) por CodLab / IDLaboratorio. */
 export async function getNombresLaboratorioPorIds(
-  admin: SupabaseClient,
   ids: Array<number | null | undefined>
 ): Promise<Map<number, string>> {
   const out = new Map<number, string>();
@@ -165,19 +164,26 @@ export function fichaQuantioABusqueda(ficha: PadronProductoFicha) {
 const DISPONIBLE_CACHE_TTL_MS = 60_000;
 let disponibleCache: { expiresAt: number } | null = null;
 
-export async function quantioProductosDisponible(
-  admin?: SupabaseClient
-): Promise<boolean> {
-  if (admin) {
-    if (disponibleCache && disponibleCache.expiresAt > Date.now()) return true;
-    // `count: 'exact'` recorría toda la tabla en cada llamada; alcanza con saber si hay una fila.
-    const { data, error } = await admin.from('productos_quantio').select('idproducto').limit(1);
-    if (!error && (data?.length ?? 0) > 0) {
-      disponibleCache = { expiresAt: Date.now() + DISPONIBLE_CACHE_TTL_MS };
-      return true;
-    }
+export async function quantioProductosDisponible(): Promise<boolean> {
+  if (disponibleCache && disponibleCache.expiresAt > Date.now()) return true;
+  // Alcanza con saber si hay una fila (un count recorría toda la tabla en cada llamada).
+  const hay = await queryOne('select 1 from productos_quantio limit 1').catch(() => null);
+  if (hay) {
+    disponibleCache = { expiresAt: Date.now() + DISPONIBLE_CACHE_TTL_MS };
+    return true;
   }
   return isQuantioDatabaseConfigured();
+}
+
+async function leerProductoQuantio(where: string, valor: unknown): Promise<ProductoQuantioRow | null> {
+  const fila = await queryOne<Record<string, unknown>>(
+    `select * from productos_quantio where ${where} limit 1`,
+    [valor]
+  ).catch((e: unknown) => {
+    console.warn('productos_quantio:', e instanceof Error ? e.message : e);
+    return null;
+  });
+  return fila ? mapSupabaseRow(fila) : null;
 }
 
 async function getProductoQuantioLiveById(id: number): Promise<ProductoQuantioRow | null> {
@@ -238,77 +244,58 @@ async function getProductoQuantioLiveByBarcode(barcode: string): Promise<Product
   return row ? mapMysqlRow(row) : null;
 }
 
-export async function getProductoQuantioById(
-  admin: SupabaseClient,
-  id: number
-): Promise<PadronProductoFicha | null> {
+export async function getProductoQuantioById(id: number): Promise<PadronProductoFicha | null> {
   if (!Number.isFinite(id) || id <= 0) return null;
 
-  const { data } = await admin
-    .from('productos_quantio')
-    .select('*')
-    .eq('idproducto', id)
-    .maybeSingle();
-
-  if (data) {
-    const row = mapSupabaseRow(data as Record<string, unknown>);
-    const labs = await getNombresLaboratorioPorIds(admin, [row.idlaboratorio]);
+  const row = await leerProductoQuantio('idproducto = $1', id);
+  if (row) {
+    const labs = await getNombresLaboratorioPorIds([row.idlaboratorio]);
     return fichaDesdeRow(row, labs);
   }
 
   const live = await getProductoQuantioLiveById(id);
   if (!live) return null;
-  const labs = await getNombresLaboratorioPorIds(admin, [live.idlaboratorio]);
+  const labs = await getNombresLaboratorioPorIds([live.idlaboratorio]);
   return fichaDesdeRow(live, labs);
 }
 
 export async function getProductoQuantioByBarcode(
-  admin: SupabaseClient,
   barcode: string
 ): Promise<PadronProductoFicha | null> {
   const code = barcode.trim();
   if (!code) return null;
 
-  const { data: direct } = await admin
-    .from('productos_quantio')
-    .select('*')
-    .eq('codebar', code)
-    .limit(1)
-    .maybeSingle();
-
+  const direct = await leerProductoQuantio('codebar = $1', code);
   if (direct) {
-    const row = mapSupabaseRow(direct as Record<string, unknown>);
-    const labs = await getNombresLaboratorioPorIds(admin, [row.idlaboratorio]);
+    const row = direct;
+    const labs = await getNombresLaboratorioPorIds([row.idlaboratorio]);
     return fichaDesdeRow(row, labs);
   }
 
   const idPorCodebar = await getProductoIdPorCodebarQuantio(code);
   if (idPorCodebar != null) {
-    const ficha = await getProductoQuantioById(admin, idPorCodebar);
+    const ficha = await getProductoQuantioById(idPorCodebar);
     if (ficha) return ficha;
   }
 
-  const { data: byTroquel } = await admin
-    .from('productos_quantio')
-    .select('*')
-    .eq('troquel', Number(code))
-    .limit(1)
-    .maybeSingle();
+  const troquel = Number(code);
+  const byTroquel = Number.isFinite(troquel)
+    ? await leerProductoQuantio('troquel = $1', troquel)
+    : null;
 
   if (byTroquel) {
-    const row = mapSupabaseRow(byTroquel as Record<string, unknown>);
-    const labs = await getNombresLaboratorioPorIds(admin, [row.idlaboratorio]);
+    const row = byTroquel;
+    const labs = await getNombresLaboratorioPorIds([row.idlaboratorio]);
     return fichaDesdeRow(row, labs);
   }
 
   const live = await getProductoQuantioLiveByBarcode(code);
   if (!live) return null;
-  const labs = await getNombresLaboratorioPorIds(admin, [live.idlaboratorio]);
+  const labs = await getNombresLaboratorioPorIds([live.idlaboratorio]);
   return fichaDesdeRow(live, labs);
 }
 
 export async function buscarProductosQuantio(
-  admin: SupabaseClient,
   q: string,
   limit = 40
 ): Promise<PadronProductoFicha[]> {
@@ -319,54 +306,41 @@ export async function buscarProductosQuantio(
   const pattern = `%${safe}%`;
   const troquelNum = Number(term);
 
-  let orFilter = `prod_pres.ilike.${pattern},producto.ilike.${pattern},presentacion.ilike.${pattern},codebar.ilike.${pattern}`;
-  if (Number.isFinite(troquelNum) && troquelNum > 0) {
-    orFilter += `,troquel.eq.${troquelNum}`;
-  }
-
-  const { data, error } = await admin
-    .from('productos_quantio')
-    .select('*')
-    .or(orFilter)
-    .limit(limit);
-  if (error) {
-    console.error('buscarProductosQuantio:', error.message);
+  const conTroquel = Number.isFinite(troquelNum) && troquelNum > 0;
+  let data: Record<string, unknown>[];
+  try {
+    data = await query<Record<string, unknown>>(
+      `select * from productos_quantio
+        where prod_pres ilike $1 or producto ilike $1 or presentacion ilike $1 or codebar ilike $1
+              ${conTroquel ? 'or troquel = $3' : ''}
+        limit $2`,
+      conTroquel ? [pattern, limit, troquelNum] : [pattern, limit]
+    );
+  } catch (e) {
+    console.error('buscarProductosQuantio:', e instanceof Error ? e.message : e);
     return [];
   }
 
-  const rows = (data ?? []).map((row) => mapSupabaseRow(row as Record<string, unknown>));
-  const labs = await getNombresLaboratorioPorIds(
-    admin,
-    rows.map((r) => r.idlaboratorio)
-  );
+  const rows = data.map((row) => mapSupabaseRow(row));
+  const labs = await getNombresLaboratorioPorIds(rows.map((r) => r.idlaboratorio));
   return rows.map((row) => fichaDesdeRow(row, labs));
 }
 
 export async function getFichasDesdeProductosQuantio(
-  admin: SupabaseClient,
   ids: number[]
 ): Promise<PadronProductoFicha[]> {
   const unicos = Array.from(new Set(ids.filter((n) => Number.isFinite(n) && n > 0)));
   if (unicos.length === 0) return [];
 
   const rows: ProductoQuantioRow[] = [];
-  const chunkSize = 500;
-
-  for (let i = 0; i < unicos.length; i += chunkSize) {
-    const lote = unicos.slice(i, i + chunkSize);
-    const { data, error } = await admin
-      .from('productos_quantio')
-      .select('*')
-      .in('idproducto', lote);
-
-    if (error) {
-      console.warn('getFichasDesdeProductosQuantio:', error.message);
-      continue;
-    }
-
-    for (const row of data ?? []) {
-      rows.push(mapSupabaseRow(row as Record<string, unknown>));
-    }
+  try {
+    const data = await query<Record<string, unknown>>(
+      'select * from productos_quantio where idproducto = any($1::bigint[])',
+      [unicos]
+    );
+    for (const row of data) rows.push(mapSupabaseRow(row));
+  } catch (e) {
+    console.warn('getFichasDesdeProductosQuantio:', e instanceof Error ? e.message : e);
   }
 
   const encontrados = new Set(rows.map((r) => r.idproducto));
@@ -376,10 +350,7 @@ export async function getFichasDesdeProductosQuantio(
     if (live) rows.push(live);
   }
 
-  const labs = await getNombresLaboratorioPorIds(
-    admin,
-    rows.map((r) => r.idlaboratorio)
-  );
+  const labs = await getNombresLaboratorioPorIds(rows.map((r) => r.idlaboratorio));
   return rows.map((row) => fichaDesdeRow(row, labs));
 }
 

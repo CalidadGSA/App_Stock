@@ -13,7 +13,7 @@
  * noviembre hecha a principios de diciembre va a la carpeta de noviembre).
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { insertRows, queryOne } from '@/lib/db/app-db';
 import { graphConfigurado } from '@/lib/microsoft/graph';
 import { subirArchivoSharepoint, type ArchivoSubido } from '@/lib/microsoft/sharepoint';
 import {
@@ -94,7 +94,6 @@ const DIA_LIMITE_MES_ANTERIOR = 10;
  * a hacer). Es solo la sugerencia: el auditor lo puede cambiar.
  */
 export async function periodoSugerido(
-  admin: SupabaseClient,
   tipo: TipoInforme,
   sucursalId: number,
   fechaYmd: string
@@ -102,16 +101,18 @@ export async function periodoSugerido(
   const periodo = fechaYmd.slice(0, 7);
   if (parseInt(fechaYmd.slice(8, 10), 10) > DIA_LIMITE_MES_ANTERIOR) return periodo;
   const anterior = periodoAnterior(periodo);
-  const { data, error } = await admin
-    .from('informes_publicados')
-    .select('id')
-    .eq('tipo', tipo)
-    .eq('sucursal_id', sucursalId)
-    .eq('periodo', anterior)
-    .limit(1);
-  // Sin el registro (migración 047 sin aplicar) no se puede saber: el mes de la fecha.
-  if (error) return periodo;
-  return (data ?? []).length > 0 ? periodo : anterior;
+  try {
+    const fila = await queryOne(
+      `select id from informes_publicados
+        where tipo = $1 and sucursal_id = $2 and periodo = $3
+        limit 1`,
+      [tipo, sucursalId, anterior]
+    );
+    return fila ? periodo : anterior;
+  } catch {
+    // Sin el registro (migración 047 sin aplicar) no se puede saber: el mes de la fecha.
+    return periodo;
+  }
 }
 
 /** `2026-11` → `noviembre 2026`. */
@@ -161,10 +162,7 @@ export function faltantesConfiguracion(): string[] {
  * Sube y envía. Cada paso es independiente: si SharePoint falla igual se manda el correo con el
  * adjunto, y al revés. El resultado queda registrado en `informes_publicados`.
  */
-export async function publicarInforme(
-  admin: SupabaseClient,
-  p: PedidoPublicacion
-): Promise<ResultadoPublicacion> {
+export async function publicarInforme(p: PedidoPublicacion): Promise<ResultadoPublicacion> {
   const resultado: ResultadoPublicacion = { sharepoint: null, correo: null };
   const conGraph = graphConfigurado();
 
@@ -216,23 +214,28 @@ export async function publicarInforme(
     }
   }
 
-  const { error } = await admin.from('informes_publicados').insert({
-    tipo: p.tipo,
-    sucursal_id: p.sucursalId,
-    fecha_informe: p.fechaYmd,
-    periodo: p.periodo,
-    archivo_nombre: p.archivo.nombre,
-    archivo_bytes: p.archivo.contenido.byteLength,
-    sharepoint_url: subido?.webUrl ?? null,
-    sharepoint_ruta: subido?.ruta ?? null,
-    sharepoint_error: resultado.sharepoint?.ok === false ? resultado.sharepoint.error : null,
-    correo_para: resultado.correo?.ok ? resultado.correo.para : para,
-    correo_enviado: resultado.correo?.ok === true,
-    correo_error: resultado.correo?.ok === false ? resultado.correo.error : null,
-    generado_por: p.generadoPor.id,
-  });
-  // La tabla puede no existir todavía (migración 047 sin aplicar): no frena la publicación.
-  if (error) console.warn('publicarInforme (registro):', error.message);
+  try {
+    await insertRows('informes_publicados', [
+      {
+        tipo: p.tipo,
+        sucursal_id: p.sucursalId,
+        fecha_informe: p.fechaYmd,
+        periodo: p.periodo,
+        archivo_nombre: p.archivo.nombre,
+        archivo_bytes: p.archivo.contenido.byteLength,
+        sharepoint_url: subido?.webUrl ?? null,
+        sharepoint_ruta: subido?.ruta ?? null,
+        sharepoint_error: resultado.sharepoint?.ok === false ? resultado.sharepoint.error : null,
+        correo_para: resultado.correo?.ok ? resultado.correo.para : para,
+        correo_enviado: resultado.correo?.ok === true,
+        correo_error: resultado.correo?.ok === false ? resultado.correo.error : null,
+        generado_por: p.generadoPor.id,
+      },
+    ]);
+  } catch (e) {
+    // La tabla puede no existir todavía (migración 047 sin aplicar): no frena la publicación.
+    console.warn('publicarInforme (registro):', e instanceof Error ? e.message : String(e));
+  }
 
   return resultado;
 }

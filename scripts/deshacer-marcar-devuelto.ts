@@ -6,39 +6,34 @@
  * Uso:
  *   npx tsx --env-file=.env.local scripts/deshacer-marcar-devuelto.ts backups/<archivo>.json
  */
-import { createClient } from '@supabase/supabase-js';
 import { readFileSync } from 'fs';
+import { query } from '@/lib/db/app-db';
 
 (async () => {
   const archivo = process.argv[2];
   if (!archivo) throw new Error('Falta el archivo de backup');
   const backup = JSON.parse(readFileSync(archivo, 'utf-8')) as { ids: string[] };
-  const s = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!);
 
   // Las que después se devolvieron de verdad desde la pantalla no se tocan.
-  const conDevolucion = new Set<string>();
-  for (let i = 0; i < backup.ids.length; i += 100) {
-    const { data, error } = await s
-      .from('devoluciones_vencimientos_detalle')
-      .select('detalle_vencimiento_id')
-      .in('detalle_vencimiento_id', backup.ids.slice(i, i + 100));
-    if (error) throw error;
-    for (const r of data ?? []) conDevolucion.add(String(r.detalle_vencimiento_id));
-  }
+  const conDevolucionRows = await query<{ detalle_vencimiento_id: string }>(
+    `select distinct detalle_vencimiento_id
+       from devoluciones_vencimientos_detalle
+      where detalle_vencimiento_id = any($1::uuid[])`,
+    [backup.ids]
+  );
+  const conDevolucion = new Set(conDevolucionRows.map((r) => String(r.detalle_vencimiento_id)));
   const ids = backup.ids.filter((id) => !conDevolucion.has(id));
 
-  let revertidas = 0;
-  for (let i = 0; i < ids.length; i += 100) {
-    const { data, error } = await s
-      .from('controles_vencimientos_detalle')
-      .update({ devuelto: 0 })
-      .in('id', ids.slice(i, i + 100))
-      .eq('devuelto', 1)
-      .select('id');
-    if (error) throw error;
-    revertidas += data?.length ?? 0;
-  }
-  console.log(`Revertidas ${revertidas} de ${backup.ids.length} (${conDevolucion.size} con devolución real, sin tocar).`);
+  const revertidas = await query<{ id: string }>(
+    `update controles_vencimientos_detalle
+        set devuelto = 0
+      where id = any($1::uuid[]) and devuelto = 1
+      returning id`,
+    [ids]
+  );
+  console.log(
+    `Revertidas ${revertidas.length} de ${backup.ids.length} (${conDevolucion.size} con devolución real, sin tocar).`
+  );
   process.exit(0);
 })().catch((e) => {
   console.error(e);

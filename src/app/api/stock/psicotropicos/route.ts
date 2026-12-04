@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { queryOne } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { requirePermission } from '@/lib/auth/rbac';
 import { getSucursalSession } from '@/lib/sucursales/sucursal-session';
@@ -29,14 +29,12 @@ export async function GET() {
   }
 
   try {
-    const admin = await createAdminClient();
-    const [esDrogueria, { data: datosSucursal }] = await Promise.all([
+    const [esDrogueria, datosSucursal] = await Promise.all([
       esSesionDrogueria(),
-      admin
-        .from('sucursales')
-        .select('nombrefantasia, domicilio, telefono')
-        .eq('sucursal', sucursalId)
-        .maybeSingle(),
+      queryOne<{ nombrefantasia: string | null; domicilio: string | null; telefono: string | null }>(
+        'select nombrefantasia, domicilio, telefono from sucursales where sucursal = $1',
+        [sucursalId]
+      ),
     ]);
 
     const productos = await listarPsicotropicosEnStock({ sucursalId, esDrogueria });

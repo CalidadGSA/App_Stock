@@ -6,7 +6,7 @@
  * (`sucursales.vueltas_psicos`), que es lo que la app usa para medir el progreso.
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query } from '@/lib/db/app-db';
 import { contarDiasHabiles } from '@/lib/fechas/feriados-argentina';
 import { normalizarVueltasPsicos, VUELTAS_PSICOS_DEFAULT } from '@/lib/inventario/vueltas-psicos-sucursal';
 import type { CategoriaMacro } from '@/lib/inventario/generar-base/padron';
@@ -27,25 +27,24 @@ export interface EntradaCantidad {
 
 /** Vueltas de psicotrópicos por sucursal, desde la configuración de la app. */
 export async function leerVueltasPsicos(
-  admin: SupabaseClient,
   sucursales: number[]
 ): Promise<Map<number, number>> {
   const vueltas = new Map<number, number>();
   if (sucursales.length === 0) return vueltas;
 
-  const { data, error } = await admin
-    .from('sucursales')
-    .select('sucursal, vueltas_psicos')
-    .in('sucursal', sucursales);
-
-  if (error) {
-    console.warn('leerVueltasPsicos:', error.message);
+  let data: Array<{ sucursal: number; vueltas_psicos: unknown }>;
+  try {
+    data = await query('select sucursal, vueltas_psicos from sucursales where sucursal = any($1::int[])', [
+      sucursales,
+    ]);
+  } catch (e) {
+    console.warn('leerVueltasPsicos:', e instanceof Error ? e.message : e);
     for (const s of sucursales) vueltas.set(s, VUELTAS_PSICOS_DEFAULT);
     return vueltas;
   }
 
   for (const s of sucursales) vueltas.set(s, VUELTAS_PSICOS_DEFAULT);
-  for (const row of (data ?? []) as Array<{ sucursal: number; vueltas_psicos: unknown }>) {
+  for (const row of data) {
     vueltas.set(Number(row.sucursal), normalizarVueltasPsicos(row.vueltas_psicos));
   }
 

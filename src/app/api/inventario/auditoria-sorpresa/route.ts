@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { embed, execute, insertRows, query, queryOne } from '@/lib/db/app-db';
 import { getNombresLaboratoriosPorCodlab } from '@/lib/legacy-db/onze-catalogos';
 import { getOperadorSession } from '@/lib/auth/session';
 import { requirePermission } from '@/lib/auth/rbac';
@@ -42,36 +42,36 @@ export async function GET() {
     );
   }
 
-  const admin = await createAdminClient();
-  const query = admin
-    .from('controles_inventario')
-    .select(
-      'id, sucursal_id, descripcion, fecha_inicio, controles_inventario_detalle(id), sucursales(nombrefantasia)'
-    )
-    .eq('tipo', TIPO_OBJETIVO)
-    .eq('estado', 'en_progreso')
-    .eq('sucursal_id', sucursalIdNum)
-    .order('fecha_inicio', { ascending: false });
+  let data: Array<{
+    id: string;
+    sucursal_id: number;
+    descripcion: string | null;
+    fecha_inicio: string;
+    total_productos: number;
+    sucursales: { nombrefantasia?: string | null } | null;
+  }>;
+  try {
+    data = await query(
+      `select c.id, c.sucursal_id, c.descripcion, c.fecha_inicio,
+              (select count(*) from controles_inventario_detalle d where d.control_id = c.id)::int as total_productos,
+              ${embed('sucursales', ['nombrefantasia'], 'sucursal', 'c.sucursal_id')}
+         from controles_inventario c
+        where c.tipo = $1 and c.estado = 'en_progreso' and c.sucursal_id = $2
+        order by c.fecha_inicio desc`,
+      [TIPO_OBJETIVO, sucursalIdNum]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
 
-  const { data, error } = await query;
-
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-
-  const list: AuditoriaSorpresaAbierta[] = (data ?? []).map((row) => {
-    const sucursalRaw = row.sucursales as { nombrefantasia?: string } | { nombrefantasia?: string }[] | null;
-    const sucursalNombre = Array.isArray(sucursalRaw)
-      ? String(sucursalRaw[0]?.nombrefantasia ?? row.sucursal_id)
-      : String(sucursalRaw?.nombrefantasia ?? row.sucursal_id);
-    const detalles = row.controles_inventario_detalle as { id?: string }[] | null;
-    return {
-      id: String(row.id),
-      referencia: extraerReferenciaAuditoriaIntegral(row.descripcion as string | null),
-      sucursal_id: Number(row.sucursal_id),
-      sucursal_nombre: sucursalNombre,
-      fecha_inicio: String(row.fecha_inicio),
-      total_productos: Array.isArray(detalles) ? detalles.length : 0,
-    };
-  });
+  const list: AuditoriaSorpresaAbierta[] = data.map((row) => ({
+    id: String(row.id),
+    referencia: extraerReferenciaAuditoriaIntegral(row.descripcion),
+    sucursal_id: Number(row.sucursal_id),
+    sucursal_nombre: String(row.sucursales?.nombrefantasia ?? row.sucursal_id),
+    fecha_inicio: String(row.fecha_inicio),
+    total_productos: Number(row.total_productos ?? 0),
+  }));
 
   return NextResponse.json({
     data: list,
@@ -80,14 +80,6 @@ export async function GET() {
       nombre: sucursalNombreCookie || list[0]?.sucursal_nombre || String(sucursalIdNum),
     },
   });
-}
-
-function chunk<T>(arr: T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < arr.length; i += size) {
-    out.push(arr.slice(i, i + size));
-  }
-  return out;
 }
 
 /** POST /api/inventario/auditoria-sorpresa — crear control con productos desde CSV (admin). */
@@ -147,16 +139,14 @@ export async function POST(request: Request) {
     );
   }
 
-  const admin = await createAdminClient();
-
-  const { data: sucursal, error: sucError } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia, activa')
-    .eq('sucursal', sucursalIdNum)
-    .maybeSingle();
-
-  if (sucError) {
-    return NextResponse.json({ error: sucError.message }, { status: 500 });
+  let sucursal: { sucursal: number; nombrefantasia: string | null; activa: boolean | null } | null;
+  try {
+    sucursal = await queryOne(
+      'select sucursal, nombrefantasia, activa from sucursales where sucursal = $1 limit 1',
+      [sucursalIdNum]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
   if (!sucursal || !sucursal.activa) {
     return NextResponse.json({ error: 'Sucursal no encontrada o inactiva' }, { status: 404 });
@@ -164,23 +154,29 @@ export async function POST(request: Request) {
 
   const descripcion = `${PREFIJO_DESCRIPCION_AUDITORIA_INTEGRAL}${referencia}`;
 
-  const { data: control, error: createError } = await admin
-    .from('controles_inventario')
-    .insert({
-      sucursal_id: sucursalIdNum,
-      usuario_id: operador.idoperador,
-      origen: 'Auditoria',
-      tipo: TIPO_OBJETIVO,
-      descripcion,
-    })
-    .select()
-    .single();
-
-  if (createError || !control) {
+  let control: Record<string, unknown> | undefined;
+  try {
+    [control] = await insertRows(
+      'controles_inventario',
+      [
+        {
+          sucursal_id: sucursalIdNum,
+          usuario_id: operador.idoperador,
+          origen: 'Auditoria',
+          tipo: TIPO_OBJETIVO,
+          descripcion,
+        },
+      ],
+      { returning: '*' }
+    );
+  } catch (e) {
     return NextResponse.json(
-      { error: createError?.message ?? 'Error al crear auditoría integral' },
+      { error: e instanceof Error ? e.message : 'Error al crear auditoría integral' },
       { status: 500 }
     );
+  }
+  if (!control) {
+    return NextResponse.json({ error: 'Error al crear auditoría integral' }, { status: 500 });
   }
 
   const controlId = control.id as string;
@@ -195,7 +191,7 @@ export async function POST(request: Request) {
 
   const medPorCodplex = new Map<string, MedRow>();
 
-  const { fichas } = await getFichasMedicamento(admin, productoIds);
+  const { fichas } = await getFichasMedicamento(productoIds);
   for (const [codplex, f] of fichas) {
     medPorCodplex.set(codplex, {
       codplex: Number(codplex),
@@ -245,8 +241,13 @@ export async function POST(request: Request) {
     })
     .filter((row): row is NonNullable<typeof row> => row != null);
 
+  const borrarControl = () =>
+    execute('delete from controles_inventario where id = $1::uuid', [controlId]).catch((e) =>
+      console.error('[auditoria-sorpresa] no se pudo borrar el control vacío:', e)
+    );
+
   if (filasInsert.length === 0) {
-    await admin.from('controles_inventario').delete().eq('id', controlId);
+    await borrarControl();
     return NextResponse.json(
       {
         error: 'Ningún ID del CSV existe en medicamentos. Verificá los codplex e intentá de nuevo.',
@@ -256,15 +257,12 @@ export async function POST(request: Request) {
     );
   }
 
-  for (const lote of chunk(filasInsert, 500)) {
-    const { error: insertError } = await admin.from('controles_inventario_detalle').insert(lote);
-    if (insertError) {
-      await admin.from('controles_inventario').delete().eq('id', controlId);
-      return NextResponse.json(
-        { error: `Error al cargar productos: ${insertError.message}` },
-        { status: 500 }
-      );
-    }
+  try {
+    await insertRows('controles_inventario_detalle', filasInsert);
+  } catch (e) {
+    await borrarControl();
+    const msg = e instanceof Error ? e.message : String(e);
+    return NextResponse.json({ error: `Error al cargar productos: ${msg}` }, { status: 500 });
   }
 
   return NextResponse.json(

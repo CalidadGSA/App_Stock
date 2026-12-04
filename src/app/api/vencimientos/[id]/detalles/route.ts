@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, insertRows, query, queryOne } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
@@ -45,12 +45,7 @@ export async function POST(
   const { id: controlId } = await params;
   const sucursalId = await getSucursalIdSesion();
 
-  const admin = await createAdminClient();
-  const { data: control } = await admin
-    .from('controles_vencimientos')
-    .select('estado, sucursal_id')
-    .eq('id', controlId)
-    .single();
+  const control = await buscarControl(controlId);
 
   if (!control) return NextResponse.json({ error: 'Control no encontrado' }, { status: 404 });
   if (String(control.sucursal_id) !== sucursalId) return NextResponse.json({ error: 'Sin acceso' }, { status: 403 });
@@ -89,26 +84,31 @@ export async function POST(
     return NextResponse.json({ error: 'fecha_vencimiento inválida' }, { status: 400 });
   }
 
-  const { data, error } = await admin
-    .from('controles_vencimientos_detalle')
-    .insert({
-      control_id: controlId,
-      producto_id_sistema: body.producto_id_sistema,
-      codigo_barras: body.codigo_barras ?? null,
-      descripcion: body.descripcion,
-      presentacion: body.presentacion ?? null,
-      laboratorio: body.laboratorio ?? null,
-      fecha_vencimiento: fechaVencimientoNormalizada,
-      cantidad,
-      // Solo si hay unidades: así la carga en cajas sigue andando sin la migración 038.
-      ...(cantidadUnidades > 0 ? { cantidad_unidades: cantidadUnidades } : {}),
-    })
-    .select()
-    .single();
+  let data: Record<string, unknown> | undefined;
+  try {
+    [data] = await insertRows(
+      'controles_vencimientos_detalle',
+      [
+        {
+          control_id: controlId,
+          producto_id_sistema: body.producto_id_sistema,
+          codigo_barras: body.codigo_barras ?? null,
+          descripcion: body.descripcion,
+          presentacion: body.presentacion ?? null,
+          laboratorio: body.laboratorio ?? null,
+          fecha_vencimiento: fechaVencimientoNormalizada,
+          cantidad,
+          // Sin unidades no se manda la columna: toma el default 0.
+          ...(cantidadUnidades > 0 ? { cantidad_unidades: cantidadUnidades } : {}),
+        },
+      ],
+      { returning: '*' }
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-
-  await admin.from('controles_vencimientos').update({ updated_at: new Date().toISOString() }).eq('id', controlId);
+  await tocarControl(controlId);
 
   return NextResponse.json({ data }, { status: 201 });
 }
@@ -125,29 +125,40 @@ export async function DELETE(
   const detalleId = new URL(request.url).searchParams.get('detalle_id');
   if (!detalleId) return NextResponse.json({ error: 'detalle_id requerido' }, { status: 400 });
 
-  const admin = await createAdminClient();
-  const { data: control } = await admin
-    .from('controles_vencimientos')
-    .select('estado, sucursal_id')
-    .eq('id', controlId)
-    .single();
+  const control = await buscarControl(controlId);
 
   if (!control || String(control.sucursal_id) !== sucursalId) return NextResponse.json({ error: 'Sin acceso' }, { status: 403 });
   if (control.estado !== 'en_progreso') return NextResponse.json({ error: 'Control cerrado' }, { status: 400 });
 
   // Scope al control validado: evita borrar líneas de otro control/sucursal por id.
-  const { data: borrados, error } = await admin
-    .from('controles_vencimientos_detalle')
-    .delete()
-    .eq('id', detalleId)
-    .eq('control_id', controlId)
-    .select('id');
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  if (!borrados || borrados.length === 0) {
+  let borrados: Array<{ id: string }>;
+  try {
+    borrados = await query<{ id: string }>(
+      'delete from controles_vencimientos_detalle where id = $1::uuid and control_id = $2::uuid returning id',
+      [detalleId, controlId]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
+  if (borrados.length === 0) {
     return NextResponse.json({ error: 'Detalle no encontrado' }, { status: 404 });
   }
 
-  await admin.from('controles_vencimientos').update({ updated_at: new Date().toISOString() }).eq('id', controlId);
+  await tocarControl(controlId);
 
   return NextResponse.json({ ok: true });
+}
+
+/** Control o null: un id que no es uuid cuenta como inexistente. */
+async function buscarControl(controlId: string) {
+  return queryOne<{ estado: string; sucursal_id: number }>(
+    'select estado, sucursal_id from controles_vencimientos where id = $1::uuid',
+    [controlId]
+  ).catch(() => null);
+}
+
+async function tocarControl(controlId: string) {
+  await execute('update controles_vencimientos set updated_at = now() where id = $1::uuid', [controlId]).catch(
+    (e: unknown) => console.error('controles_vencimientos updated_at:', e)
+  );
 }

@@ -11,19 +11,15 @@
  * o después de cargar la línea, y marcarlas daría falsos positivos.
  */
 
-import type { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import { fechaDiaDeIso } from '@/lib/vencimientos/ventas-auto-asignacion';
 import {
   agruparVentasPorProducto,
   getVentasDiariasSucursal,
 } from '@/lib/vencimientos/ventas-legacy-router';
 
-type AdminClient = Awaited<ReturnType<typeof createAdminClient>>;
-
 /** No tiene sentido barrer años de facturación para una línea vieja. */
 const VENTANA_MAX_DIAS = 400;
-/** Los uuid viajan en la URL de PostgREST: más de ~300 y la request falla. */
-const IDS_POR_CONSULTA = 100;
 
 export interface VentaPosteriorDetalle {
   /** Unidades facturadas en días posteriores al de la carga. */
@@ -45,7 +41,6 @@ function hoyMenosDias(dias: number): string {
 }
 
 export async function detectarVentasPosteriores(
-  admin: AdminClient,
   sucursalId: number,
   detalleIds: string[]
 ): Promise<VentasPosterioresResultado> {
@@ -58,17 +53,17 @@ export async function detectarVentasPosteriores(
     fecha_registro: string | null;
   };
 
-  const crudas: Fila[] = [];
-  for (let i = 0; i < ids.length; i += IDS_POR_CONSULTA) {
-    const lote = ids.slice(i, i + IDS_POR_CONSULTA);
-    const { data, error } = await admin
-      .from('controles_vencimientos_detalle')
-      .select('id, producto_id_sistema, fecha_registro, controles_vencimientos!inner(sucursal_id)')
-      .in('id', lote)
-      .eq('controles_vencimientos.sucursal_id', sucursalId);
-
-    if (error) return { ok: false, error: error.message };
-    crudas.push(...((data ?? []) as unknown as Fila[]));
+  let crudas: Fila[];
+  try {
+    crudas = await query<Fila>(
+      `select d.id, d.producto_id_sistema, d.fecha_registro
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where d.id = any($1::uuid[]) and c.sucursal_id = $2`,
+      [ids, sucursalId]
+    );
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
 
   const filas = crudas

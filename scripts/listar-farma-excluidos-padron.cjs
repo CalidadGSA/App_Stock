@@ -7,7 +7,7 @@
  */
 require('../src/load-env');
 
-const { createClient } = require('@supabase/supabase-js');
+const { query, queryOne } = require('../src/lib/db/app-db-cjs.cjs');
 
 function fechaHoyArgentinaYmd() {
   return new Intl.DateTimeFormat('en-CA', {
@@ -18,37 +18,18 @@ function fechaHoyArgentinaYmd() {
   }).format(new Date());
 }
 
-async function fetchAllBaseFarma(admin, sucursalId, trimestre) {
-  const pageSize = 1000;
-  let from = 0;
-  const all = [];
-  for (;;) {
-    const { data, error } = await admin
-      .from('base_productos')
-      .select('idproducto, orden, vecesinventariado, categoriamacro')
-      .eq('idsucursal', sucursalId)
-      .eq('trimestre', trimestre)
-      .ilike('categoriamacro', 'FARMA')
-      .order('orden', { ascending: true })
-      .order('idproducto', { ascending: true })
-      .range(from, from + pageSize - 1);
-    if (error) throw error;
-    const rows = data ?? [];
-    all.push(...rows);
-    if (rows.length < pageSize) break;
-    from += pageSize;
-  }
-  return all;
+async function fetchAllBaseFarma(sucursalId, trimestre) {
+  return query(
+    `select idproducto, orden, vecesinventariado, categoriamacro
+       from base_productos
+      where idsucursal = $1 and trimestre = $2 and categoriamacro ilike 'FARMA'
+      order by orden, idproducto`,
+    [sucursalId, trimestre]
+  );
 }
 
 async function main() {
   const sucursalId = parseInt(process.argv[2] || '5', 10);
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) {
-    console.error('Faltan NEXT_PUBLIC_SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY');
-    process.exit(1);
-  }
 
   const {
     filtrarIdsSinConflictoMacroPadron,
@@ -65,20 +46,18 @@ async function main() {
     process.exit(1);
   }
 
-  const admin = createClient(url, key);
   const hoy = fechaHoyArgentinaYmd();
 
-  const { data: trRows, error: trErr } = await admin
-    .from('base_productos')
-    .select('trimestre, fechainicio, fechafin')
-    .eq('idsucursal', sucursalId)
-    .ilike('categoriamacro', 'FARMA')
-    .lte('fechainicio', hoy)
-    .gte('fechafin', hoy)
-    .limit(1);
-  if (trErr) throw trErr;
+  const tr = await queryOne(
+    `select trimestre, fechainicio, fechafin
+       from base_productos
+      where idsucursal = $1 and categoriamacro ilike 'FARMA'
+        and fechainicio <= $2::date and fechafin >= $2::date
+      limit 1`,
+    [sucursalId, hoy]
+  );
 
-  const trimestre = trRows?.[0]?.trimestre;
+  const trimestre = tr?.trimestre;
   if (!trimestre) {
     console.error(`No hay trimestre FARMA vigente para sucursal ${sucursalId} (hoy ${hoy})`);
     process.exit(1);
@@ -86,7 +65,7 @@ async function main() {
 
   console.error(`Sucursal ${sucursalId} | trimestre ${trimestre} | hoy ${hoy}`);
 
-  const base = await fetchAllBaseFarma(admin, sucursalId, trimestre);
+  const base = await fetchAllBaseFarma(sucursalId, trimestre);
   const ids = base.map((r) => Number(r.idproducto)).filter((n) => Number.isFinite(n));
   console.error(`Total FARMA en base: ${ids.length}`);
 

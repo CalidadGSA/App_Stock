@@ -3,7 +3,7 @@ import {
   canManageSuperadminRole,
   requireRolesManageRbac,
 } from '@/lib/auth/rbac';
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, insertRows, query, queryOne } from '@/lib/db/app-db';
 import type { RolOperador } from '@/lib/auth/roles';
 
 type RouteCtx = { params: Promise<{ id: string }> };
@@ -23,26 +23,30 @@ export async function GET(_request: NextRequest, ctx: RouteCtx) {
   const roleId = await getRoleId(ctx.params);
   if (!roleId) return NextResponse.json({ error: 'ID inválido' }, { status: 400 });
 
-  const admin = await createAdminClient();
-  const { data: role, error } = await admin
-    .from('app_roles')
-    .select('id, codigo, nombre, descripcion, rol_legacy, es_sistema, activo')
-    .eq('id', roleId)
-    .maybeSingle();
+  let role: Record<string, unknown> | null;
+  try {
+    role = await queryOne(
+      `select id, codigo, nombre, descripcion, rol_legacy, es_sistema, activo
+         from app_roles where id = $1 limit 1`,
+      [roleId],
+    );
+  } catch {
+    role = null;
+  }
 
-  if (error || !role) {
+  if (!role) {
     return NextResponse.json({ error: 'Rol no encontrado' }, { status: 404 });
   }
 
-  const { data: perms } = await admin
-    .from('app_role_permissions')
-    .select('permission_codigo')
-    .eq('role_id', roleId);
+  const perms = await query<{ permission_codigo: string }>(
+    'select permission_codigo from app_role_permissions where role_id = $1',
+    [roleId],
+  ).catch(() => [] as { permission_codigo: string }[]);
 
   return NextResponse.json({
     data: {
       ...role,
-      permissions: (perms ?? []).map((p) => p.permission_codigo as string),
+      permissions: perms.map((p) => p.permission_codigo as string),
     },
   });
 }
@@ -67,14 +71,17 @@ export async function PATCH(request: NextRequest, ctx: RouteCtx) {
     return NextResponse.json({ error: 'Cuerpo inválido' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
-  const { data: role, error: roleErr } = await admin
-    .from('app_roles')
-    .select('id, codigo, es_sistema')
-    .eq('id', roleId)
-    .maybeSingle();
+  let role: { id: number; codigo: string; es_sistema: boolean } | null;
+  try {
+    role = await queryOne<{ id: number; codigo: string; es_sistema: boolean }>(
+      'select id, codigo, es_sistema from app_roles where id = $1 limit 1',
+      [roleId],
+    );
+  } catch {
+    role = null;
+  }
 
-  if (roleErr || !role) {
+  if (!role) {
     return NextResponse.json({ error: 'Rol no encontrado' }, { status: 404 });
   }
 
@@ -95,8 +102,26 @@ export async function PATCH(request: NextRequest, ctx: RouteCtx) {
   }
 
   if (Object.keys(patch).length > 1) {
-    const { error: updErr } = await admin.from('app_roles').update(patch).eq('id', roleId);
-    if (updErr) {
+    try {
+      await execute(
+        `update app_roles set
+           actualizado = $2,
+           nombre = case when $3::boolean then $4::text else nombre end,
+           descripcion = case when $5::boolean then $6::text else descripcion end,
+           activo = case when $7::boolean then $8::boolean else activo end
+         where id = $1`,
+        [
+          roleId,
+          patch.actualizado,
+          'nombre' in patch,
+          patch.nombre ?? null,
+          'descripcion' in patch,
+          patch.descripcion ?? null,
+          'activo' in patch,
+          patch.activo ?? null,
+        ],
+      );
+    } catch {
       return NextResponse.json({ error: 'Error al actualizar el rol' }, { status: 500 });
     }
   }
@@ -108,13 +133,15 @@ export async function PATCH(request: NextRequest, ctx: RouteCtx) {
       return NextResponse.json({ error: 'Sin permisos para editar permisos de superadmin' }, { status: 403 });
     }
 
-    await admin.from('app_role_permissions').delete().eq('role_id', roleId);
+    await execute('delete from app_role_permissions where role_id = $1', [roleId]).catch(() => 0);
 
     if (permissions.length > 0) {
-      const { error: insErr } = await admin.from('app_role_permissions').insert(
-        permissions.map((permission_codigo) => ({ role_id: roleId, permission_codigo })),
-      );
-      if (insErr) {
+      try {
+        await insertRows(
+          'app_role_permissions',
+          permissions.map((permission_codigo) => ({ role_id: roleId, permission_codigo })),
+        );
+      } catch {
         return NextResponse.json({ error: 'Error al guardar permisos' }, { status: 500 });
       }
     }
@@ -122,10 +149,9 @@ export async function PATCH(request: NextRequest, ctx: RouteCtx) {
     if (role.es_sistema) {
       const rolLegacy = role.codigo as RolOperador;
       if (['superadmin', 'admin', 'operador_sucursal'].includes(rolLegacy)) {
-        await admin
-          .from('operadores')
-          .update({ rol: rolLegacy })
-          .eq('app_role_id', roleId);
+        await execute('update operadores set rol = $1 where app_role_id = $2', [rolLegacy, roleId]).catch(
+          () => 0,
+        );
       }
     }
   }
@@ -141,12 +167,10 @@ export async function DELETE(_request: NextRequest, ctx: RouteCtx) {
   const roleId = await getRoleId(ctx.params);
   if (!roleId) return NextResponse.json({ error: 'ID inválido' }, { status: 400 });
 
-  const admin = await createAdminClient();
-  const { data: role } = await admin
-    .from('app_roles')
-    .select('id, codigo, es_sistema')
-    .eq('id', roleId)
-    .maybeSingle();
+  const role = await queryOne<{ id: number; codigo: string; es_sistema: boolean }>(
+    'select id, codigo, es_sistema from app_roles where id = $1 limit 1',
+    [roleId],
+  ).catch(() => null);
 
   if (!role) {
     return NextResponse.json({ error: 'Rol no encontrado' }, { status: 404 });
@@ -156,21 +180,21 @@ export async function DELETE(_request: NextRequest, ctx: RouteCtx) {
     return NextResponse.json({ error: 'No se pueden eliminar roles de sistema' }, { status: 400 });
   }
 
-  const { count } = await admin
-    .from('operadores')
-    .select('idoperador', { count: 'exact', head: true })
-    .eq('app_role_id', roleId)
-    .eq('activo', 'S');
+  const asignados = await queryOne<{ n: number }>(
+    `select count(*)::int as n from operadores where app_role_id = $1 and activo = 'S'`,
+    [roleId],
+  ).catch(() => null);
 
-  if ((count ?? 0) > 0) {
+  if ((asignados?.n ?? 0) > 0) {
     return NextResponse.json(
       { error: 'Hay operadores asignados a este rol. Reasignálos antes de eliminar.' },
       { status: 409 },
     );
   }
 
-  const { error } = await admin.from('app_roles').delete().eq('id', roleId);
-  if (error) {
+  try {
+    await execute('delete from app_roles where id = $1', [roleId]);
+  } catch {
     return NextResponse.json({ error: 'Error al eliminar el rol' }, { status: 500 });
   }
 

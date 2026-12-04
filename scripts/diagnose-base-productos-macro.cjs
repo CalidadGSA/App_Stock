@@ -1,5 +1,5 @@
 require('../src/load-env.js');
-const { createClient } = require('@supabase/supabase-js');
+const { ident, query, queryOne } = require('../src/lib/db/app-db-cjs.cjs');
 
 function fechaHoyArgentinaYmd() {
   return new Intl.DateTimeFormat('en-CA', {
@@ -10,49 +10,47 @@ function fechaHoyArgentinaYmd() {
   }).format(new Date());
 }
 
-async function main() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) {
-    console.error('Faltan credenciales Supabase');
-    process.exit(1);
-  }
+async function contar(sucId, trimestre, patronMacro) {
+  const sql =
+    'select count(*)::int as n from base_productos where idsucursal = $1 and trimestre = $2' +
+    (patronMacro != null ? ' and categoriamacro ilike $3' : '');
+  const params = patronMacro != null ? [sucId, trimestre, patronMacro] : [sucId, trimestre];
+  const fila = await queryOne(sql, params);
+  return fila?.n ?? 0;
+}
 
-  const admin = createClient(url, key);
+async function main() {
   const hoy = fechaHoyArgentinaYmd();
   console.log('Hoy AR:', hoy);
 
-  const { data: sucursales, error: errSuc } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia')
-    .ilike('nombrefantasia', '%CENTRAL%');
-
-  if (errSuc) {
-    console.error(errSuc);
+  let sucursales;
+  try {
+    sucursales = await query(
+      'select sucursal, nombrefantasia from sucursales where nombrefantasia ilike $1',
+      ['%CENTRAL%']
+    );
+  } catch (e) {
+    console.error(e);
     process.exit(1);
   }
 
   console.log('Sucursales CENTRAL:', sucursales);
 
-  for (const suc of sucursales ?? []) {
+  for (const suc of sucursales) {
     const sucId = suc.sucursal;
-    const { data: trRows } = await admin
-      .from('base_productos')
-      .select('trimestre, fechainicio, fechafin')
-      .eq('idsucursal', sucId)
-      .lte('fechainicio', hoy)
-      .gte('fechafin', hoy)
-      .limit(1);
+    const tr = await queryOne(
+      `select trimestre, fechainicio, fechafin
+         from base_productos
+        where idsucursal = $1 and fechainicio <= $2::date and fechafin >= $2::date
+        limit 1`,
+      [sucId, hoy]
+    );
 
-    const trimestre = trRows?.[0]?.trimestre;
+    const trimestre = tr?.trimestre;
     console.log(`\n=== Sucursal ${sucId} (${suc.nombrefantasia}) trimestre vigente: ${trimestre} ===`);
     if (!trimestre) continue;
 
-    const { count: totalAll } = await admin
-      .from('base_productos')
-      .select('*', { count: 'exact', head: true })
-      .eq('idsucursal', sucId)
-      .eq('trimestre', trimestre);
+    const totalAll = await contar(sucId, trimestre, null);
     console.log('Total filas trimestre:', totalAll);
 
     const macros = [
@@ -67,15 +65,10 @@ async function main() {
     ];
     let sumMacros = 0;
     for (const m of macros) {
-      const { count } = await admin
-        .from('base_productos')
-        .select('*', { count: 'exact', head: true })
-        .eq('idsucursal', sucId)
-        .eq('trimestre', trimestre)
-        .ilike('categoriamacro', m);
-      if ((count ?? 0) > 0) {
+      const count = await contar(sucId, trimestre, m);
+      if (count > 0) {
         console.log(`  ilike '${m}':`, count);
-        if (['FARMA', 'BIENESTAR', 'PSICOTROPICOS'].includes(m)) sumMacros += count ?? 0;
+        if (['FARMA', 'BIENESTAR', 'PSICOTROPICOS'].includes(m)) sumMacros += count;
       }
     }
     console.log('Suma FARMA+BIENESTAR+PSICOTROPICOS (ilike exacto):', sumMacros);
@@ -84,67 +77,46 @@ async function main() {
     const MACROS = ['FARMA', 'BIENESTAR', 'PSICOTROPICOS'];
     let simTotal = 0;
     for (const macro of MACROS) {
-      const { count } = await admin
-        .from('base_productos')
-        .select('*', { count: 'exact', head: true })
-        .eq('idsucursal', sucId)
-        .eq('trimestre', trimestre)
-        .ilike('categoriamacro', macro);
-      simTotal += count ?? 0;
+      simTotal += await contar(sucId, trimestre, macro);
     }
     console.log('Total simulado progreso (suma 3 macros):', simTotal);
 
     // Probar qué columna resuelve resolverCampoMacro (como en trimestre-base)
     const MACRO_FIELDS = ['categoriamacro', 'categoriaMacro', 'categoria_macro'];
     for (const mf of MACRO_FIELDS) {
-      const { error } = await admin
-        .from('base_productos')
-        .select(mf)
-        .eq('idsucursal', sucId)
-        .eq('trimestre', trimestre)
-        .limit(1);
+      let error = null;
+      try {
+        await query(
+          `select ${ident(mf)} from base_productos where idsucursal = $1 and trimestre = $2 limit 1`,
+          [sucId, trimestre]
+        );
+      } catch (e) {
+        error = e;
+      }
       console.log(`  probe select ${mf}:`, error ? `ERROR ${error.message}` : 'ok');
     }
 
-    const { count: padronLike } = await admin
-      .from('base_productos')
-      .select('*', { count: 'exact', head: true })
-      .eq('idsucursal', sucId)
-      .eq('trimestre', trimestre)
-      .ilike('categoriamacro', '%padron%');
+    const padronLike = await contar(sucId, trimestre, '%padron%');
     console.log("ilike '%padron%':", padronLike);
 
-    const distinct = new Map();
-    let offset = 0;
-    const page = 1000;
-    while (true) {
-      const { data: batch, error } = await admin
-        .from('base_productos')
-        .select('categoriamacro')
-        .eq('idsucursal', sucId)
-        .eq('trimestre', trimestre)
-        .range(offset, offset + page - 1);
-      if (error) {
-        console.error('Error paginando:', error.message);
-        break;
-      }
-      if (!batch?.length) break;
-      for (const r of batch) {
-        const k = String(r.categoriamacro ?? '(null)');
-        distinct.set(k, (distinct.get(k) ?? 0) + 1);
-      }
-      if (batch.length < page) break;
-      offset += page;
-    }
+    const distinct = await query(
+      `select coalesce(categoriamacro, '(null)') as k, count(*)::int as n
+         from base_productos
+        where idsucursal = $1 and trimestre = $2
+        group by 1`,
+      [sucId, trimestre]
+    );
 
     console.log('Distinct categoriamacro (conteo real):');
-    [...distinct.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .forEach(([k, n]) => console.log(`  ${JSON.stringify(k)}: ${n}`));
+    distinct
+      .sort((a, b) => b.n - a.n)
+      .forEach(({ k, n }) => console.log(`  ${JSON.stringify(k)}: ${n}`));
   }
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });

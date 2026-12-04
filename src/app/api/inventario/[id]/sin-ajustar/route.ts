@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { queryOne } from '@/lib/db/app-db';
 import { canSeeAllInventarioTipos, getOperadorRbacContext } from '@/lib/auth/rbac';
 import { validarAccesoControlPorSucursal } from '@/lib/inventario/acceso-control-sucursal';
 import { inferirTipoControlInventario } from '@/lib/inventario/tipo-control';
@@ -23,13 +23,26 @@ export async function GET(
   const productoId = String(request.nextUrl.searchParams.get('producto_id') ?? '').trim();
   if (!productoId) return NextResponse.json({ data: null });
 
-  const admin = await createAdminClient();
-  const { data: control, error } = await admin
-    .from('controles_inventario')
-    .select('id, sucursal_id, origen, tipo, categoria_macro, descripcion')
-    .eq('id', id)
-    .maybeSingle();
-  if (error || !control) return NextResponse.json({ error: 'No encontrado' }, { status: 404 });
+  let control: {
+    id: string;
+    sucursal_id: number;
+    origen: string | null;
+    tipo: string | null;
+    categoria_macro: string | null;
+    descripcion: string | null;
+  } | null = null;
+  try {
+    control = await queryOne(
+      `select id, sucursal_id, origen, tipo, categoria_macro, descripcion
+         from controles_inventario
+        where id = $1::uuid
+        limit 1`,
+      [id]
+    );
+  } catch {
+    control = null;
+  }
+  if (!control) return NextResponse.json({ error: 'No encontrado' }, { status: 404 });
 
   if (
     !validarAccesoControlPorSucursal({
@@ -44,7 +57,6 @@ export async function GET(
 
   try {
     const mapa = await cargarSinAjustarPorProducto(
-      admin,
       Number(control.sucursal_id),
       [productoId],
       String(control.id)

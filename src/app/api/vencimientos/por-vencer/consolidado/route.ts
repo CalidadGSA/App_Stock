@@ -1,4 +1,3 @@
-import { createAdminClient } from '@/lib/supabase/server';
 import { requirePermission } from '@/lib/auth/rbac';
 import { NextRequest, NextResponse } from 'next/server';
 import { getPorVencerListPayload, parseSortKeyPorVencerList, parseVistaPorVencerList } from '@/lib/vencimientos-por-vencer-list';
@@ -26,9 +25,7 @@ export async function GET(request: NextRequest) {
   const mesVencRaw = parseInt(searchParams.get('mes_venc') ?? '', 10);
   const anioVencRaw = parseInt(searchParams.get('anio_venc') ?? '', 10);
 
-  const admin = await createAdminClient();
   const result = await getPorVencerListPayload({
-    admin,
     consolidado: true,
     sucursalCookie: null,
     sucursalFiltroNum,

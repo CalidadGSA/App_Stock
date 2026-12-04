@@ -224,11 +224,9 @@ async function enrichFraccionableDesdeMedicamentos(
   if (ids.length === 0) return fichas;
 
   try {
-    const { createAdminClient } = await import('@/lib/supabase/server');
-    const admin = await createAdminClient();
     const fraccionablePorId = new Map<number, number>();
 
-    const { fichas: fichasMedicamento } = await getFichasMedicamento(admin, ids);
+    const { fichas: fichasMedicamento } = await getFichasMedicamento(ids);
     for (const [codplex, f] of fichasMedicamento) {
       const id = Number(codplex);
       const fr = parseFraccionableValor(f.fraccionable);
@@ -777,7 +775,6 @@ function mapMedicamentoAFicha(row: Record<string, unknown>): PadronProductoFicha
  * Distinto del costo y de `productos_quantio.ultimoprecio` (costo de compra en la droguería).
  */
 export async function getPreciosVentaPorProductos(
-  _admin: Awaited<ReturnType<typeof import('@/lib/supabase/server').createAdminClient>>,
   ids: Array<number | string | null | undefined>
 ): Promise<Map<string, number>> {
   const map = new Map<string, number>();
@@ -795,15 +792,12 @@ export async function getPreciosVentaPorProductos(
   return map;
 }
 
-async function getFichasDesdeMedicamentos(
-  admin: Awaited<ReturnType<typeof import('@/lib/supabase/server').createAdminClient>>,
-  ids: number[]
-): Promise<PadronProductoFicha[]> {
+async function getFichasDesdeMedicamentos(ids: number[]): Promise<PadronProductoFicha[]> {
   const unicos = Array.from(new Set(ids.filter((n) => Number.isFinite(n) && n > 0)));
   if (unicos.length === 0) return [];
 
   const fichas: PadronProductoFicha[] = [];
-  const { fichas: fichasOnze, codebarsSecundarios } = await getFichasMedicamento(admin, unicos);
+  const { fichas: fichasOnze, codebarsSecundarios } = await getFichasMedicamento(unicos);
   for (const [codplex, f] of fichasOnze) {
     // `codebar2/3/4` es lo que espera el mapper; en Onze los secundarios son una tabla aparte.
     const secundarios = (codebarsSecundarios.get(codplex) ?? []).filter(
@@ -833,7 +827,6 @@ async function getFichasDesdeMedicamentos(
  * - Sin padrón: completa faltantes desde la tabla catálogo `medicamentos`.
  */
 export async function getFichasInventarioDiario(
-  admin: Awaited<ReturnType<typeof import('@/lib/supabase/server').createAdminClient>>,
   ids: number[],
   opts: { sinPadron: boolean; drogueria?: boolean; trimestre?: string | null }
 ): Promise<PadronProductoFicha[]> {
@@ -846,7 +839,7 @@ export async function getFichasInventarioDiario(
     const { getFichasDesdeBaseProductosDrogueria } = await import(
       '@/lib/inventario/base-productos-drogueria'
     );
-    return getFichasDesdeBaseProductosDrogueria(admin, ordenados, opts.trimestre ?? null);
+    return getFichasDesdeBaseProductosDrogueria(ordenados, opts.trimestre ?? null);
   }
 
   if (padronProductosDisponible()) {
@@ -860,7 +853,7 @@ export async function getFichasInventarioDiario(
   if (opts.sinPadron) {
     const faltantes = ordenados.filter((id) => !porId.has(id));
     if (faltantes.length > 0) {
-      for (const f of await getFichasDesdeMedicamentos(admin, faltantes)) {
+      for (const f of await getFichasDesdeMedicamentos(faltantes)) {
         const id = Number(f.producto_id_sistema);
         if (Number.isFinite(id) && !porId.has(id)) porId.set(id, f);
       }

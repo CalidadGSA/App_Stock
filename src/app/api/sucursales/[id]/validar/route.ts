@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { queryOne } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { isAdminLikeRole } from '@/lib/auth/roles';
 import { esSucursalDrogueria } from '@/lib/sucursales/drogueria';
@@ -31,14 +31,16 @@ export async function POST(
   const sucursalIdNum = parseInt(sucursalId, 10);
   if (Number.isNaN(sucursalIdNum)) return NextResponse.json({ error: 'Sucursal no encontrada' }, { status: 404 });
 
-  const admin = await createAdminClient();
-  const { data: sucursal, error: sucError } = await admin
-    .from('sucursales')
-    .select('*')
-    .eq('sucursal', sucursalIdNum)
-    .single();
+  const sucursal = await queryOne<{
+    sucursal: number;
+    nombrefantasia: string;
+    activa: boolean;
+    contraseña: string | null;
+  }>('select sucursal, nombrefantasia, activa, "contraseña" from sucursales where sucursal = $1', [
+    sucursalIdNum,
+  ]).catch(() => null);
 
-  if (sucError || !sucursal) {
+  if (!sucursal) {
     return NextResponse.json({ error: 'Sucursal no encontrada' }, { status: 404 });
   }
 
@@ -53,7 +55,7 @@ export async function POST(
     }
   }
 
-  const sucursalEsDrogueria = await esSucursalDrogueria(admin, sucursalIdNum);
+  const sucursalEsDrogueria = await esSucursalDrogueria(sucursalIdNum);
   const operadorEsQuantio = operador.idoperador >= 10_000_000;
   if (!omitirContraseña && sucursalEsDrogueria !== operadorEsQuantio) {
     return NextResponse.json(

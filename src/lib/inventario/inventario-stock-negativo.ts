@@ -13,7 +13,7 @@
  *   abierto, ni los que ya se contaron en uno y esperan el ajuste (ver `productosYaRevisados`).
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query } from '@/lib/db/app-db';
 import { getPadronPool } from '@/lib/padron-final-db';
 import { getOnzePool } from '@/lib/legacy-db/mysql-stock';
 import { getQuantioPool } from '@/lib/legacy-db/quantio-mysql';
@@ -95,49 +95,28 @@ const DIAS_INVENTARIOS_PREVIOS = 10;
  *    deja de estar en negativo y salen solos de la lista.
  */
 async function productosYaRevisados(
-  admin: SupabaseClient,
   sucursalId: number
 ): Promise<{ abiertos: Set<string>; pendientesAjuste: Set<string> }> {
   const abiertos = new Set<string>();
   const pendientesAjuste = new Set<string>();
-  // Primero los controles (pocos) y después sus líneas: filtrar el detalle por el join es lento.
   const desde = new Date(Date.now() - DIAS_INVENTARIOS_PREVIOS * 86_400_000).toISOString();
-  const { data: controles, error: e1 } = await admin
-    .from('controles_inventario')
-    .select('id, estado')
-    .eq('sucursal_id', sucursalId)
-    .eq('tipo', 'stock_negativo')
-    .gte('fecha_inicio', desde);
-  if (e1) throw new Error(e1.message);
-  const estadoPorControl = new Map(
-    ((controles ?? []) as Array<{ id: string; estado: string }>).map((c) => [String(c.id), c.estado])
+  const filas = await query<{
+    estado: string;
+    producto_id_sistema: string;
+    con_diferencias: number | null;
+    ajustado: number | null;
+  }>(
+    `select c.estado, d.producto_id_sistema, d.con_diferencias, d.ajustado
+       from controles_inventario c
+       join controles_inventario_detalle d on d.control_id = c.id
+      where c.sucursal_id = $1 and c.tipo = 'stock_negativo' and c.fecha_inicio >= $2::timestamptz`,
+    [sucursalId, desde]
   );
-  const ids = [...estadoPorControl.keys()];
-  // PostgREST corta en 1000 filas aunque se pida más: se pagina dentro de cada lote.
-  const lotes: Array<{ ids: string[]; offset: number }> = [];
-  for (let i = 0; i < ids.length; i += 100) lotes.push({ ids: ids.slice(i, i + 100), offset: 0 });
-  while (lotes.length > 0) {
-    const lote = lotes[0]!;
-    const { data, error } = await admin
-      .from('controles_inventario_detalle')
-      .select('control_id, producto_id_sistema, con_diferencias, ajustado')
-      .in('control_id', lote.ids)
-      .order('id', { ascending: true })
-      .range(lote.offset, lote.offset + 999);
-    if (error) throw new Error(error.message);
-    if ((data ?? []).length < 1000) lotes.shift();
-    else lote.offset += 1000;
-    for (const d of (data ?? []) as Array<{
-      control_id: string;
-      producto_id_sistema: string;
-      con_diferencias: number | null;
-      ajustado: number | boolean | null;
-    }>) {
-      const id = String(Number(d.producto_id_sistema));
-      if (estadoPorControl.get(String(d.control_id)) === 'en_progreso') abiertos.add(id);
-      else if (Number(d.con_diferencias ?? 0) === 1 && !(Number(d.ajustado ?? 0) === 1 || d.ajustado === true)) {
-        pendientesAjuste.add(id);
-      }
+  for (const d of filas) {
+    const id = String(Number(d.producto_id_sistema));
+    if (d.estado === 'en_progreso') abiertos.add(id);
+    else if (Number(d.con_diferencias ?? 0) === 1 && Number(d.ajustado ?? 0) !== 1) {
+      pendientesAjuste.add(id);
     }
   }
   return { abiertos, pendientesAjuste };
@@ -154,13 +133,12 @@ export type StockNegativoPorMacro = {
 
 /** Productos activos con stock negativo de la sucursal, por categoría macro. */
 export async function productosConStockNegativo(
-  admin: SupabaseClient,
   sucursalId: number,
   esDrogueria: boolean
 ): Promise<StockNegativoPorMacro> {
   const [negativos, revisados] = await Promise.all([
     stockNegativo(sucursalId, esDrogueria),
-    productosYaRevisados(admin, sucursalId),
+    productosYaRevisados(sucursalId),
   ]);
   const resultado: StockNegativoPorMacro = {
     productos: { FARMA: [], BIENESTAR: [], PSICOTROPICOS: [] },

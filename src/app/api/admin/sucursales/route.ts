@@ -1,7 +1,7 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { requireAnyPermission } from '@/lib/auth/rbac';
-import { filtroSucursalesExcluidasLogin } from '@/lib/sucursales/login-sucursales';
+import { SUCURSALES_EXCLUIDAS_LOGIN } from '@/lib/sucursales/login-sucursales';
 import { NextResponse } from 'next/server';
 
 /** GET /api/admin/sucursales — sucursales visibles (mismas exclusiones que login). */
@@ -17,21 +17,22 @@ export async function GET() {
   ]);
   if (!guard.ok) return guard.response;
 
-  const admin = await createAdminClient();
-  const { data, error } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia')
-    .eq('activa', true)
-    .not('sucursal', 'in', filtroSucursalesExcluidasLogin())
-    .order('nombrefantasia');
+  let data: Array<{ sucursal: number; nombrefantasia: string }>;
+  try {
+    data = await query(
+      `select sucursal, nombrefantasia from sucursales
+        where activa = true and sucursal <> all($1::int[])
+        order by nombrefantasia`,
+      [SUCURSALES_EXCLUIDAS_LOGIN]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-
-  const list =
-    data?.map((r: { sucursal: number; nombrefantasia: string }) => ({
-      id: String(r.sucursal),
-      nombre: r.nombrefantasia,
-    })) ?? [];
+  const list = data.map((r) => ({
+    id: String(r.sucursal),
+    nombre: r.nombrefantasia,
+  }));
 
   return NextResponse.json({ data: list });
 }

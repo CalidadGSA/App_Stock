@@ -1,4 +1,4 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { queryOne } from '@/lib/db/app-db';
 
 /** Vueltas de psicotrópicos por trimestre cuando la sucursal no tiene valor configurado. */
 export const VUELTAS_PSICOS_DEFAULT = 4;
@@ -28,22 +28,18 @@ export function normalizarVueltasPsicos(valor: unknown): number {
   return Math.floor(n);
 }
 
-export async function leerVueltasPsicosSucursal(
-  admin: SupabaseClient,
-  sucursalId: number
-): Promise<number> {
-  const { data, error } = await admin
-    .from('sucursales')
-    .select('vueltas_psicos')
-    .eq('sucursal', sucursalId)
-    .maybeSingle();
-
-  if (error) {
-    console.warn('leerVueltasPsicosSucursal:', error.message, { sucursalId });
-    return VUELTAS_PSICOS_POR_SUCURSAL[sucursalId] ?? VUELTAS_PSICOS_DEFAULT;
+export async function leerVueltasPsicosSucursal(sucursalId: number): Promise<number> {
+  let raw: number | null | undefined;
+  try {
+    const fila = await queryOne<{ vueltas_psicos: number | null }>(
+      'select vueltas_psicos from sucursales where sucursal = $1',
+      [sucursalId]
+    );
+    raw = fila?.vueltas_psicos;
+  } catch (e) {
+    console.warn('leerVueltasPsicosSucursal:', e instanceof Error ? e.message : e, { sucursalId });
+    raw = null;
   }
-
-  const raw = (data as { vueltas_psicos?: number | null } | null)?.vueltas_psicos;
   if (raw == null) {
     return VUELTAS_PSICOS_POR_SUCURSAL[sucursalId] ?? VUELTAS_PSICOS_DEFAULT;
   }
@@ -57,44 +53,24 @@ export type SumaVecesPsicotropicos = {
 
 /** Suma vecesinventariado de todos los PSICOTROPICOS del trimestre en base_productos. */
 export async function sumarVecesInventariadoPsicotropicos(
-  admin: SupabaseClient,
   sucursalId: number,
-  trimestreDb: string,
-  columnVariant: { id: string; trim: string; veces: string }
+  trimestreDb: string
 ): Promise<SumaVecesPsicotropicos> {
-  const chunkSize = 1000;
-  let offset = 0;
-  let cantidadProductos = 0;
-  let sumaVecesInventariado = 0;
-
-  while (true) {
-    const { data, error } = await admin
-      .from('base_productos')
-      .select(columnVariant.veces)
-      .eq(columnVariant.id, sucursalId)
-      .eq(columnVariant.trim, trimestreDb)
-      .ilike('categoriamacro', 'PSICOTROPICOS')
-      .range(offset, offset + chunkSize - 1);
-
-    if (error) {
-      console.error('sumarVecesInventariadoPsicotropicos:', error.message);
-      break;
-    }
-
-    const batch = data ?? [];
-    if (batch.length === 0) break;
-
-    for (const row of batch) {
-      const veces = Number((row as unknown as Record<string, unknown>)[columnVariant.veces] ?? 0);
-      cantidadProductos += 1;
-      sumaVecesInventariado += Number.isFinite(veces) && veces > 0 ? veces : 0;
-    }
-
-    if (batch.length < chunkSize) break;
-    offset += chunkSize;
+  try {
+    const fila = await queryOne<{ cantidad: number; suma: number }>(
+      `select count(*) as cantidad, coalesce(sum(greatest(vecesinventariado, 0)), 0) as suma
+         from base_productos
+        where idsucursal = $1 and trimestre = $2 and categoriamacro ilike 'PSICOTROPICOS'`,
+      [sucursalId, trimestreDb]
+    );
+    return {
+      cantidadProductos: Number(fila?.cantidad ?? 0),
+      sumaVecesInventariado: Number(fila?.suma ?? 0),
+    };
+  } catch (e) {
+    console.error('sumarVecesInventariadoPsicotropicos:', e instanceof Error ? e.message : e);
+    return { cantidadProductos: 0, sumaVecesInventariado: 0 };
   }
-
-  return { cantidadProductos, sumaVecesInventariado };
 }
 
 export function calcularProgresoPsicotropicos(

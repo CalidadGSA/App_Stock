@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { requireRolesManageRbac } from '@/lib/auth/rbac';
-import { createAdminClient } from '@/lib/supabase/server';
+import { query, upsertRows } from '@/lib/db/app-db';
 import {
   PERMISSIONS_CATALOG,
   PERMISSION_CATEGORIES,
@@ -12,10 +12,9 @@ export async function GET() {
   if (!guard.ok) return guard.response;
 
   try {
-    const admin = await createAdminClient();
-
     // Mantener app_permissions alineado con el catálogo en código (nuevos permisos aparecen en roles).
-    await admin.from('app_permissions').upsert(
+    await upsertRows(
+      'app_permissions',
       PERMISSIONS_CATALOG.map((p) => ({
         codigo: p.codigo,
         nombre: p.nombre,
@@ -23,15 +22,15 @@ export async function GET() {
         categoria: p.categoria,
         orden: p.orden,
       })),
-      { onConflict: 'codigo' }
-    );
+      ['codigo'],
+    ).catch(() => []);
 
-    const { data: dbPerms, error } = await admin
-      .from('app_permissions')
-      .select('codigo, nombre, descripcion, categoria, orden')
-      .order('orden', { ascending: true });
-
-    if (error) {
+    let dbPerms: { codigo: string; nombre: string; descripcion: string | null; categoria: string; orden: number }[];
+    try {
+      dbPerms = await query(
+        'select codigo, nombre, descripcion, categoria, orden from app_permissions order by orden asc',
+      );
+    } catch {
       return NextResponse.json({
         data: groupByCategory(PERMISSIONS_CATALOG),
         source: 'catalog',
@@ -39,7 +38,7 @@ export async function GET() {
     }
 
     const list =
-      dbPerms && dbPerms.length > 0
+      dbPerms.length > 0
         ? dbPerms.map((p) => ({
             codigo: p.codigo as string,
             nombre: p.nombre as string,

@@ -23,7 +23,7 @@
  * `facturas_carga_descartadas` (migración 045) y dejan de contar; se siguen listando aparte.
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query } from '@/lib/db/app-db';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { getOnzePool } from '@/lib/legacy-db/mysql-stock';
 import { getQuantioPool, isQuantioDatabaseConfigured } from '@/lib/legacy-db/quantio-mysql';
@@ -318,36 +318,26 @@ type Descarte = { clave: string; motivo: string; descartada_por: number | null; 
 
 /** Descartes de las claves dadas, con el nombre de quien descartó. */
 async function leerDescartes(
-  admin: SupabaseClient,
   claves: string[]
 ): Promise<Map<string, NonNullable<FacturaCargadaConDiferencia['descartada']>>> {
   const out = new Map<string, NonNullable<FacturaCargadaConDiferencia['descartada']>>();
   if (claves.length === 0) return out;
-  const filas: Descarte[] = [];
-  for (let i = 0; i < claves.length; i += 200) {
-    const { data, error } = await admin
-      .from('facturas_carga_descartadas')
-      .select('clave, motivo, descartada_por, descartada_at')
-      .in('clave', claves.slice(i, i + 200));
-    if (error) {
-      // Sin la migración 045 la lista sigue funcionando, sin descartes.
-      if (/facturas_carga_descartadas/i.test(error.message)) return out;
-      throw new Error(`Descartadas: ${error.message}`);
-    }
-    filas.push(...((data ?? []) as Descarte[]));
-  }
-  const ids = [...new Set(filas.map((f) => f.descartada_por).filter((x): x is number => x != null))];
-  const nombres = new Map<number, string>();
-  if (ids.length > 0) {
-    const { data } = await admin.from('operadores').select('idoperador, nombrecompleto').in('idoperador', ids);
-    for (const o of (data ?? []) as Array<{ idoperador: number; nombrecompleto: string | null }>) {
-      nombres.set(Number(o.idoperador), String(o.nombrecompleto ?? '').trim());
-    }
+  let filas: Array<Descarte & { nombre: string | null }>;
+  try {
+    filas = await query(
+      `select f.clave, f.motivo, f.descartada_por, f.descartada_at, o.nombrecompleto as nombre
+         from facturas_carga_descartadas f
+         left join operadores o on o.idoperador = f.descartada_por
+        where f.clave = any($1::text[])`,
+      [claves]
+    );
+  } catch (e) {
+    throw new Error(`Descartadas: ${e instanceof Error ? e.message : e}`);
   }
   for (const f of filas) {
     out.set(f.clave, {
       motivo: f.motivo,
-      por: f.descartada_por != null ? nombres.get(f.descartada_por) || `Operador ${f.descartada_por}` : null,
+      por: f.descartada_por != null ? String(f.nombre ?? '').trim() || `Operador ${f.descartada_por}` : null,
       at: f.descartada_at,
     });
   }
@@ -359,29 +349,26 @@ async function leerDescartes(
  * Incluye las descartadas (con `descartada`), que no cuentan.
  */
 export async function facturasCargadasConDiferencia(
-  admin: SupabaseClient,
   sucursalId: number
 ): Promise<FacturaCargadaConDiferencia[]> {
   const esDrogueria = sucursalId === SUCURSAL_ID_DROGUERIA;
   if (esDrogueria && !isQuantioDatabaseConfigured()) throw new Error('plexdr (QUANTIO_DB_*) no configurado');
   const lineas = esDrogueria ? await leerLineas('plexdr', null) : await leerLineas('onze', sucursalId);
   const facturas = [...(await agrupar(lineas)).values()].map(({ sucursal: _s, ...f }) => f);
-  const descartes = await leerDescartes(admin, facturas.map((f) => f.clave));
+  const descartes = await leerDescartes(facturas.map((f) => f.clave));
   return facturas
     .map((f) => ({ ...f, descartada: descartes.get(f.clave) ?? null }))
     .sort((a, b) => b.fecha_emision.localeCompare(a.fecha_emision) || a.comprobante.localeCompare(b.comprobante));
 }
 
 /** Todas las sucursales (admin), sin las descartadas. */
-export async function resumenFacturasCargadasConDiferencia(
-  admin: SupabaseClient
-): Promise<ResumenFacturasConDiferencia> {
+export async function resumenFacturasCargadasConDiferencia(): Promise<ResumenFacturasConDiferencia> {
   const [onze, plexdr] = await Promise.all([
     leerLineas('onze', null),
     isQuantioDatabaseConfigured() ? leerLineas('plexdr', null) : Promise.resolve([] as LineaEvaluada[]),
   ]);
   const todas = [...(await agrupar([...onze, ...plexdr])).values()];
-  const descartes = await leerDescartes(admin, todas.map((f) => f.clave));
+  const descartes = await leerDescartes(todas.map((f) => f.clave));
   const facturas = todas.filter((f) => !descartes.has(f.clave));
   const lineas = facturas.flatMap((f) => f.lineas);
   const porSucursal = new Map<number, number>();

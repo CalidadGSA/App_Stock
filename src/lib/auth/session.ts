@@ -3,7 +3,7 @@ import { cache } from 'react';
 import { createHmac, timingSafeEqual } from 'crypto';
 import type { RolOperador } from '@/lib/auth/roles';
 import { cookieSecureFlag, OPERADOR_SESSION_MAX_AGE_SEC } from '@/lib/auth/cookie-config';
-import { createAdminClient } from '@/lib/supabase/server';
+import { queryOne } from '@/lib/db/app-db';
 
 const COOKIE_NAME = 'operador_session';
 const MAX_AGE = OPERADOR_SESSION_MAX_AGE_SEC;
@@ -18,8 +18,12 @@ export interface OperadorSession {
 }
 
 function getSecret(): string {
-  const secret = process.env.AUTH_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!secret) throw new Error('Falta AUTH_SECRET o SUPABASE_SERVICE_ROLE_KEY para firmar la sesión');
+  // Secreto propio de la app. Antes, si faltaba, se usaba la clave de Supabase; en la migración a
+  // DigitalOcean se pasó a uno nuevo a propósito (todas las sesiones previas quedaron inválidas).
+  const secret = process.env.AUTH_SECRET?.trim();
+  if (!secret || secret.length < 32) {
+    throw new Error('Falta AUTH_SECRET (mínimo 32 caracteres) para firmar la sesión');
+  }
   return secret;
 }
 
@@ -137,28 +141,10 @@ export interface OperadorSessionDbRow {
 export const leerOperadorSessionRow = cache(
   async (idoperador: number): Promise<OperadorSessionDbRow | null> => {
     try {
-      const admin = await createAdminClient();
-      let { data, error } = await admin
-        .from('operadores')
-        .select('rol, app_role_id, session_version')
-        .eq('idoperador', idoperador)
-        .maybeSingle();
-
-      // Migración 021 (session_version) aún no aplicada: leer el resto igual.
-      if (error && String(error.message ?? '').includes('session_version')) {
-        ({ data, error } = await admin
-          .from('operadores')
-          .select('rol, app_role_id')
-          .eq('idoperador', idoperador)
-          .maybeSingle());
-      }
-
-      if (error) {
-        // Error de BD: no bloquear sesiones existentes.
-        console.warn('leerOperadorSessionRow:', error.message);
-        return null;
-      }
-      const row = data as Partial<OperadorSessionDbRow> | null;
+      const row = await queryOne<OperadorSessionDbRow>(
+        'select rol::text as rol, app_role_id, session_version from operadores where idoperador = $1',
+        [idoperador]
+      );
       // Operador inexistente: versión 0 (una cookie con versión > 0 queda inválida).
       if (!row) return { rol: null, app_role_id: null, session_version: 0 };
       return {
@@ -167,7 +153,8 @@ export const leerOperadorSessionRow = cache(
         session_version: row.session_version ?? null,
       };
     } catch (err) {
-      console.warn('leerOperadorSessionRow unexpected:', err);
+      // Error de BD: no bloquear sesiones existentes.
+      console.warn('leerOperadorSessionRow:', err instanceof Error ? err.message : err);
       return null;
     }
   }

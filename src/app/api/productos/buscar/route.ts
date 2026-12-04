@@ -9,7 +9,6 @@ import {
   fichaQuantioABusqueda,
   quantioProductosDisponible,
 } from '@/lib/quantio-productos-lookup';
-import { createAdminClient } from '@/lib/supabase/server';
 import { esSesionDrogueria } from '@/lib/sucursales/sesion-drogueria';
 import {
   enriquecerFichaConUbicacionDrogueria,
@@ -24,20 +23,19 @@ export async function GET(request: NextRequest) {
 
   const { searchParams } = new URL(request.url);
   const q = searchParams.get('q') ?? '';
-  const admin = await createAdminClient();
   const esDrogueria = await esSesionDrogueria();
 
   try {
     if (esDrogueria) {
-      if (!(await quantioProductosDisponible(admin))) {
+      if (!(await quantioProductosDisponible())) {
         return NextResponse.json(
           { error: 'Catálogo Quantio (droguería) no configurado' },
           { status: 503 }
         );
       }
-      const fichas = await buscarProductosQuantio(admin, q, 40);
+      const fichas = await buscarProductosQuantio(q, 40);
       const enriquecidas = await Promise.all(
-        fichas.map((f) => enriquecerFichaConUbicacionDrogueria(admin, f))
+        fichas.map((f) => enriquecerFichaConUbicacionDrogueria(f))
       );
       const resultados = enriquecidas.map((f) => ({
         ...fichaQuantioABusqueda(f),

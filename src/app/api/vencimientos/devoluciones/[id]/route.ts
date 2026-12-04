@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/server';
+import { embed, query, queryOne } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 
@@ -18,43 +18,48 @@ export async function GET(
   }
 
   const { id: devolucionId } = await context.params;
-  const admin = await createAdminClient();
 
   // Verificamos que la devolución pertenezca a la sucursal actual
-  const { data: cab, error: cabError } = await admin
-    .from('devoluciones_vencimientos')
-    .select('id, fecha, sucursal_id, usuario_id, sucursales(nombrefantasia), operadores(nombrecompleto)')
-    .eq('id', devolucionId)
-    .maybeSingle();
-
-  if (cabError) {
-    return NextResponse.json({ error: cabError.message }, { status: 500 });
+  let cab: { sucursal_id: number } | null;
+  try {
+    cab = await queryOne<{ sucursal_id: number }>(
+      `select v.id, v.fecha, v.sucursal_id, v.usuario_id,
+              ${embed('sucursales', ['nombrefantasia'], 'sucursal', 'v.sucursal_id')},
+              ${embed('operadores', ['nombrecompleto'], 'idoperador', 'v.usuario_id')}
+         from devoluciones_vencimientos v
+        where v.id = $1::uuid`,
+      [devolucionId]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
   if (!cab) {
     return NextResponse.json({ error: 'Devolución no encontrada' }, { status: 404 });
   }
 
-  if (String((cab as { sucursal_id?: number }).sucursal_id) !== String(sucursalId)) {
+  if (String(cab.sucursal_id) !== String(sucursalId)) {
     return NextResponse.json({ error: 'Sin acceso a esta devolución' }, { status: 403 });
   }
 
-  const { data: detalles, error: detError } = await admin
-    .from('devoluciones_vencimientos_detalle')
-    .select(
-      'id, devolucion_id, detalle_vencimiento_id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, cantidad, cantidad_unidades, categoria_macro, accion_observacion'
-    )
-    .eq('devolucion_id', devolucionId)
-    .order('fecha_vencimiento', { ascending: true });
-
-  if (detError) {
-    return NextResponse.json({ error: detError.message }, { status: 500 });
+  let detalles: Record<string, unknown>[];
+  try {
+    detalles = await query(
+      `select id, devolucion_id, detalle_vencimiento_id, control_id, producto_id_sistema, codigo_barras,
+              descripcion, presentacion, laboratorio, fecha_vencimiento, cantidad, cantidad_unidades,
+              categoria_macro, accion_observacion
+         from devoluciones_vencimientos_detalle
+        where devolucion_id = $1::uuid
+        order by fecha_vencimiento, id`,
+      [devolucionId]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
   return NextResponse.json({
     data: {
       cabecera: cab,
-      detalles: detalles ?? [],
+      detalles,
     },
   });
 }
-

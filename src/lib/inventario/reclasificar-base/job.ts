@@ -5,7 +5,6 @@
  * de la única instancia de PM2; si el proceso se reinicia en el medio, se vuelve a disparar.
  */
 
-import { createAdminClient } from '@/lib/supabase/server';
 import { progresoGeneracion } from '@/lib/inventario/generar-base/job';
 import {
   ejecutarReclasificacion,
@@ -86,8 +85,7 @@ export function iniciarReclasificacion(trimestre: string, operador: string): Ini
 
   void (async () => {
     try {
-      const admin = await createAdminClient();
-      const resumen = await ejecutarReclasificacion(admin, {
+      const resumen = await ejecutarReclasificacion({
         trimestre,
         aplicar: true,
         onPaso: (paso, porcentaje) => actualizar({ paso, porcentaje }),

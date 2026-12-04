@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, insertRows, query, queryOne, withTransaction } from '@/lib/db/app-db';
 import { getOperadorRbacContext, isSuperAdminContext } from '@/lib/auth/rbac';
 import { NextRequest, NextResponse } from 'next/server';
 import { sumarCantidadVendidaPorDetalle } from '@/lib/vencimientos-detalle-ventas';
@@ -16,8 +16,6 @@ import {
   tieneObservacionDevolucion,
 } from '@/lib/vencimientos/observacion-devolucion';
 import {
-  cargarMapaDrogueriaPorCodlab,
-  cargarIdsTrazables,
   esProductoTrazable,
   macroBultoParaProducto,
   metaMedicamentoPorProducto,
@@ -32,6 +30,8 @@ import {
 } from '@/lib/vencimientos-drogueria-lab';
 import {
   cargarIdSubrubroPorProducto,
+  cargarIdsTrazables,
+  cargarMapaDrogueriaPorCodlab,
   cargarMedicamentoMetaPorProducto,
   cargarNombresPsicofarmacos,
 } from '@/lib/vencimientos-drogueria-lab-server';
@@ -143,39 +143,29 @@ export async function GET(request: NextRequest) {
   const sucursalId = await getSucursalIdSesion();
   if (!sucursalId) return NextResponse.json({ error: 'Sucursal no seleccionada' }, { status: 400 });
 
-  const admin = await createAdminClient();
   const sucursalNum = parseInt(sucursalId, 10);
 
   const hoyStr = fechaHoyArgentinaYmd();
   const { desde: desdeStr, hasta: hastaStr } = rangoFechasVencimientoQuery(hoyStr);
 
-  const rows: DetalleVencimientoJoin[] = [];
-  const chunkSize = 1000;
-  let from = 0;
-  while (true) {
-    const { data: batch, error } = await admin
-      .from('controles_vencimientos_detalle')
-      .select(
-        'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, fecha_registro, cantidad, cantidad_unidades, vendido, devuelto, accion_observacion, controles_vencimientos!inner(sucursal_id, categoria_macro)'
-      )
-      .eq('controles_vencimientos.sucursal_id', sucursalNum)
-      .gte('fecha_vencimiento', desdeStr)
-      .lte('fecha_vencimiento', hastaStr)
-      .eq('devuelto', 0)
-      .eq('eliminado', 0)
-      // Con cajas o con unidades sueltas (una línea puede tener solo unidades).
-      .or('cantidad.gt.0,cantidad_unidades.gt.0')
-      .order('fecha_vencimiento', { ascending: true })
-      .range(from, from + chunkSize - 1);
-
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
-    }
-
-    const parsed = (batch ?? []) as DetalleVencimientoJoin[];
-    rows.push(...parsed);
-    if (parsed.length < chunkSize) break;
-    from += chunkSize;
+  let rows: DetalleVencimientoJoin[];
+  try {
+    rows = await query<DetalleVencimientoJoin>(
+      `select d.id, d.control_id, d.producto_id_sistema, d.codigo_barras, d.descripcion, d.presentacion,
+              d.laboratorio, d.fecha_vencimiento, d.fecha_registro, d.cantidad, d.cantidad_unidades,
+              d.vendido, d.devuelto, d.accion_observacion,
+              json_build_object('sucursal_id', c.sucursal_id, 'categoria_macro', c.categoria_macro) as controles_vencimientos
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where c.sucursal_id = $1 and d.fecha_vencimiento >= $2 and d.fecha_vencimiento <= $3
+          and d.devuelto = 0 and d.eliminado = 0
+          -- Con cajas o con unidades sueltas (una línea puede tener solo unidades).
+          and (d.cantidad > 0 or d.cantidad_unidades > 0)
+        order by d.fecha_vencimiento, d.id`,
+      [sucursalNum, desdeStr, hastaStr]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
   const productoIds = Array.from(
     new Set(rows.map((r) => String(r.producto_id_sistema ?? '').trim()).filter(Boolean))
@@ -208,7 +198,7 @@ export async function GET(request: NextRequest) {
 
   let idSubrubroPorProducto = new Map<string, number | null>();
   try {
-    idSubrubroPorProducto = await cargarIdSubrubroPorProducto(admin, productoIds);
+    idSubrubroPorProducto = await cargarIdSubrubroPorProducto(productoIds);
   } catch (e) {
     console.warn('[para-devolver] medicamentos idsubrubro:', (e as Error).message);
   }
@@ -216,7 +206,7 @@ export async function GET(request: NextRequest) {
   let medicamentoMetaPorProducto = new Map<string, MedicamentoDrogueriaMeta>();
   let nombrePsicoPorId = new Map<string, string>();
   try {
-    medicamentoMetaPorProducto = await cargarMedicamentoMetaPorProducto(admin, productoIds);
+    medicamentoMetaPorProducto = await cargarMedicamentoMetaPorProducto(productoIds);
   } catch (e) {
     console.warn('[para-devolver] medicamentos codlab/psico:', (e as Error).message);
   }
@@ -280,7 +270,6 @@ export async function GET(request: NextRequest) {
   }
 
   const ventasMap = await sumarCantidadVendidaPorDetalle(
-    admin,
     prelim.map((p) => p.id)
   );
 
@@ -300,7 +289,7 @@ export async function GET(request: NextRequest) {
   let idsTrazables = new Set<number>();
 
   try {
-    const mapaDrogueria = await cargarMapaDrogueriaPorCodlab(admin);
+    const mapaDrogueria = await cargarMapaDrogueriaPorCodlab();
     bultoOpciones = opcionesFiltroBulto(mapaDrogueria.droguerias);
     drogueriaPorCodlab = mapaDrogueria.porCodlab;
   } catch (e) {
@@ -313,7 +302,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    idsTrazables = await cargarIdsTrazables(admin);
+    idsTrazables = await cargarIdsTrazables();
   } catch (e) {
     console.warn('[vencidos] trazables:', (e as Error).message);
   }
@@ -438,30 +427,29 @@ export async function PATCH(request: NextRequest) {
 
   const rawBody = (await request.json().catch(() => null)) as Record<string, unknown> | null;
 
-  const admin = await createAdminClient();
-
   if (devolverTodos) {
     const ids = Array.isArray(rawBody?.ids) ? (rawBody!.ids as string[]) : [];
     if (ids.length === 0) {
       return NextResponse.json({ error: 'ids requeridos para devolver_todos' }, { status: 400 });
     }
 
-    const { data: detalles, error: detError } = await admin
-      .from('controles_vencimientos_detalle')
-      .select(
-        'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, cantidad, cantidad_unidades, accion_observacion, controles_vencimientos!inner(sucursal_id, categoria_macro)'
-      )
-      .in('id', ids)
-      // Solo líneas todavía devolvibles: evita duplicar una devolución ya registrada
-      // (doble click / dos pestañas) o devolver líneas quitadas.
-      .eq('devuelto', 0)
-      .eq('eliminado', 0);
-
-    if (detError) {
-      return NextResponse.json({ error: detError.message }, { status: 500 });
+    let rows: DetalleVencimientoDevolucion[];
+    try {
+      rows = await query<DetalleVencimientoDevolucion>(
+        `select d.id, d.control_id, d.producto_id_sistema, d.codigo_barras, d.descripcion, d.presentacion,
+                d.laboratorio, d.fecha_vencimiento, d.cantidad, d.cantidad_unidades, d.accion_observacion,
+                json_build_object('sucursal_id', c.sucursal_id, 'categoria_macro', c.categoria_macro) as controles_vencimientos
+           from controles_vencimientos_detalle d
+           join controles_vencimientos c on c.id = d.control_id
+          where d.id = any($1::uuid[])
+            -- Solo líneas todavía devolvibles: evita duplicar una devolución ya registrada
+            -- (doble click / dos pestañas) o devolver líneas quitadas.
+            and d.devuelto = 0 and d.eliminado = 0`,
+        [ids]
+      );
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
     }
-
-    const rows = (detalles ?? []) as DetalleVencimientoDevolucion[];
     if (rows.length === 0) {
       return NextResponse.json(
         { error: 'Los registros no existen o ya fueron devueltos. Actualizá el listado.' },
@@ -477,7 +465,6 @@ export async function PATCH(request: NextRequest) {
     }
 
     const ventasMap = await sumarCantidadVendidaPorDetalle(
-      admin,
       rows.map((r) => String(r.id))
     );
 
@@ -506,24 +493,6 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    const { data: cab, error: cabError } = await admin
-      .from('devoluciones_vencimientos')
-      .insert({
-        sucursal_id: parseInt(sucursalId, 10),
-        usuario_id: operador.idoperador,
-      })
-      .select()
-      .single();
-
-    if (cabError || !cab) {
-      return NextResponse.json(
-        { error: cabError?.message ?? 'Error al registrar la devolución' },
-        { status: 500 }
-      );
-    }
-
-    const devolucionId = cab.id as string;
-
     // Categoría guardada en la devolución: la misma regla que la lista (manda `categoriastock`).
     const padronDevolucion = new Map<string, PadronProductoResumen>();
     try {
@@ -548,7 +517,7 @@ export async function PATCH(request: NextRequest) {
       return macroParaReglaDevolucion(padron, undefined, new Map(), null, r.controles_vencimientos?.categoria_macro ?? null);
     };
 
-    const detalleRows = rows.map((r) => ({
+    const detalleRows = (devolucionId: string) => rows.map((r) => ({
       devolucion_id: devolucionId,
       detalle_vencimiento_id: r.id as string,
       control_id: r.control_id as string,
@@ -567,20 +536,26 @@ export async function PATCH(request: NextRequest) {
       })(),
     }));
 
-    const { error: detInsError } = await admin.from('devoluciones_vencimientos_detalle').insert(detalleRows);
-
-    if (detInsError) {
-      return NextResponse.json({ error: detInsError.message }, { status: 500 });
-    }
-
-    const { error: updError } = await admin
-      .from('controles_vencimientos_detalle')
-      .update({ vendido: 0, devuelto: 1 })
-      .in('id', rows.map((r) => String(r.id)))
-      .eq('devuelto', 0);
-
-    if (updError) {
-      return NextResponse.json({ error: updError.message }, { status: 500 });
+    // Cabecera, detalle y marca de devueltos en una transacción: si algo falla no queda a medias.
+    let devolucionId: string;
+    try {
+      devolucionId = await withTransaction(async (db) => {
+        const cab = await queryOne<{ id: string }>(
+          'insert into devoluciones_vencimientos (sucursal_id, usuario_id) values ($1, $2) returning id',
+          [parseInt(sucursalId, 10), operador.idoperador],
+          db
+        );
+        if (!cab) throw new Error('Error al registrar la devolución');
+        await insertRows('devoluciones_vencimientos_detalle', detalleRows(cab.id), { db });
+        await execute(
+          'update controles_vencimientos_detalle set vendido = 0, devuelto = 1 where id = any($1::uuid[]) and devuelto = 0',
+          [rows.map((r) => String(r.id))],
+          db
+        );
+        return cab.id;
+      });
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
     }
 
     return NextResponse.json({ ok: true, devolucion_id: devolucionId });
@@ -596,31 +571,33 @@ export async function PATCH(request: NextRequest) {
     const texto =
       typeof rawBody.accion_observacion === 'string' ? rawBody.accion_observacion : String(rawBody.accion_observacion ?? '');
 
-    const { data: row, error: rowError } = await admin
-      .from('controles_vencimientos_detalle')
-      .select('id, controles_vencimientos!inner(sucursal_id)')
-      .eq('id', bid)
-      .maybeSingle();
-
-    if (rowError) {
-      return NextResponse.json({ error: rowError.message }, { status: 500 });
+    let row: { sucursal_id: number } | null;
+    try {
+      row = await queryOne<{ sucursal_id: number }>(
+        `select c.sucursal_id
+           from controles_vencimientos_detalle d
+           join controles_vencimientos c on c.id = d.control_id
+          where d.id = $1`,
+        [bid]
+      );
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
     }
     if (!row) return NextResponse.json({ error: 'Registro no encontrado' }, { status: 404 });
 
-    const sucursalRow = (row as { controles_vencimientos?: ControlVencimientoJoin })
-      .controles_vencimientos?.sucursal_id;
+    const sucursalRow = row.sucursal_id;
     if (String(sucursalRow) !== String(sucursalId)) {
       return NextResponse.json({ error: 'Sin acceso' }, { status: 403 });
     }
 
     const trimmed = texto.trim();
-    const { error: upErr } = await admin
-      .from('controles_vencimientos_detalle')
-      .update({ accion_observacion: trimmed || null })
-      .eq('id', bid);
-
-    if (upErr) {
-      return NextResponse.json({ error: upErr.message }, { status: 500 });
+    try {
+      await execute('update controles_vencimientos_detalle set accion_observacion = $1 where id = $2', [
+        trimmed || null,
+        bid,
+      ]);
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
     }
 
     return NextResponse.json({ ok: true, accion_observacion: trimmed || null });

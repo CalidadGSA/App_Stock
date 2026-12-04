@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, insertRows, query, queryOne, withTransaction } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { requirePermission } from '@/lib/auth/rbac';
 import { serializarCsvAjuste, type FormatoCsvAjuste } from '@/lib/csv-ajuste';
@@ -6,11 +6,6 @@ import { rangoUtcAjustesInventario } from '@/lib/inventario/ajustes-query-fecha'
 import { esSucursalDrogueria } from '@/lib/sucursales/drogueria';
 import { formatDateForFilename } from '@/lib/utils';
 import { NextRequest, NextResponse } from 'next/server';
-
-const LOTE_LECTURA = 1000;
-const LOTE_INSERT = 500;
-/** Ids por update: cada uuid ocupa ~40 caracteres en la URL. */
-const LOTE_IDS = 150;
 
 function etiquetaOrigenArchivoAjuste(origen: string | null): string {
   if (origen === 'Sucursal') return 'SUCURSAL';
@@ -50,16 +45,13 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'sucursal_id inválido' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
-
   // Obtener nombre de sucursal
-  const { data: sucursal, error: sucError } = await admin
-    .from('sucursales')
-    .select('nombrefantasia')
-    .eq('sucursal', sucursalId)
-    .maybeSingle();
+  const sucursal = await queryOne<{ nombrefantasia: string }>(
+    'select nombrefantasia from sucursales where sucursal = $1 limit 1',
+    [sucursalId]
+  ).catch(() => null);
 
-  if (sucError || !sucursal) {
+  if (!sucursal) {
     return NextResponse.json({ error: 'Sucursal no encontrada' }, { status: 404 });
   }
 
@@ -76,41 +68,32 @@ export async function GET(request: NextRequest) {
     con_diferencias?: number | null;
     ajustado?: number | null;
     estado?: string | null;
-    // join
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    controles_inventario?: { origen?: string } | any;
+    origen_control: string | null;
   };
 
-  // PostgREST corta en 1000 filas aunque se pida más: se pagina para no exportar un archivo incompleto.
-  const detalles: Row[] = [];
-  for (let offset = 0; ; offset += LOTE_LECTURA) {
-    let query = admin
-      .from('controles_inventario_detalle')
-      .select(
-        'id, producto_id_sistema, codigo_barras, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, ajustado, estado, controles_inventario!inner(fecha_inicio, fecha_fin, sucursal_id, origen, estado)'
-      )
-      .eq('controles_inventario.sucursal_id', sucursalId)
-      .eq('controles_inventario.estado', 'cerrado')
-      .not('controles_inventario.fecha_fin', 'is', null)
-      .gte('controles_inventario.fecha_fin', desdeIso)
-      .lte('controles_inventario.fecha_fin', hastaIso)
-      .eq('con_diferencias', 1)
-      .eq('ajustado', 0);
+  const params: unknown[] = [sucursalId, desdeIso, hastaIso];
+  let filtroOrigen = '';
+  if (origen === 'Sucursal' || origen === 'Auditoria') {
+    params.push(origen);
+    filtroOrigen = ' and c.origen = $4';
+  }
 
-    if (origen === 'Sucursal' || origen === 'Auditoria') {
-      query = query.eq('controles_inventario.origen', origen);
-    }
-
-    const { data, error: detError } = await query
-      .order('id', { ascending: true })
-      .range(offset, offset + LOTE_LECTURA - 1);
-
-    if (detError) {
-      return NextResponse.json({ error: detError.message }, { status: 500 });
-    }
-    const lote = (data ?? []) as Row[];
-    detalles.push(...lote);
-    if (lote.length < LOTE_LECTURA) break;
+  let detalles: Row[];
+  try {
+    detalles = await query<Row>(
+      `select d.id, d.producto_id_sistema, d.codigo_barras, d.stock_sist_cajas, d.stock_sist_unidades,
+              d.stock_real_cajas, d.stock_real_unidades, d.con_diferencias, d.ajustado, d.estado,
+              c.origen as origen_control
+         from controles_inventario_detalle d
+         join controles_inventario c on c.id = d.control_id
+        where c.sucursal_id = $1 and c.estado = 'cerrado' and c.fecha_fin is not null
+          and c.fecha_fin >= $2::timestamptz and c.fecha_fin <= $3::timestamptz
+          and d.con_diferencias = 1 and d.ajustado = 0${filtroOrigen}
+        order by d.id`,
+      params
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
   const filasDet: {
@@ -120,7 +103,6 @@ export async function GET(request: NextRequest) {
     diffCajas: number;
     diffUnidades: number;
     origenControl: string;
-    estadoPrevio: string | null;
   }[] = [];
 
   for (const d of detalles) {
@@ -135,10 +117,7 @@ export async function GET(request: NextRequest) {
 
     if (deltaC === 0 && deltaU === 0) continue;
 
-    const origenControl =
-      d.controles_inventario && typeof d.controles_inventario === 'object'
-        ? (d.controles_inventario.origen as string | undefined) ?? 'Sucursal'
-        : 'Sucursal';
+    const origenControl = d.origen_control ?? 'Sucursal';
 
     filasDet.push({
       idDetalle: d.id,
@@ -147,7 +126,6 @@ export async function GET(request: NextRequest) {
       diffCajas: deltaC,
       diffUnidades: deltaU,
       origenControl,
-      estadoPrevio: d.estado ?? null,
     });
   }
 
@@ -157,7 +135,7 @@ export async function GET(request: NextRequest) {
     diferencia_cajas: r.diffCajas,
     diferencia_unidades: r.diffUnidades,
   }));
-  const omitirUnidades = await esSucursalDrogueria(admin, sucursalId);
+  const omitirUnidades = await esSucursalDrogueria(sucursalId);
   const csv = serializarCsvAjuste(filasCsv, formato, { omitirUnidades });
 
   const sucursalNombre = (sucursal as { nombrefantasia: string }).nombrefantasia;
@@ -167,84 +145,61 @@ export async function GET(request: NextRequest) {
 
   // Marcar detalles como ajustados y registrar en tablas de ajustes.
   // Si algo falla, devolvemos error para no dejar un CSV exportado sin reflejo en la base.
+  // Si falla cualquier paso, se deshace todo: un ajuste a medias quedaba en el historial con un
+  // CSV descargable que nunca se entregó, y las líneas seguían pendientes (se exportaban de nuevo).
   if (filasDet.length > 0) {
-    const { data: ajuste, error: ajusteError } = await admin
-      .from('ajustes')
-      .insert({
-        sucursal_id: sucursalId,
-        usuario_id: operador.idoperador,
-        fecha_desde: desde,
-        fecha_hasta: hasta,
-        archivo_nombre: filename,
-      })
-      .select()
-      .single();
+    try {
+      await withTransaction(async (db) => {
+        const [ajuste] = await insertRows<{ id: string }>(
+          'ajustes',
+          [
+            {
+              sucursal_id: sucursalId,
+              usuario_id: operador.idoperador,
+              fecha_desde: desde,
+              fecha_hasta: hasta,
+              archivo_nombre: filename,
+            },
+          ],
+          { returning: 'id', db }
+        );
+        if (!ajuste) throw new Error('Error al registrar el ajuste exportado');
 
-    if (ajusteError || !ajuste) {
+        await insertRows(
+          'ajustes_detalle',
+          filasDet.map((r) => ({
+            ajuste_id: ajuste.id,
+            detalle_id: r.idDetalle,
+            idproducto: r.idProducto,
+            codigo_barras: r.codigo,
+            diferencia_cajas: r.diffCajas,
+            diferencia_unidades: r.diffUnidades,
+          })),
+          { db }
+        );
+
+        for (const [origenLote, estado] of [
+          ['Auditoria', 'ajustado_auditoria'],
+          ['Sucursal', 'ajustado_sucursal'],
+        ] as const) {
+          const ids = filasDet
+            .filter((r) =>
+              origenLote === 'Auditoria' ? r.origenControl === 'Auditoria' : r.origenControl !== 'Auditoria'
+            )
+            .map((r) => r.idDetalle);
+          if (ids.length === 0) continue;
+          await execute(
+            'update controles_inventario_detalle set estado = $1, ajustado = 1 where id = any($2::uuid[])',
+            [estado, ids],
+            db
+          );
+        }
+      });
+    } catch (e) {
       return NextResponse.json(
-        { error: ajusteError?.message ?? 'Error al registrar el ajuste exportado' },
+        { error: e instanceof Error ? e.message : 'Error al registrar el ajuste exportado' },
         { status: 500 }
       );
-    }
-
-    const ajusteId = ajuste.id as string;
-    const detallesRows = filasDet.map((r) => ({
-      ajuste_id: ajusteId,
-      detalle_id: r.idDetalle,
-      idproducto: r.idProducto,
-      codigo_barras: r.codigo,
-      diferencia_cajas: r.diffCajas,
-      diferencia_unidades: r.diffUnidades,
-    }));
-
-    // Líneas ya marcadas como ajustadas, para poder deshacer si algo falla a mitad de camino.
-    const marcadas: typeof filasDet = [];
-
-    // Si falla cualquier paso, se deshace todo: un ajuste a medias quedaba en el historial con un
-    // CSV descargable que nunca se entregó, y las líneas seguían pendientes (se exportaban de nuevo).
-    const fallar = async (mensaje: string) => {
-      for (const estadoPrevio of new Set(marcadas.map((r) => r.estadoPrevio))) {
-        const ids = marcadas.filter((r) => r.estadoPrevio === estadoPrevio).map((r) => r.idDetalle);
-        for (let i = 0; i < ids.length; i += LOTE_IDS) {
-          await admin
-            .from('controles_inventario_detalle')
-            .update({ estado: estadoPrevio, ajustado: 0 })
-            .in('id', ids.slice(i, i + LOTE_IDS));
-        }
-      }
-      await admin.from('ajustes_detalle').delete().eq('ajuste_id', ajusteId);
-      await admin.from('ajustes').delete().eq('id', ajusteId);
-      return NextResponse.json({ error: mensaje }, { status: 500 });
-    };
-
-    for (let i = 0; i < detallesRows.length; i += LOTE_INSERT) {
-      const { error: ajusteDetalleError } = await admin
-        .from('ajustes_detalle')
-        .insert(detallesRows.slice(i, i + LOTE_INSERT));
-      if (ajusteDetalleError) return fallar(ajusteDetalleError.message);
-    }
-
-    // El filtro `.in('id', …)` viaja en la URL: con cientos de ids la URL queda demasiado larga y
-    // el update falla (pasó con 658 líneas), por eso se marca de a lotes.
-    for (const [origenLote, estado] of [
-      ['Auditoria', 'ajustado_auditoria'],
-      ['Sucursal', 'ajustado_sucursal'],
-    ] as const) {
-      const filas = filasDet.filter((r) =>
-        origenLote === 'Auditoria' ? r.origenControl === 'Auditoria' : r.origenControl !== 'Auditoria'
-      );
-      for (let i = 0; i < filas.length; i += LOTE_IDS) {
-        const lote = filas.slice(i, i + LOTE_IDS);
-        const { error: updateError } = await admin
-          .from('controles_inventario_detalle')
-          .update({ estado, ajustado: 1 })
-          .in(
-            'id',
-            lote.map((r) => r.idDetalle)
-          );
-        if (updateError) return fallar(updateError.message);
-        marcadas.push(...lote);
-      }
     }
   }
 

@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { embed, execute, insertRows, query, queryOne } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { canSeeAllInventarioTipos, getOperadorRbacContext } from '@/lib/auth/rbac';
 import {
@@ -12,8 +12,7 @@ import {
   esCategoriaMacro,
   esCategoriaMacroInventarioDiario,
   esCategoriaMacroSinPadron,
-  filtrarQueryBaseProductosPorMacro,
-  orFiltroCategoriamacroSinPadron,
+  sqlFiltroMacro,
   type CategoriaMacroInventarioDiario,
 } from '@/lib/inventario/categoria-macro';
 import { obtenerProgresoTrimestreSucursal, trimestrePadronCompleto } from '@/lib/inventario/trimestre-base';
@@ -30,11 +29,7 @@ import {
   obtenerTrimestreVigenteDrogueria,
   seleccionarIdsInventarioDiarioDrogueria,
 } from '@/lib/inventario/base-productos-drogueria';
-import {
-  debeOcultarInventariosDeAdmin,
-  filtroUsuarioIds,
-  idsOperadoresAdminLike,
-} from '@/lib/auth/operadores-admin-like';
+import { debeOcultarInventariosDeAdmin, idsOperadoresAdminLike } from '@/lib/auth/operadores-admin-like';
 import { listarOperadoresDeControlesInventario } from '@/lib/controles-operadores-opciones';
 import { NextRequest, NextResponse } from 'next/server';
 import { parsePaginationParams } from '@/lib/api/pagination';
@@ -43,7 +38,6 @@ import { fechaHoyArgentinaYmd, parseYmdCalendario, rangoFechasArgentinaIso } fro
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 
 async function seleccionarIdsInventarioDiario(
-  admin: Awaited<ReturnType<typeof createAdminClient>>,
   sucursalNum: number,
   categoriaMacro: CategoriaMacroInventarioDiario,
   trimestreActual: string,
@@ -67,66 +61,34 @@ async function seleccionarIdsInventarioDiario(
     usedFallback: boolean;
     lastError: string | null;
   }> {
-    const attempts: Array<{
-      idField: string;
-      categoriaField: string;
-      cantidadDiariaField: string;
-    }> = [
-      {
-        idField: 'idSucursal',
-        categoriaField: 'categoriaMacro',
-        cantidadDiariaField: 'cantidadDiaria',
-      },
-      {
-        idField: 'idsucursal',
-        categoriaField: 'categoriamacro',
-        cantidadDiariaField: 'cantidaddiaria',
-      },
-      {
-        idField: 'id_sucursal',
-        categoriaField: 'categoria_macro',
-        cantidadDiariaField: 'cantidad_diaria',
-      },
-    ];
-
     let lastError: string | null = null;
-    for (const a of attempts) {
-      const { data, error } = await admin
-        .from('cantidad_inventario')
-        .select(a.cantidadDiariaField)
-        .eq(a.idField, sucursalNum)
-        .ilike(a.categoriaField, categoriaMacro)
-        .eq('trimestre', trimestreActual)
-        .limit(1);
-
-      if (error) {
-        lastError = error.message;
-        continue;
-      }
-
-      const row = (Array.isArray(data) && data.length > 0
-        ? data[0]
-        : null) as Record<string, unknown> | null;
-      if (!row) continue;
-      const valorRaw =
-        row[a.cantidadDiariaField] ??
-        row[a.cantidadDiariaField.toLowerCase()] ??
-        Object.values(row)[0];
-      const valor = Number(valorRaw);
-      if (Number.isFinite(valor) && valor > 0) {
+    try {
+      const row = await queryOne<{ cantidad_diaria: number | null }>(
+        `select "cantidadDiaria" as cantidad_diaria
+           from cantidad_inventario
+          where "idSucursal" = $1 and "categoriaMacro" ilike $2 and trimestre = $3
+          limit 1`,
+        [sucursalNum, categoriaMacro, trimestreActual]
+      );
+      if (row) {
+        const valor = Number(row.cantidad_diaria);
+        if (Number.isFinite(valor) && valor > 0) {
+          return {
+            objetivo: Math.floor(valor),
+            foundRow: true,
+            usedFallback: false,
+            lastError: null,
+          };
+        }
         return {
-          objetivo: Math.floor(valor),
+          objetivo: 0,
           foundRow: true,
           usedFallback: false,
           lastError: null,
         };
       }
-      return {
-        objetivo: 0,
-        foundRow: true,
-        usedFallback: false,
-        lastError: null,
-      };
+    } catch (e) {
+      lastError = e instanceof Error ? e.message : String(e);
     }
 
     const fallback = cupoFallbackSinCantidadInventario();
@@ -164,7 +126,6 @@ async function seleccionarIdsInventarioDiario(
 
   if (opts?.drogueria) {
     const ids = await seleccionarIdsInventarioDiarioDrogueria(
-      admin,
       categoriaMacro,
       trimestreActual,
       objetivo,
@@ -188,24 +149,15 @@ async function seleccionarIdsInventarioDiario(
   const revalidarMacro = baseRequiereFiltroMacroPadron(trimestreActual);
 
   if (categoriaMacro === 'PSICOTROPICOS') {
-    const vueltasMax = await leerVueltasPsicosSucursal(admin, sucursalNum);
+    const vueltasMax = await leerVueltasPsicosSucursal(sucursalNum);
 
-    const { data: baseRows, error: baseError } = await admin
-      .from('base_productos')
-      .select('idproducto, vecesinventariado')
-      .eq('idsucursal', sucursalNum)
-      .ilike('categoriamacro', categoriaMacro)
-      .eq('trimestre', trimestreActual)
-      .lt('vecesinventariado', vueltasMax)
-      .order('vecesinventariado', { ascending: true })
-      .order('orden', { ascending: true })
-      .order('idproducto', { ascending: true });
-
-    if (baseError) {
-      throw baseError;
-    }
-
-    const rows = (baseRows ?? []) as Array<{ idproducto: number; vecesinventariado: number }>;
+    const rows = await query<{ idproducto: number; vecesinventariado: number }>(
+      `select idproducto, vecesinventariado
+         from base_productos
+        where idsucursal = $1 and categoriamacro ilike $2 and trimestre = $3 and vecesinventariado < $4
+        order by vecesinventariado, orden, idproducto`,
+      [sucursalNum, categoriaMacro, trimestreActual, vueltasMax]
+    );
     const niveles = Array.from(new Set(rows.map((row) => row.vecesinventariado)));
 
     for (const nivel of niveles) {
@@ -248,31 +200,24 @@ async function seleccionarIdsInventarioDiario(
   ) {
     let offset = 0;
     const fetchSize = 200;
+    const filtroMacro = sqlFiltroMacro(categoriaMacro, '$3');
 
     while (seleccionados.length < objetivo) {
-      const { data: baseRows, error: baseError } = await filtrarQueryBaseProductosPorMacro(
-        admin
-          .from('base_productos')
-          .select('idproducto')
-          .eq('idsucursal', sucursalNum)
-          .eq('trimestre', trimestreActual)
-          .eq('vecesinventariado', 0)
-          .order('orden', { ascending: true })
-          .order('idproducto', { ascending: true })
-          .range(offset, offset + fetchSize - 1),
-        categoriaMacro
+      const baseRows = await query<{ idproducto: number }>(
+        `select idproducto
+           from base_productos
+          where idsucursal = $1 and trimestre = $2 and vecesinventariado = 0 and ${filtroMacro.sql}
+          order by orden, idproducto
+          limit $4 offset $5`,
+        [sucursalNum, trimestreActual, filtroMacro.valor, fetchSize, offset]
       );
 
-      if (baseError) {
-        throw baseError;
-      }
-
-      if (!baseRows || baseRows.length === 0) {
+      if (baseRows.length === 0) {
         break;
       }
 
       const candidatos = baseRows
-        .map((r: { idproducto: number }) => Number(r.idproducto))
+        .map((r) => Number(r.idproducto))
         .filter((n) => !Number.isNaN(n) && !vistos.has(n) && !idsExcluidos.has(n));
 
       for (const id of candidatos) vistos.add(id);
@@ -316,8 +261,6 @@ export async function GET(request: NextRequest) {
   const sucursalId = await getSucursalIdSesion();
   if (!sucursalId) return NextResponse.json({ error: 'Sucursal no seleccionada' }, { status: 400 });
 
-  const admin = await createAdminClient();
-
   const { searchParams } = new URL(request.url);
   // Valida page/pageSize (NaN o tamaños enormes rompían `.range()` o traían toda la tabla).
   const { page, pageSize } = parsePaginationParams(searchParams);
@@ -329,8 +272,7 @@ export async function GET(request: NextRequest) {
   const operadorId = operadorRaw ? parseInt(operadorRaw, 10) : NaN;
   const esAdmin = canSeeAllInventarioTipos(rbac);
   const ocultarAdminLike = debeOcultarInventariosDeAdmin(rbac);
-  const idsAdminLike = ocultarAdminLike ? await idsOperadoresAdminLike(admin) : [];
-  const excluirAdminLike = ocultarAdminLike ? filtroUsuarioIds(idsAdminLike) : null;
+  const idsAdminLike = ocultarAdminLike ? await idsOperadoresAdminLike() : [];
 
   // --- Filtros nuevos -------------------------------------------------------------------
   // Fecha de inicio (por defecto) o de cierre: el CSV de ajuste arma su rango por cierre.
@@ -345,107 +287,118 @@ export async function GET(request: NextRequest) {
   const diferenciasRaw = searchParams.get('diferencias');
   const diferencias =
     diferenciasRaw === 'con' || diferenciasRaw === 'sin_ajustar' ? diferenciasRaw : null;
-  // Comas, paréntesis, comodines y comillas rompen la sintaxis de filtros de PostgREST.
+  // Los comodines que escriba el usuario no se interpretan en el ilike.
   const limpiarBusqueda = (v: string | null) =>
     String(v ?? '').replace(/[,()*%"\:]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
   const descripcionQ = limpiarBusqueda(searchParams.get('q'));
   const productoQ = limpiarBusqueda(searchParams.get('producto'));
 
-  // Los filtros por detalle (diferencias / producto) usan joins `!inner` con alias: devuelven
-  // cada control una sola vez y el `count` cuenta controles. Los ids embebidos se descartan.
-  const embebidos = [
-    diferencias ? 'dif:controles_inventario_detalle!inner(id)' : null,
-    productoQ ? 'prod:controles_inventario_detalle!inner(id)' : null,
-  ].filter(Boolean);
-
-  let query = admin
-    .from('controles_inventario')
-    .select(
-      ['*', 'sucursales(nombrefantasia)', 'operadores(nombrecompleto)', ...embebidos].join(', '),
-      { count: 'exact' }
-    )
-    .eq('sucursal_id', sucursalId);
+  const params: unknown[] = [parseInt(sucursalId, 10)];
+  const where = ['c.sucursal_id = $1'];
+  const agregar = (sql: (p: string) => string, valor: unknown) => {
+    params.push(valor);
+    where.push(sql(`$${params.length}`));
+  };
 
   if (!esAdmin) {
-    query = query.in('tipo', TIPOS_CONTROL_VISIBLES_OPERADOR_SUCURSAL);
+    agregar((p) => `c.tipo = any(${p}::text[])`, TIPOS_CONTROL_VISIBLES_OPERADOR_SUCURSAL);
   }
-
-  if (excluirAdminLike) {
-    query = query.not('usuario_id', 'in', excluirAdminLike);
+  if (idsAdminLike.length > 0) {
+    agregar((p) => `c.usuario_id <> all(${p}::int[])`, idsAdminLike);
   }
 
   // Límites en días calendario Argentina (las fechas son timestamptz).
   if (desde) {
-    query = query.gte(campoFecha, rangoFechasArgentinaIso(desde, desde).desdeIso);
+    agregar((p) => `c.${campoFecha} >= ${p}::timestamptz`, rangoFechasArgentinaIso(desde, desde).desdeIso);
   }
   if (hasta) {
-    query = query.lte(campoFecha, rangoFechasArgentinaIso(hasta, hasta).hastaIso);
+    agregar((p) => `c.${campoFecha} <= ${p}::timestamptz`, rangoFechasArgentinaIso(hasta, hasta).hastaIso);
   }
   if (estado === 'en_progreso' || estado === 'cerrado') {
-    query = query.eq('estado', estado);
+    agregar((p) => `c.estado = ${p}`, estado);
   }
   if (Number.isFinite(operadorId) && operadorId > 0) {
-    query = query.eq('usuario_id', operadorId);
+    agregar((p) => `c.usuario_id = ${p}`, operadorId);
   }
   // Tipo de control: solo los que ese rol puede ver (un valor ajeno se ignora).
   const tiposPermitidos = tiposControlFiltrables(esAdmin);
   const tipoParam = String(searchParams.get('tipo') ?? '').trim() as TipoControlInventario;
   if (tiposPermitidos.includes(tipoParam)) {
-    query = query.eq('tipo', tipoParam);
+    agregar((p) => `c.tipo = ${p}`, tipoParam);
   }
   if (macro) {
-    query = esCategoriaMacroSinPadron(macro)
-      ? query.or(orFiltroCategoriamacroSinPadron('categoria_macro'))
-      : query.ilike('categoria_macro', macro);
+    const filtroMacro = sqlFiltroMacro(macro, `$${params.length + 1}`, 'c.categoria_macro');
+    params.push(filtroMacro.valor);
+    where.push(filtroMacro.sql);
   }
   if (motivo) {
     // Solo ocasionales creados desde la migración 050 tienen motivo.
-    query = query.eq('motivo', motivo);
+    agregar((p) => `c.motivo = ${p}`, motivo);
   }
   if (origen) {
-    query = query.eq('origen', origen);
+    agregar((p) => `c.origen = ${p}`, origen);
   }
   if (descripcionQ) {
-    query = query.ilike('descripcion', `%${descripcionQ}%`);
+    agregar((p) => `c.descripcion ilike ${p}`, `%${descripcionQ}%`);
   }
   if (diferencias) {
-    query = query.eq('dif.con_diferencias', 1);
-    if (diferencias === 'sin_ajustar') {
-      // Mismo criterio que el CSV de ajuste: control cerrado, línea con diferencia sin ajustar.
-      query = query.eq('dif.ajustado', 0).eq('estado', 'cerrado');
-    }
+    // Mismo criterio que el CSV de ajuste para «sin ajustar»: control cerrado, línea con diferencia sin ajustar.
+    where.push(
+      `exists (select 1 from controles_inventario_detalle dif
+                where dif.control_id = c.id and dif.con_diferencias = 1${
+                  diferencias === 'sin_ajustar' ? ' and dif.ajustado = 0' : ''
+                })`
+    );
+    if (diferencias === 'sin_ajustar') where.push(`c.estado = 'cerrado'`);
   }
   if (productoQ) {
     // Código de barras / ID exacto si es numérico; si no, parte del nombre.
-    query = /^\d+$/.test(productoQ)
-      ? query.or(`codigo_barras.eq.${productoQ},producto_id_sistema.eq.${productoQ}`, {
-          referencedTable: 'prod',
-        })
-      : query.ilike('prod.descripcion', `%${productoQ}%`);
+    agregar(
+      (p) =>
+        `exists (select 1 from controles_inventario_detalle prod
+                  where prod.control_id = c.id and ${
+                    /^\d+$/.test(productoQ)
+                      ? `(prod.codigo_barras = ${p} or prod.producto_id_sistema = ${p})`
+                      : `prod.descripcion ilike ${p}`
+                  })`,
+      /^\d+$/.test(productoQ) ? productoQ : `%${productoQ}%`
+    );
   }
 
   const from = (page - 1) * pageSize;
-  const to = from + pageSize - 1;
+  const whereSql = where.join(' and ');
 
-  const [{ data, error, count }, operadores] = await Promise.all([
-    query.order('created_at', { ascending: false }).range(from, to),
-    listarOperadoresDeControlesInventario(admin, {
-      sucursalId,
-      esAdmin,
-      excluirAdminLike,
-    }),
-  ]);
-
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  const filas = ((data ?? []) as unknown as Array<Record<string, unknown>>).map((row) => {
-    const { dif: _dif, prod: _prod, ...resto } = row;
-    void _dif;
-    void _prod;
-    return resto;
-  });
+  let filas: Array<Record<string, unknown>>;
+  let total: number;
+  let operadores: Awaited<ReturnType<typeof listarOperadoresDeControlesInventario>>;
+  try {
+    const [rows, conteo, ops] = await Promise.all([
+      query(
+        `select c.*,
+                ${embed('sucursales', ['nombrefantasia'], 'sucursal', 'c.sucursal_id')},
+                ${embed('operadores', ['nombrecompleto'], 'idoperador', 'c.usuario_id')}
+           from controles_inventario c
+          where ${whereSql}
+          order by c.created_at desc, c.id
+          limit ${pageSize} offset ${from}`,
+        params
+      ),
+      queryOne<{ n: number }>(`select count(*)::int as n from controles_inventario c where ${whereSql}`, params),
+      listarOperadoresDeControlesInventario({
+        sucursalId,
+        esAdmin,
+        excluirUsuarioIds: idsAdminLike,
+      }),
+    ]);
+    filas = rows;
+    total = Number(conteo?.n ?? rows.length);
+    operadores = ops;
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+  }
   return NextResponse.json({
     data: filas,
-    total: count ?? filas.length,
+    total,
     page,
     pageSize,
     operadores,
@@ -474,7 +427,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'JSON inválido' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
   const tipoObjetivo = 'diario';
   const categoriaMacroRaw = body.categoria_macro;
   if (categoriaMacroRaw && !esCategoriaMacroInventarioDiario(categoriaMacroRaw)) {
@@ -482,24 +434,21 @@ export async function POST(request: NextRequest) {
   }
   const categoriaMacro = categoriaMacroRaw ?? null;
 
-  let abiertosQuery = admin
-    .from('controles_inventario')
-    .select('id')
-    .eq('sucursal_id', parseInt(sucursalId, 10))
-    .eq('estado', 'en_progreso')
-    .eq('tipo', 'diario');
-  // `.eq(col, null)` genera `col=eq.null` y no matchea NULL en PostgREST; hay que usar `.is()`.
-  abiertosQuery = categoriaMacro
-    ? abiertosQuery.eq('categoria_macro', categoriaMacro)
-    : abiertosQuery.is('categoria_macro', null);
-  const { data: controlesAbiertosMismaCategoria, error: abiertosError } = await abiertosQuery;
-
-  if (abiertosError) {
-    return NextResponse.json({ error: abiertosError.message }, { status: 500 });
+  let controlesAbiertosMismaCategoria: Array<{ id: string }>;
+  try {
+    controlesAbiertosMismaCategoria = await query<{ id: string }>(
+      `select id
+         from controles_inventario
+        where sucursal_id = $1 and estado = 'en_progreso' and tipo = 'diario'
+          and categoria_macro is not distinct from $2::text`,
+      [parseInt(sucursalId, 10), categoriaMacro]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
   const warning =
-    categoriaMacro && (controlesAbiertosMismaCategoria?.length ?? 0) > 0
+    categoriaMacro && controlesAbiertosMismaCategoria.length > 0
       ? `Ya hay un ${nombreTipoControlInventario(tipoObjetivo)} abierto para la categoría ${categoriaMacro}. Se abrirá uno nuevo y se omitirán los productos ya asignados en los diarios abiertos de esa categoría.`
       : null;
 
@@ -516,7 +465,7 @@ export async function POST(request: NextRequest) {
 
   const sinProductosMsg = 'No hay productos para inventariar';
   const sucursalNum = parseInt(sucursalId, 10);
-  const esDrogueriaSucursal = await esSucursalDrogueria(admin, sucursalNum);
+  const esDrogueriaSucursal = await esSucursalDrogueria(sucursalNum);
 
   const esDiarioGuiado = !!categoriaMacro && esCategoriaMacroInventarioDiario(categoriaMacro);
 
@@ -530,7 +479,7 @@ export async function POST(request: NextRequest) {
     const hoy = fechaHoyArgentinaYmd();
 
     if (esCategoriaMacroSinPadron(categoriaMacro)) {
-      const progreso = await obtenerProgresoTrimestreSucursal(admin, sucursalNum, hoy);
+      const progreso = await obtenerProgresoTrimestreSucursal(sucursalNum, hoy);
       if (!trimestrePadronCompleto(progreso)) {
         return NextResponse.json(
           {
@@ -541,7 +490,7 @@ export async function POST(request: NextRequest) {
         );
       }
     } else if (esDrogueriaSucursal) {
-      if (!(await quantioProductosDisponible(admin))) {
+      if (!(await quantioProductosDisponible())) {
         return NextResponse.json(
           { error: 'Catálogo Quantio (droguería) no configurado' },
           { status: 503 }
@@ -561,21 +510,21 @@ export async function POST(request: NextRequest) {
     let trimestreActual: string | null = null;
 
     if (esDrogueriaSucursal) {
-      const trDro = await obtenerTrimestreVigenteDrogueria(admin, hoy, macroConsulta);
+      const trDro = await obtenerTrimestreVigenteDrogueria(hoy, macroConsulta);
       trimestreActual = trDro?.trimestre ?? null;
     } else {
-      const { data: trRows, error: trError } = await filtrarQueryBaseProductosPorMacro(
-        admin
-          .from('base_productos')
-          .select('trimestre, fechainicio, fechafin')
-          .eq('idsucursal', sucursalNum)
-          .lte('fechainicio', hoy)
-          .gte('fechafin', hoy)
-          .limit(1),
-        macroConsulta
-      );
-
-      if (trError) {
+      const filtroMacro = sqlFiltroMacro(macroConsulta, '$3');
+      let trRow: { trimestre: string | null } | null;
+      try {
+        trRow = await queryOne<{ trimestre: string | null }>(
+          `select trimestre
+             from base_productos
+            where idsucursal = $1 and fechainicio <= $2::date and fechafin >= $2::date
+              and ${filtroMacro.sql}
+            limit 1`,
+          [sucursalNum, hoy, filtroMacro.valor]
+        );
+      } catch (trError) {
         console.error('Error obteniendo trimestre base_productos:', trError);
         return NextResponse.json(
           {
@@ -585,9 +534,6 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const trRow = trRows && trRows.length > 0
-        ? (trRows[0] as { trimestre: string | null })
-        : null;
       trimestreActual = trRow?.trimestre ? String(trRow.trimestre).trim() : null;
     }
 
@@ -602,28 +548,23 @@ export async function POST(request: NextRequest) {
     trimestrePrecarga = trimestreActual;
 
     let idsExcluidos = new Set<number>();
-    if ((controlesAbiertosMismaCategoria?.length ?? 0) > 0) {
-      const idsControlesAbiertos = controlesAbiertosMismaCategoria!.map(
-        (row: { id: string }) => row.id
-      );
+    if (controlesAbiertosMismaCategoria.length > 0) {
+      const idsControlesAbiertos = controlesAbiertosMismaCategoria.map((row) => row.id);
 
-      const { data: detallesAbiertos, error: detallesAbiertosError } = await admin
-        .from('controles_inventario_detalle')
-        .select('producto_id_sistema')
-        .in('control_id', idsControlesAbiertos);
-
-      if (detallesAbiertosError) {
+      try {
+        const detallesAbiertos = await query<{ producto_id_sistema: string }>(
+          'select producto_id_sistema from controles_inventario_detalle where control_id = any($1::uuid[])',
+          [idsControlesAbiertos]
+        );
+        idsExcluidos = new Set(
+          detallesAbiertos
+            .map((row) => Number(row.producto_id_sistema))
+            .filter((n) => !Number.isNaN(n))
+        );
+      } catch (detallesAbiertosError) {
         console.error(
           'Error obteniendo productos ya asignados en inventarios diarios abiertos:',
           detallesAbiertosError
-        );
-      } else {
-        idsExcluidos = new Set(
-          (detallesAbiertos ?? [])
-            .map((row: { producto_id_sistema: string }) =>
-              Number(row.producto_id_sistema)
-            )
-            .filter((n) => !Number.isNaN(n))
         );
       }
     }
@@ -631,7 +572,6 @@ export async function POST(request: NextRequest) {
 
     try {
       const seleccion = await seleccionarIdsInventarioDiario(
-        admin,
         sucursalNum,
         categoriaMacro!,
         trimestreActual,
@@ -661,24 +601,34 @@ export async function POST(request: NextRequest) {
   }
 
   // 1) Crear el control de inventario
-  const { data: control, error: createError } = await admin
-    .from('controles_inventario')
-    .insert({
-      sucursal_id: parseInt(sucursalId, 10),
-      usuario_id: operador.idoperador,
-      origen: 'Sucursal',
-      tipo: 'diario',
-      categoria_macro: body.categoria_macro ?? null,
-      descripcion: body.descripcion ?? null,
-    })
-    .select()
-    .single();
-
-  if (createError || !control) {
-    return NextResponse.json({ error: createError?.message ?? 'Error al crear control' }, { status: 500 });
+  let control: Record<string, unknown> | undefined;
+  try {
+    [control] = await insertRows(
+      'controles_inventario',
+      [
+        {
+          sucursal_id: parseInt(sucursalId, 10),
+          usuario_id: operador.idoperador,
+          origen: 'Sucursal',
+          tipo: 'diario',
+          categoria_macro: body.categoria_macro ?? null,
+          descripcion: body.descripcion ?? null,
+        },
+      ],
+      { returning: '*' }
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : 'Error al crear control' }, { status: 500 });
+  }
+  if (!control) {
+    return NextResponse.json({ error: 'Error al crear control' }, { status: 500 });
   }
 
   const controlId = control.id as string;
+  const borrarControl = () =>
+    execute('delete from controles_inventario where id = $1::uuid', [controlId]).catch((e) =>
+      console.error('[inventario] no se pudo borrar el control vacío:', e)
+    );
 
   // 2) Si no se eligió categoría macro guiada, devolvemos solo el control (inventario libre)
   if (!esDiarioGuiado) {
@@ -694,7 +644,7 @@ export async function POST(request: NextRequest) {
       ...idsProductos,
     ]);
 
-    let fichasOrdenadas = await getFichasInventarioDiario(admin, idsProductos, {
+    let fichasOrdenadas = await getFichasInventarioDiario(idsProductos, {
       sinPadron: esCategoriaMacroSinPadron(categoriaMacro),
       drogueria: esDrogueriaSucursal,
       trimestre: trimestrePrecarga,
@@ -717,7 +667,6 @@ export async function POST(request: NextRequest) {
         guard += 1;
         const faltan = cupoObjetivoDiario - fichasOrdenadas.length;
         const mas = await seleccionarIdsInventarioDiario(
-          admin,
           sucursalNum,
           categoriaMacro,
           trimestrePrecarga,
@@ -728,7 +677,7 @@ export async function POST(request: NextRequest) {
 
         for (const id of mas.ids) excluidosParaTopUp.add(id);
 
-        const extras = await getFichasInventarioDiario(admin, mas.ids, {
+        const extras = await getFichasInventarioDiario(mas.ids, {
           sinPadron: esCategoriaMacroSinPadron(categoriaMacro),
           drogueria: esDrogueriaSucursal,
           trimestre: trimestrePrecarga,
@@ -759,7 +708,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (fichasOrdenadas.length === 0) {
-      await admin.from('controles_inventario').delete().eq('id', controlId);
+      await borrarControl();
       return NextResponse.json({ error: sinProductosMsg }, { status: 400 });
     }
 
@@ -786,15 +735,17 @@ export async function POST(request: NextRequest) {
       stock_real: 0,
     }));
 
-    const { error: insertDetallesError } = await admin
-      .from('controles_inventario_detalle')
-      .insert(filas);
-
-    if (insertDetallesError) {
+    try {
+      await insertRows('controles_inventario_detalle', filas);
+    } catch (insertDetallesError) {
       console.error('Error insertando detalle inventario diario:', insertDetallesError);
-      await admin.from('controles_inventario').delete().eq('id', controlId);
+      await borrarControl();
       return NextResponse.json(
-        { error: insertDetallesError.message || 'Error al precargar productos del inventario' },
+        {
+          error:
+            (insertDetallesError instanceof Error && insertDetallesError.message) ||
+            'Error al precargar productos del inventario',
+        },
         { status: 500 }
       );
     }

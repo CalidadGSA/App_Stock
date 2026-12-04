@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, queryOne } from '@/lib/db/app-db';
 import { createOperadorSessionCookie } from '@/lib/auth/session';
 import {
   esSucursalDrogueria,
@@ -8,21 +8,19 @@ import {
 import { setSucursalSessionCookie } from '@/lib/sucursales/sucursal-session';
 import { registrarIntentoLogin, verificarRateLimitLogin } from '@/lib/auth/login-rate-limit';
 import {
-  upsertOperadorErpEnSupabase,
+  upsertOperadorErp,
   validarOperadorOnzeLive,
   type OperadorErpValidado,
   type ValidacionErpResult,
 } from '@/lib/auth/erp-operador-login';
 import {
-  upsertOperadorQuantioEnSupabase,
+  upsertOperadorQuantio,
   validarOperadorQuantioLive,
   type OperadorQuantioValidado,
   type ValidacionQuantioResult,
 } from '@/lib/auth/quantio-operador-login';
 import { cookies } from 'next/headers';
 import { NextRequest, NextResponse } from 'next/server';
-
-type AdminClient = Awaited<ReturnType<typeof createAdminClient>>;
 
 type AuthLogParams = {
   username: string;
@@ -61,18 +59,15 @@ function getClientIp(req: NextRequest): string {
   return ip;
 }
 
-async function logAuth(admin: AdminClient, params: AuthLogParams) {
+async function logAuth(params: AuthLogParams) {
   const { username, sucursalNombre, ip, userAgent, success, action, sessionId } = params;
-  const { error } = await admin.from('auth_log').insert({
-    username,
-    sucursal_nombre: sucursalNombre ?? null,
-    ip_address: ip,
-    action,
-    session_id: sessionId ?? null,
-    user_agent: userAgent,
-    success,
-  });
-  if (error) {
+  try {
+    await execute(
+      `insert into auth_log (username, sucursal_nombre, ip_address, action, session_id, user_agent, success)
+       values ($1, $2, $3, $4, $5, $6, $7)`,
+      [username, sucursalNombre ?? null, ip, action, sessionId ?? null, userAgent, success]
+    );
+  } catch (error) {
     console.error('Error registrando en auth_log:', error);
   }
 }
@@ -85,7 +80,6 @@ async function logAuth(admin: AdminClient, params: AuthLogParams) {
  * legacy no deje a nadie afuera.
  */
 async function resolverOperadorLogin(
-  admin: AdminClient,
   operador: string,
   codigo: number,
   esDrogueria: boolean
@@ -99,12 +93,11 @@ async function resolverOperadorLogin(
   if (validacion.ok && esDrogueria) {
     // El flujo Quantio ya mapea el rol desde `Administrador`.
     const op = validacion.operador as OperadorQuantioValidado;
-    const { rol, app_role_id } = await upsertOperadorQuantioEnSupabase(admin, op);
-    const { data: fila } = await admin
-      .from('operadores')
-      .select('session_version')
-      .eq('idoperador', op.idoperador)
-      .maybeSingle();
+    const { rol, app_role_id } = await upsertOperadorQuantio(op);
+    const fila = await queryOne<{ session_version: number | null }>(
+      'select session_version from operadores where idoperador = $1',
+      [op.idoperador]
+    );
     return {
       ok: true,
       row: {
@@ -123,7 +116,7 @@ async function resolverOperadorLogin(
 
   if (validacion.ok) {
     const erp = validacion.operador as OperadorErpValidado;
-    const sesion = await upsertOperadorErpEnSupabase(admin, erp, fuente);
+    const sesion = await upsertOperadorErp(erp, fuente);
     return {
       ok: true,
       row: {
@@ -143,23 +136,24 @@ async function resolverOperadorLogin(
     return { ok: false, reason: 'invalid_credentials' };
   }
 
-  // ERP inalcanzable o sin configurar: respaldo con lo espejado en Supabase.
+  // ERP inalcanzable o sin configurar: respaldo con lo espejado en la base de la app.
   console.warn(
-    `[login] ERP ${fuente} no disponible (${validacion.reason}); se valida contra Supabase`
+    `[login] ERP ${fuente} no disponible (${validacion.reason}); se valida contra la base de la app`
   );
-  const { data: row, error } = await admin
-    .from('operadores')
-    .select('idoperador, operador, nombrecompleto, rol, activo, app_role_id, session_version')
-    .eq('fuente', fuente)
-    .eq('operador', operador)
-    .eq('codigo', codigo)
-    .maybeSingle();
-
-  if (error) {
-    console.error('resolverOperadorLogin (respaldo Supabase):', error.message);
+  let row: OperadorRow | null;
+  try {
+    row = await queryOne<OperadorRow>(
+      `select idoperador, operador, nombrecompleto, rol::text as rol, activo, app_role_id, session_version
+         from operadores
+        where fuente = $1 and operador = $2 and codigo = $3
+        limit 1`,
+      [fuente, operador, codigo]
+    );
+  } catch (e) {
+    console.error('resolverOperadorLogin (respaldo):', e instanceof Error ? e.message : e);
     return { ok: false, reason: 'invalid_credentials' };
   }
-  if (row && row.activo === 'S') return { ok: true, row: row as OperadorRow };
+  if (row && row.activo === 'S') return { ok: true, row };
   return { ok: false, reason: 'invalid_credentials' };
 }
 
@@ -180,14 +174,13 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Operador y código son requeridos' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
   const ip = getClientIp(request);
   const userAgent = request.headers.get('user-agent') ?? null;
 
   // Fuerza bruta: el código es numérico y corto; limitar intentos fallidos por IP y por operador.
   const limite = verificarRateLimitLogin({ ip, operador });
   if (!limite.ok) {
-    await logAuth(admin, {
+    await logAuth({
       username: operador,
       sucursalNombre: null,
       ip,
@@ -209,15 +202,15 @@ export async function POST(request: NextRequest) {
   if (sucursalId) {
     const sucursalIdNum = parseInt(sucursalId, 10);
     if (!Number.isNaN(sucursalIdNum)) {
-      esDrogueria = await esSucursalDrogueria(admin, sucursalIdNum);
+      esDrogueria = await esSucursalDrogueria(sucursalIdNum);
     }
   }
 
-  const resolved = await resolverOperadorLogin(admin, operador, codigo, esDrogueria);
+  const resolved = await resolverOperadorLogin(operador, codigo, esDrogueria);
 
   if (!resolved.ok || resolved.row.activo !== 'S') {
     registrarIntentoLogin({ ip, operador, exito: false });
-    await logAuth(admin, {
+    await logAuth({
       username: operador,
       sucursalNombre: null,
       ip,
@@ -232,17 +225,13 @@ export async function POST(request: NextRequest) {
   const row = resolved.row;
 
   if (!row.app_role_id && row.rol) {
-    const { data: sysRole } = await admin
-      .from('app_roles')
-      .select('id')
-      .eq('codigo', row.rol)
-      .maybeSingle();
-    if (sysRole?.id) {
-      await admin
-        .from('operadores')
-        .update({ app_role_id: sysRole.id })
-        .eq('idoperador', row.idoperador);
-    }
+    // Como antes: si no se puede alinear el rol de app, el login sigue.
+    await execute(
+      `update operadores set app_role_id = r.id
+         from app_roles r
+        where r.codigo = $1 and operadores.idoperador = $2`,
+      [row.rol, row.idoperador]
+    ).catch((e: unknown) => console.warn('login: no se pudo alinear app_role_id', e));
   }
 
   const rolSesion = (String(row.rol ?? 'operador_sucursal').toLowerCase() === 'superadmin'
@@ -269,14 +258,17 @@ export async function POST(request: NextRequest) {
   if (sucursalId && sucursalPassword) {
     const sucursalIdNum = parseInt(sucursalId, 10);
     if (!Number.isNaN(sucursalIdNum)) {
-      const { data: sucursal, error: sucError } = await admin
-        .from('sucursales')
-        .select('*')
-        .eq('sucursal', sucursalIdNum)
-        .single();
+      const sucursal = await queryOne<{
+        sucursal: number;
+        nombrefantasia: string;
+        activa: boolean;
+        contraseña: string | null;
+      }>('select sucursal, nombrefantasia, activa, "contraseña" from sucursales where sucursal = $1', [
+        sucursalIdNum,
+      ]).catch(() => null);
 
-      if (sucError || !sucursal) {
-        await logAuth(admin, {
+      if (!sucursal) {
+        await logAuth({
           username: operador,
           sucursalNombre: null,
           ip,
@@ -288,7 +280,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Sucursal no encontrada' }, { status: 404 });
       }
       if (!sucursal.activa) {
-        await logAuth(admin, {
+        await logAuth({
           username: operador,
           sucursalNombre: sucursal.nombrefantasia,
           ip,
@@ -301,7 +293,7 @@ export async function POST(request: NextRequest) {
       }
       if (sucursal.contraseña !== sucursalPassword) {
         registrarIntentoLogin({ ip, operador, exito: false });
-        await logAuth(admin, {
+        await logAuth({
           username: operador,
           sucursalNombre: sucursal.nombrefantasia,
           ip,
@@ -313,7 +305,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Contraseña de sucursal incorrecta' }, { status: 401 });
       }
 
-      const sucursalEsDrogueria = await esSucursalDrogueria(admin, sucursalIdNum);
+      const sucursalEsDrogueria = await esSucursalDrogueria(sucursalIdNum);
 
       await setSucursalSessionCookie(
         cookieStore,
@@ -326,7 +318,7 @@ export async function POST(request: NextRequest) {
   }
 
   registrarIntentoLogin({ ip, operador, exito: true });
-  await logAuth(admin, {
+  await logAuth({
     username: row.operador,
     sucursalNombre,
     ip,

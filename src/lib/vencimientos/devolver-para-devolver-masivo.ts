@@ -1,4 +1,4 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { insertRows, query, queryOne, withTransaction, type Db } from '@/lib/db/app-db';
 import { getPadronPorProductos } from '@/lib/padron-final-db';
 import {
   metaMedicamentoPorProducto,
@@ -49,50 +49,36 @@ type DetalleRow = {
 };
 
 async function cargarDetallesCandidatos(
-  admin: SupabaseClient,
   sucursalId: number,
   desdeStr: string,
   hastaStr: string
 ): Promise<DetalleRow[]> {
-  const rows: DetalleRow[] = [];
-  const chunkSize = 1000;
-  let from = 0;
-
-  while (true) {
-    const { data: batch, error } = await admin
-      .from('controles_vencimientos_detalle')
-      .select(
-        'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_vencimiento, cantidad, cantidad_unidades, vendido, accion_observacion, controles_vencimientos!inner(sucursal_id, categoria_macro)'
-      )
-      .eq('controles_vencimientos.sucursal_id', sucursalId)
-      .gte('fecha_vencimiento', desdeStr)
-      .lte('fecha_vencimiento', hastaStr)
-      .eq('devuelto', 0)
-      .eq('eliminado', 0)
-      // Con cajas o con unidades sueltas (una línea puede tener solo unidades).
-      .or('cantidad.gt.0,cantidad_unidades.gt.0')
-      .order('fecha_vencimiento', { ascending: true })
-      .range(from, from + chunkSize - 1);
-
-    if (error) throw new Error(error.message);
-
-    const parsed = (batch ?? []) as unknown as DetalleRow[];
-    rows.push(...parsed);
-    if (parsed.length < chunkSize) break;
-    from += chunkSize;
-  }
-
-  return rows;
+  const rows = await query<Omit<DetalleRow, 'controles_vencimientos'> & { sucursal_id: number; categoria_macro: string | null }>(
+    `select d.id, d.control_id, d.producto_id_sistema, d.codigo_barras, d.descripcion, d.presentacion,
+            d.laboratorio, d.fecha_vencimiento, d.cantidad, d.cantidad_unidades, d.vendido,
+            d.accion_observacion, c.sucursal_id, c.categoria_macro
+       from controles_vencimientos_detalle d
+       join controles_vencimientos c on c.id = d.control_id
+      where c.sucursal_id = $1 and d.fecha_vencimiento >= $2 and d.fecha_vencimiento <= $3
+        and d.devuelto = 0 and d.eliminado = 0
+        -- Con cajas o con unidades sueltas (una línea puede tener solo unidades).
+        and (d.cantidad > 0 or d.cantidad_unidades > 0)
+      order by d.fecha_vencimiento, d.id`,
+    [sucursalId, desdeStr, hastaStr]
+  );
+  return rows.map(({ sucursal_id, categoria_macro, ...r }) => ({
+    ...r,
+    controles_vencimientos: { sucursal_id, categoria_macro },
+  }));
 }
 
 /** Misma elegibilidad que GET /api/vencimientos/para-devolver. */
 export async function listarDetallesParaDevolverPorSucursal(
-  admin: SupabaseClient,
   sucursalId: number,
   hoyYmd: string = fechaHoyArgentinaYmd()
 ): Promise<DetalleParaDevolver[]> {
   const { desde: desdeStr, hasta: hastaStr } = rangoFechasVencimientoQuery(hoyYmd);
-  const rows = await cargarDetallesCandidatos(admin, sucursalId, desdeStr, hastaStr);
+  const rows = await cargarDetallesCandidatos(sucursalId, desdeStr, hastaStr);
 
   const productoIds = Array.from(
     new Set(rows.map((r) => String(r.producto_id_sistema ?? '').trim()).filter(Boolean))
@@ -122,7 +108,7 @@ export async function listarDetallesParaDevolverPorSucursal(
 
   let idSubrubroPorProducto = new Map<string, number | null>();
   try {
-    idSubrubroPorProducto = await cargarIdSubrubroPorProducto(admin, productoIds);
+    idSubrubroPorProducto = await cargarIdSubrubroPorProducto(productoIds);
   } catch {
     idSubrubroPorProducto = new Map();
   }
@@ -133,7 +119,7 @@ export async function listarDetallesParaDevolverPorSucursal(
   >();
   let nombrePsicoPorId = new Map<string, string>();
   try {
-    medicamentoMetaPorProducto = await cargarMedicamentoMetaPorProducto(admin, productoIds);
+    medicamentoMetaPorProducto = await cargarMedicamentoMetaPorProducto(productoIds);
   } catch {
     medicamentoMetaPorProducto = new Map();
   }
@@ -190,16 +176,14 @@ export async function listarDetallesParaDevolverPorSucursal(
 
 /** Cantidad de líneas elegibles en «para devolver» (misma lógica que GET /api/vencimientos/para-devolver). */
 export async function contarProductosParaDevolver(
-  admin: SupabaseClient,
   sucursalId: number,
   hoyYmd: string = fechaHoyArgentinaYmd()
 ): Promise<number> {
-  const items = await listarDetallesParaDevolverPorSucursal(admin, sucursalId, hoyYmd);
+  const items = await listarDetallesParaDevolverPorSucursal(sucursalId, hoyYmd);
   return items.length;
 }
 
 export async function registrarDevolucionMasiva(
-  admin: SupabaseClient,
   sucursalId: number,
   usuarioId: number,
   detalles: DetalleParaDevolver[]
@@ -214,49 +198,43 @@ export async function registrarDevolucionMasiva(
     }
   }
 
-  const { data: cab, error: cabError } = await admin
-    .from('devoluciones_vencimientos')
-    .insert({
-      sucursal_id: sucursalId,
-      usuario_id: usuarioId,
-    })
-    .select()
-    .single();
+  // Cabecera, detalle y marca de devueltos juntos: si algo falla no queda una devolución a medias.
+  return withTransaction(async (db: Db) => {
+    const cab = await queryOne<{ id: string }>(
+      'insert into devoluciones_vencimientos (sucursal_id, usuario_id) values ($1, $2) returning id',
+      [sucursalId, usuarioId],
+      db
+    );
+    if (!cab) throw new Error('Error al registrar la devolución');
 
-  if (cabError || !cab) {
-    throw new Error(cabError?.message ?? 'Error al registrar la devolución');
-  }
+    const devolucionId = cab.id;
+    const ids = detalles.map((d) => d.id);
 
-  const devolucionId = cab.id as string;
-  const ids = detalles.map((d) => d.id);
+    const detalleRows = detalles.map((d) => ({
+      devolucion_id: devolucionId,
+      detalle_vencimiento_id: d.id,
+      control_id: d.control_id,
+      producto_id_sistema: d.producto_id_sistema,
+      codigo_barras: d.codigo_barras,
+      descripcion: d.descripcion,
+      presentacion: d.presentacion,
+      laboratorio: d.laboratorio,
+      fecha_vencimiento: d.fecha_vencimiento,
+      cantidad: d.cantidad,
+      cantidad_unidades: d.cantidad_unidades,
+      categoria_macro: d.categoria_macro,
+      accion_observacion: d.accion_observacion,
+    }));
 
-  const detalleRows = detalles.map((d) => ({
-    devolucion_id: devolucionId,
-    detalle_vencimiento_id: d.id,
-    control_id: d.control_id,
-    producto_id_sistema: d.producto_id_sistema,
-    codigo_barras: d.codigo_barras,
-    descripcion: d.descripcion,
-    presentacion: d.presentacion,
-    laboratorio: d.laboratorio,
-    fecha_vencimiento: d.fecha_vencimiento,
-    cantidad: d.cantidad,
-    cantidad_unidades: d.cantidad_unidades,
-    categoria_macro: d.categoria_macro,
-    accion_observacion: d.accion_observacion,
-  }));
+    await insertRows('devoluciones_vencimientos_detalle', detalleRows, { db });
+    await query(
+      'update controles_vencimientos_detalle set vendido = 0, devuelto = 1 where id = any($1::uuid[])',
+      [ids],
+      db
+    );
 
-  const { error: detInsError } = await admin.from('devoluciones_vencimientos_detalle').insert(detalleRows);
-  if (detInsError) throw new Error(detInsError.message);
-
-  const { error: updError } = await admin
-    .from('controles_vencimientos_detalle')
-    .update({ vendido: 0, devuelto: 1 })
-    .in('id', ids);
-
-  if (updError) throw new Error(updError.message);
-
-  return { devolucion_id: devolucionId, cantidad: detalles.length };
+    return { devolucion_id: devolucionId, cantidad: detalles.length };
+  });
 }
 
 export type ResumenDevolucionMasivaSucursal = {
@@ -276,7 +254,7 @@ export type ResultadoDevolucionMasiva = {
   sucursales: ResumenDevolucionMasivaSucursal[];
 };
 
-async function resolverUsuarioId(admin: SupabaseClient): Promise<number> {
+async function resolverUsuarioId(): Promise<number> {
   const fromEnv = String(process.env.DEVOLUCION_MASIVA_USUARIO_ID ?? '').trim();
   if (fromEnv) {
     const id = parseInt(fromEnv, 10);
@@ -286,16 +264,10 @@ async function resolverUsuarioId(admin: SupabaseClient): Promise<number> {
     return id;
   }
 
-  const { data, error } = await admin
-    .from('operadores')
-    .select('idoperador')
-    .eq('rol', 'superadmin')
-    .order('idoperador', { ascending: true })
-    .limit(1)
-    .maybeSingle();
-
-  if (error) throw new Error(error.message);
-  const id = Number((data as { idoperador?: number } | null)?.idoperador);
+  const data = await queryOne<{ idoperador: number }>(
+    `select idoperador from operadores where rol = 'superadmin' order by idoperador limit 1`
+  );
+  const id = Number(data?.idoperador);
   if (!Number.isFinite(id) || id <= 0) {
     throw new Error(
       'Definí DEVOLUCION_MASIVA_USUARIO_ID o asegurate de tener un operador superadmin'
@@ -309,28 +281,21 @@ async function resolverUsuarioId(admin: SupabaseClient): Promise<number> {
  * Replica PATCH ?devolver_todos=1 sucursal por sucursal.
  */
 export async function ejecutarDevolucionMasivaTodasSucursales(
-  admin: SupabaseClient,
   opts?: { dryRun?: boolean; hoyYmd?: string; sucursalIds?: number[] }
 ): Promise<ResultadoDevolucionMasiva> {
   const dryRun = opts?.dryRun !== false;
   const hoy = opts?.hoyYmd ?? fechaHoyArgentinaYmd();
-  const usuarioId = dryRun ? 0 : await resolverUsuarioId(admin);
+  const usuarioId = dryRun ? 0 : await resolverUsuarioId();
 
-  const { data: sucRows, error: sucError } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia')
-    .order('sucursal', { ascending: true });
-
-  if (sucError) throw new Error(sucError.message);
+  const sucRows = await query<{ sucursal: number; nombrefantasia: string | null }>(
+    'select sucursal, nombrefantasia from sucursales order by sucursal'
+  );
 
   const filtro = opts?.sucursalIds?.length
     ? new Set(opts.sucursalIds.map((x) => Number(x)))
     : null;
 
-  const sucursales = (sucRows ?? []).filter((s) => {
-    const id = Number((s as { sucursal: number }).sucursal);
-    return filtro ? filtro.has(id) : true;
-  }) as Array<{ sucursal: number; nombrefantasia: string | null }>;
+  const sucursales = sucRows.filter((s) => (filtro ? filtro.has(Number(s.sucursal)) : true));
 
   const resumen: ResumenDevolucionMasivaSucursal[] = [];
   let totalElegibles = 0;
@@ -341,7 +306,7 @@ export async function ejecutarDevolucionMasivaTodasSucursales(
     const nombre = String(suc.nombrefantasia ?? `Sucursal ${sucursalId}`);
 
     try {
-      const elegibles = await listarDetallesParaDevolverPorSucursal(admin, sucursalId, hoy);
+      const elegibles = await listarDetallesParaDevolverPorSucursal(sucursalId, hoy);
       totalElegibles += elegibles.length;
 
       if (elegibles.length === 0) {
@@ -355,7 +320,6 @@ export async function ejecutarDevolucionMasivaTodasSucursales(
       }
 
       const { devolucion_id, cantidad } = await registrarDevolucionMasiva(
-        admin,
         sucursalId,
         usuarioId,
         elegibles

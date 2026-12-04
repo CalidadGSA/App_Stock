@@ -1,7 +1,5 @@
-import type { createAdminClient } from '@/lib/supabase/server';
+import { execute, queryOne, withTransaction } from '@/lib/db/app-db';
 import { sumarCantidadVendidaPorDetalle } from '@/lib/vencimientos-detalle-ventas';
-
-type AdminClient = Awaited<ReturnType<typeof createAdminClient>>;
 
 export type AjustarCantidadVendidaResult =
   | {
@@ -15,43 +13,40 @@ export type AjustarCantidadVendidaResult =
 
 /** Reajusta el total vendido de una línea (0 … cantidad cargada en la línea). */
 export async function ajustarCantidadVendidaDetalle(args: {
-  admin: AdminClient;
   detalleId: string;
   sucursalId: number;
   usuarioId: number;
   cantidadVendidaTotal: number;
 }): Promise<AjustarCantidadVendidaResult> {
-  const { admin, detalleId, sucursalId, usuarioId } = args;
+  const { detalleId, sucursalId, usuarioId } = args;
   const nuevaVendida = Math.floor(Number(args.cantidadVendidaTotal));
 
   if (!Number.isFinite(nuevaVendida) || nuevaVendida < 0) {
     return { ok: false, error: 'La cantidad vendida debe ser un entero mayor o igual a 0.', status: 400 };
   }
 
-  const { data: row, error: rowError } = await admin
-    .from('controles_vencimientos_detalle')
-    .select('id, control_id, cantidad, eliminado, vendido, controles_vencimientos!inner(sucursal_id)')
-    .eq('id', detalleId)
-    .maybeSingle();
+  let r: { cantidad: number; eliminado: number; control_id: string; sucursal_id: number } | null;
+  try {
+    r = await queryOne(
+      `select d.control_id, d.cantidad, d.eliminado, c.sucursal_id
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where d.id = $1`,
+      [detalleId]
+    );
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), status: 500 };
+  }
+  if (!r) return { ok: false, error: 'Registro no encontrado', status: 404 };
 
-  if (rowError) return { ok: false, error: rowError.message, status: 500 };
-  if (!row) return { ok: false, error: 'Registro no encontrado', status: 404 };
-
-  const r = row as {
-    cantidad?: number;
-    eliminado?: number;
-    control_id?: string;
-    controles_vencimientos?: { sucursal_id?: number };
-  };
-
-  if (String(r.controles_vencimientos?.sucursal_id) !== String(sucursalId)) {
+  if (String(r.sucursal_id) !== String(sucursalId)) {
     return { ok: false, error: 'Sin acceso', status: 403 };
   }
   if (Number(r.eliminado ?? 0) === 1) {
     return { ok: false, error: 'La línea fue eliminada por error de carga.', status: 400 };
   }
 
-  const ventasMap = await sumarCantidadVendidaPorDetalle(admin, [detalleId]);
+  const ventasMap = await sumarCantidadVendidaPorDetalle([detalleId]);
   const vendidaActual = ventasMap.get(detalleId) ?? 0;
   const restanteActual = Number(r.cantidad ?? 0);
   const cantidadLinea = restanteActual + vendidaActual;
@@ -73,44 +68,31 @@ export async function ajustarCantidadVendidaDetalle(args: {
   const nuevaRestante = cantidadLinea - nuevaVendida;
   const delta = nuevaVendida - vendidaActual;
 
-  const { error: upErr } = await admin
-    .from('controles_vencimientos_detalle')
-    .update({
-      cantidad: nuevaRestante,
-      vendido: nuevaRestante <= 0 ? 1 : 0,
-    })
-    .eq('id', detalleId);
-
-  if (upErr) return { ok: false, error: upErr.message, status: 500 };
-
-  const { error: ventaErr } = await admin.from('vencimientos_detalle_ventas').insert({
-    detalle_id: detalleId,
-    cantidad_vendida: delta,
-    cantidad_restante_despues: nuevaRestante,
-    linea_vendida_completa: nuevaRestante <= 0 ? 1 : 0,
-    usuario_id: usuarioId,
-    sucursal_id: sucursalId,
-    es_ajuste: 1,
-  });
-
-  if (ventaErr) {
-    await admin
-      .from('controles_vencimientos_detalle')
-      .update({ cantidad: restanteActual, vendido: restanteActual <= 0 ? 1 : 0 })
-      .eq('id', detalleId);
+  // Línea, registro de la venta y fecha del control juntos (antes: compensación manual si fallaba).
+  try {
+    await withTransaction(async (db) => {
+      await execute(
+        'update controles_vencimientos_detalle set cantidad = $1, vendido = $2 where id = $3',
+        [nuevaRestante, nuevaRestante <= 0 ? 1 : 0, detalleId],
+        db
+      );
+      await execute(
+        `insert into vencimientos_detalle_ventas
+           (detalle_id, cantidad_vendida, cantidad_restante_despues, linea_vendida_completa, usuario_id, sucursal_id, es_ajuste)
+         values ($1, $2, $3, $4, $5, $6, 1)`,
+        [detalleId, delta, nuevaRestante, nuevaRestante <= 0 ? 1 : 0, usuarioId, sucursalId],
+        db
+      );
+      if (r.control_id) {
+        await execute('update controles_vencimientos set updated_at = $1 where id = $2', [new Date().toISOString(), r.control_id], db);
+      }
+    });
+  } catch (e) {
     return {
       ok: false,
-      error: `No se pudo registrar el ajuste: ${ventaErr.message}`,
+      error: `No se pudo registrar el ajuste: ${e instanceof Error ? e.message : e}`,
       status: 500,
     };
-  }
-
-  const controlId = String(r.control_id ?? '');
-  if (controlId) {
-    await admin
-      .from('controles_vencimientos')
-      .update({ updated_at: new Date().toISOString() })
-      .eq('id', controlId);
   }
 
   return {

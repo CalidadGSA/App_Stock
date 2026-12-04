@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { query, queryOne } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
@@ -36,28 +36,30 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  const admin = await createAdminClient();
+  let hits: Array<{ fecha_vencimiento: string | null; cantidad: number | null }>;
+  try {
+    const cab = await queryOne<{ sucursal_id: number }>(
+      'select id, sucursal_id from controles_vencimientos where id = $1::uuid',
+      [controlId]
+    );
+    if (!cab || String(cab.sucursal_id) !== String(sucursalCookie)) {
+      return NextResponse.json({ error: 'Sin acceso' }, { status: 403 });
+    }
 
-  const { data: cab, error: cabErr } = await admin
-    .from('controles_vencimientos')
-    .select('id, sucursal_id')
-    .eq('id', controlId)
-    .maybeSingle();
-  if (cabErr) return NextResponse.json({ error: cabErr.message }, { status: 500 });
-  if (!cab || String(cab.sucursal_id) !== String(sucursalCookie)) {
-    return NextResponse.json({ error: 'Sin acceso' }, { status: 403 });
+    hits = await query(
+      `select d.fecha_vencimiento, d.cantidad
+         from controles_vencimientos_detalle d
+         join controles_vencimientos c on c.id = d.control_id
+        where d.producto_id_sistema = $1
+          and d.fecha_vencimiento = any($2::date[])
+          and d.control_id <> $3::uuid
+          and c.sucursal_id = $4
+          and d.eliminado = 0`,
+      [productoId, fechas, controlId, parseInt(sucursalCookie, 10)]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
-
-  const { data: hits, error } = await admin
-    .from('controles_vencimientos_detalle')
-    .select('fecha_vencimiento, cantidad, controles_vencimientos!inner(sucursal_id, id)')
-    .eq('producto_id_sistema', productoId)
-    .in('fecha_vencimiento', fechas)
-    .neq('control_id', controlId)
-    .eq('controles_vencimientos.sucursal_id', parseInt(sucursalCookie, 10))
-    .eq('eliminado', 0);
-
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
 
   const cantidad_duplicada_por_fecha: Record<string, number> = {};
   const duplicados_por_fecha: Record<string, boolean> = {};
@@ -66,8 +68,7 @@ export async function GET(request: NextRequest) {
     duplicados_por_fecha[f] = false;
   }
 
-  for (const row of hits ?? []) {
-    const r = row as { fecha_vencimiento?: string; cantidad?: number | null };
+  for (const r of hits) {
     const fv = String(r.fecha_vencimiento ?? '');
     if (!(fv in cantidad_duplicada_por_fecha)) continue;
     const q = Number(r.cantidad ?? 0);

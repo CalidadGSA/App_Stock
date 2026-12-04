@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, query } from '@/lib/db/app-db';
 import { getOperadorSession } from '@/lib/auth/session';
 import { requirePermission } from '@/lib/auth/rbac';
 import { rangoUtcAjustesInventario } from '@/lib/inventario/ajustes-query-fecha';
@@ -29,33 +29,36 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'sucursal_id inválido' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
-
   const { desdeIso, hastaIso } = rangoUtcAjustesInventario(desde, hasta);
 
   // Por fecha de cierre del control (controles cerrados tarde no reaparecen en días ya ajustados).
-  let query = admin
-    .from('controles_inventario_detalle')
-    .select(
-      'id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, ajustado, fecha_registro, controles_inventario!inner(fecha_inicio, fecha_fin, sucursal_id, origen, estado)'
-    )
-    .eq('controles_inventario.sucursal_id', sucursalId)
-    .eq('controles_inventario.estado', 'cerrado')
-    .not('controles_inventario.fecha_fin', 'is', null)
-    .gte('controles_inventario.fecha_fin', desdeIso)
-    .lte('controles_inventario.fecha_fin', hastaIso)
-    .eq('con_diferencias', 1)
-    .eq('ajustado', 0);
-
+  const params: unknown[] = [sucursalId, desdeIso, hastaIso];
+  let filtroOrigen = '';
   if (origen === 'Sucursal' || origen === 'Auditoria') {
-    query = query.eq('controles_inventario.origen', origen);
+    params.push(origen);
+    filtroOrigen = ' and c.origen = $4';
   }
 
-  const { data, error } = await query
-    .order('fecha_registro', { ascending: false });
-
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  let data: Array<Record<string, unknown>>;
+  try {
+    data = await query(
+      `select d.id, d.producto_id_sistema, d.codigo_barras, d.descripcion, d.presentacion, d.laboratorio,
+              d.stock_sist_cajas, d.stock_sist_unidades, d.stock_real_cajas, d.stock_real_unidades,
+              d.con_diferencias, d.ajustado, d.fecha_registro,
+              json_build_object(
+                'fecha_inicio', c.fecha_inicio, 'fecha_fin', c.fecha_fin, 'sucursal_id', c.sucursal_id,
+                'origen', c.origen, 'estado', c.estado
+              ) as controles_inventario
+         from controles_inventario_detalle d
+         join controles_inventario c on c.id = d.control_id
+        where c.sucursal_id = $1 and c.estado = 'cerrado' and c.fecha_fin is not null
+          and c.fecha_fin >= $2::timestamptz and c.fecha_fin <= $3::timestamptz
+          and d.con_diferencias = 1 and d.ajustado = 0${filtroOrigen}
+        order by d.fecha_registro desc`,
+      params
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
   type Row = {
@@ -66,7 +69,7 @@ export async function GET(request: NextRequest) {
       | null;
   };
 
-  const rows = [...((data as Row[]) ?? [])].sort((a, b) => {
+  const rows = [...(data as Row[])].sort((a, b) => {
     const ctrlA = Array.isArray(a.controles_inventario)
       ? a.controles_inventario[0]
       : a.controles_inventario;
@@ -94,18 +97,16 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: 'id requerido' }, { status: 400 });
   }
 
-  const admin = await createAdminClient();
-
   // En lugar de borrar la fila, la marcamos como ajustada (para que deje de aparecer en
   // ajustes) y con estado 'descartado' para dejar registro de que no fue realmente
   // exportada/corregida (no debe habilitar la línea para una futura auditoría).
-  const { error } = await admin
-    .from('controles_inventario_detalle')
-    .update({ ajustado: 1, estado: 'descartado' })
-    .eq('id', detalleId);
-
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  try {
+    await execute(
+      `update controles_inventario_detalle set ajustado = 1, estado = 'descartado' where id = $1::uuid`,
+      [detalleId]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
   return NextResponse.json({ ok: true });

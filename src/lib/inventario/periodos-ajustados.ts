@@ -1,4 +1,4 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query } from '@/lib/db/app-db';
 import { ymdDesdeIsoArgentina } from '@/lib/utils';
 
 /**
@@ -25,31 +25,35 @@ export function origenDeArchivoAjuste(nombre: string | null | undefined): Origen
 }
 
 /** Ajustes cuyo período se superpone con [desde, hasta] (YYYY-MM-DD). */
-export async function cargarPeriodosAjustados(
-  admin: SupabaseClient,
-  opts: { sucursalId?: number; desde: string; hasta: string }
-): Promise<PeriodoAjustado[]> {
-  const periodos: PeriodoAjustado[] = [];
-  for (let offset = 0; ; offset += 1000) {
-    let q = admin
-      .from('ajustes')
-      .select('sucursal_id, fecha_desde, fecha_hasta, archivo_nombre')
-      .lte('fecha_desde', opts.hasta)
-      .gte('fecha_hasta', opts.desde);
-    if (opts.sucursalId != null) q = q.eq('sucursal_id', opts.sucursalId);
-    const { data, error } = await q.order('id').range(offset, offset + 999);
-    if (error) throw new Error(error.message);
-    for (const a of data ?? []) {
-      periodos.push({
-        sucursal_id: Number(a.sucursal_id),
-        desde: String(a.fecha_desde),
-        hasta: String(a.fecha_hasta),
-        origen: origenDeArchivoAjuste(a.archivo_nombre),
-      });
-    }
-    if ((data ?? []).length < 1000) break;
+export async function cargarPeriodosAjustados(opts: {
+  sucursalId?: number;
+  desde: string;
+  hasta: string;
+}): Promise<PeriodoAjustado[]> {
+  const params: unknown[] = [opts.hasta, opts.desde];
+  let filtroSucursal = '';
+  if (opts.sucursalId != null) {
+    params.push(opts.sucursalId);
+    filtroSucursal = ' and sucursal_id = $3';
   }
-  return periodos;
+  const rows = await query<{
+    sucursal_id: number;
+    fecha_desde: string | null;
+    fecha_hasta: string | null;
+    archivo_nombre: string | null;
+  }>(
+    `select sucursal_id, fecha_desde, fecha_hasta, archivo_nombre
+       from ajustes
+      where fecha_desde <= $1::date and fecha_hasta >= $2::date${filtroSucursal}
+      order by id`,
+    params
+  );
+  return rows.map((a) => ({
+    sucursal_id: Number(a.sucursal_id),
+    desde: String(a.fecha_desde),
+    hasta: String(a.fecha_hasta),
+    origen: origenDeArchivoAjuste(a.archivo_nombre),
+  }));
 }
 
 /** El export de ajustes filtra por la fecha de cierre del control, así que se usa la misma. */

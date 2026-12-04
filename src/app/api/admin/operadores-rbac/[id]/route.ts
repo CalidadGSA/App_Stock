@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { canManageSuperadminRole, requireRolesManageRbac } from '@/lib/auth/rbac';
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, queryOne } from '@/lib/db/app-db';
 import type { RolOperador } from '@/lib/auth/roles';
 
 type RouteCtx = { params: Promise<{ id: string }> };
@@ -29,13 +29,10 @@ export async function PATCH(request: NextRequest, ctx: RouteCtx) {
     }
   }
 
-  const admin = await createAdminClient();
-
-  const { data: operador } = await admin
-    .from('operadores')
-    .select('idoperador, operador, rol')
-    .eq('idoperador', idoperador)
-    .maybeSingle();
+  const operador = await queryOne<{ idoperador: number; operador: string; rol: string }>(
+    'select idoperador, operador, rol from operadores where idoperador = $1 limit 1',
+    [idoperador],
+  ).catch(() => null);
 
   if (!operador) {
     return NextResponse.json({ error: 'Operador no encontrado' }, { status: 404 });
@@ -52,11 +49,15 @@ export async function PATCH(request: NextRequest, ctx: RouteCtx) {
   let appRoleId: number | null = body.app_role_id ?? null;
 
   if (appRoleId !== null) {
-    const { data: role } = await admin
-      .from('app_roles')
-      .select('id, codigo, rol_legacy, activo, es_sistema')
-      .eq('id', appRoleId)
-      .maybeSingle();
+    const role = await queryOne<{
+      id: number;
+      codigo: string;
+      rol_legacy: string;
+      activo: boolean;
+      es_sistema: boolean;
+    }>('select id, codigo, rol_legacy, activo, es_sistema from app_roles where id = $1 limit 1', [
+      appRoleId,
+    ]).catch(() => null);
 
     if (!role || !role.activo) {
       return NextResponse.json({ error: 'Rol no encontrado o inactivo' }, { status: 404 });
@@ -71,16 +72,13 @@ export async function PATCH(request: NextRequest, ctx: RouteCtx) {
     appRoleId = null;
   }
 
-  const { error } = await admin
-    .from('operadores')
-    .update({
-      app_role_id: appRoleId,
-      rol: rolLegacy,
-      actualizado: new Date().toISOString(),
-    })
-    .eq('idoperador', idoperador);
-
-  if (error) {
+  try {
+    await execute(
+      `update operadores set app_role_id = $1, rol = $2, actualizado = $3
+        where idoperador = $4`,
+      [appRoleId, rolLegacy, new Date().toISOString(), idoperador],
+    );
+  } catch {
     return NextResponse.json({ error: 'Error al actualizar operador' }, { status: 500 });
   }
 

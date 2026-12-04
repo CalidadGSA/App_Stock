@@ -6,7 +6,7 @@
  * se reinicia en el medio, el job se pierde y hay que volver a dispararlo.
  */
 
-import { createAdminClient } from '@/lib/supabase/server';
+import { execute, insertRows, queryOne } from '@/lib/db/app-db';
 import { SUCURSAL_ID_DROGUERIA } from '@/lib/sucursales/drogueria';
 import { contarDiasHabiles } from '@/lib/fechas/feriados-argentina';
 import {
@@ -155,7 +155,6 @@ export function iniciarGeneracion(
 
 async function ejecutar(params: ParametrosGeneracion, trimestre: string): Promise<void> {
   const comienzo = Date.now();
-  const admin = await createAdminClient();
 
   const { fecha_inicio: fechaInicio, fecha_fin: fechaFin } = rangoCalendarioCuatrimestre(
     params.anio,
@@ -208,7 +207,7 @@ async function ejecutar(params: ParametrosGeneracion, trimestre: string): Promis
 
   // Incluye la droguería: su selección diaria de psicotrópicos también se corta por
   // `vueltas_psicos` (base-productos-drogueria.ts), así que la meta tiene que usar el mismo valor.
-  const vueltasPsicos = await leerVueltasPsicos(admin, params.sucursales);
+  const vueltasPsicos = await leerVueltasPsicos(params.sucursales);
   const cantidades = construirCantidadInventario({
     entradas,
     trimestre,
@@ -222,29 +221,31 @@ async function ejecutar(params: ParametrosGeneracion, trimestre: string): Promis
   paso('Borrando la base anterior del trimestre', 50);
 
   for (const sucursal of sucursalesFarmacia) {
-    const { error } = await admin
-      .from('base_productos')
-      .delete()
-      .eq('trimestre', trimestre)
-      .eq('idsucursal', sucursal);
-    if (error) throw new Error(`No se pudo borrar la base de la sucursal ${sucursal}: ${error.message}`);
+    try {
+      await execute('delete from base_productos where trimestre = $1 and idsucursal = $2', [
+        trimestre,
+        sucursal,
+      ]);
+    } catch (e) {
+      throw new Error(`No se pudo borrar la base de la sucursal ${sucursal}: ${mensajeError(e)}`);
+    }
   }
 
   if (incluyeDrogueria) {
-    const { error } = await admin
-      .from('base_productos_drogueria')
-      .delete()
-      .eq('trimestre', trimestre);
-    if (error) throw new Error(`No se pudo borrar la base de la droguería: ${error.message}`);
+    try {
+      await execute('delete from base_productos_drogueria where trimestre = $1', [trimestre]);
+    } catch (e) {
+      throw new Error(`No se pudo borrar la base de la droguería: ${mensajeError(e)}`);
+    }
   }
 
-  const { error: errorCantidad } = await admin
-    .from('cantidad_inventario')
-    .delete()
-    .eq('trimestre', trimestre)
-    .in('idSucursal', params.sucursales);
-  if (errorCantidad) {
-    throw new Error(`No se pudo borrar cantidad_inventario: ${errorCantidad.message}`);
+  try {
+    await execute(
+      'delete from cantidad_inventario where trimestre = $1 and "idSucursal" = any($2::int[])',
+      [trimestre, params.sucursales]
+    );
+  } catch (e) {
+    throw new Error(`No se pudo borrar cantidad_inventario: ${mensajeError(e)}`);
   }
 
   const totalFilas = sucursales.filas.length + (drogueria?.filas.length ?? 0);
@@ -259,13 +260,13 @@ async function ejecutar(params: ParametrosGeneracion, trimestre: string): Promis
     );
   };
 
-  await insertarEnLotes(admin, 'base_productos', sucursales.filas, avanceEscritura);
+  await insertarEnLotes('base_productos', sucursales.filas, avanceEscritura);
   if (drogueria) {
-    await insertarEnLotes(admin, 'base_productos_drogueria', drogueria.filas, avanceEscritura);
+    await insertarEnLotes('base_productos_drogueria', drogueria.filas, avanceEscritura);
   }
 
   paso('Guardando cantidades diarias', 97);
-  await insertarEnLotes(admin, 'cantidad_inventario', cantidades, () => {});
+  await insertarEnLotes('cantidad_inventario', cantidades, () => {});
 
   // ── Resumen ────────────────────────────────────────────────────────────────
   const porCategoria: Record<string, number> = {};
@@ -314,25 +315,29 @@ async function ejecutar(params: ParametrosGeneracion, trimestre: string): Promis
   });
 }
 
+function mensajeError(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 async function insertarEnLotes(
-  admin: Awaited<ReturnType<typeof createAdminClient>>,
   tabla: string,
   filas: object[],
   onAvance: (n: number) => void
 ): Promise<void> {
   for (let i = 0; i < filas.length; i += TAM_LOTE_INSERT) {
-    const lote = filas.slice(i, i + TAM_LOTE_INSERT);
+    const lote = filas.slice(i, i + TAM_LOTE_INSERT) as Array<Record<string, unknown>>;
 
     // Un corte de red no debería tirar abajo una corrida de varios minutos.
     let ultimoError = '';
     let insertado = false;
     for (let intento = 1; intento <= 3 && !insertado; intento += 1) {
-      const { error } = await admin.from(tabla).insert(lote);
-      if (!error) {
+      try {
+        await insertRows(tabla, lote);
         insertado = true;
         break;
+      } catch (e) {
+        ultimoError = mensajeError(e);
       }
-      ultimoError = error.message;
       if (intento < 3) await new Promise((r) => setTimeout(r, 1000 * intento));
     }
 
@@ -362,7 +367,6 @@ export async function leerBaseExistente(
   cuatrimestre: Cuatrimestre,
   sucursales: number[]
 ): Promise<BaseExistente> {
-  const admin = await createAdminClient();
   const trimestre = etiquetaTrimestre(anio, cuatrimestre);
   const { fecha_inicio: fechaInicio, fecha_fin: fechaFin } = rangoCalendarioCuatrimestre(
     anio,
@@ -373,44 +377,39 @@ export async function leerBaseExistente(
   let total = 0;
 
   for (const sucursal of sucursales.filter((s) => s !== SUCURSAL_ID_DROGUERIA)) {
-    const { count } = await admin
-      .from('base_productos')
-      .select('*', { count: 'exact', head: true })
-      .eq('trimestre', trimestre)
-      .eq('idsucursal', sucursal);
+    const conteo = await queryOne<{ filas: number; inventariados: number }>(
+      `select count(*)::int as filas,
+              count(*) filter (where vecesinventariado > 0)::int as inventariados
+         from base_productos
+        where trimestre = $1 and idsucursal = $2`,
+      [trimestre, sucursal]
+    );
+    const count = conteo?.filas ?? 0;
 
-    const { count: inventariados } = await admin
-      .from('base_productos')
-      .select('*', { count: 'exact', head: true })
-      .eq('trimestre', trimestre)
-      .eq('idsucursal', sucursal)
-      .gt('vecesinventariado', 0);
-
-    if ((count ?? 0) > 0) {
+    if (count > 0) {
       porSucursal.push({
         idsucursal: sucursal,
-        filas: count ?? 0,
-        inventariados: inventariados ?? 0,
+        filas: count,
+        inventariados: conteo?.inventariados ?? 0,
       });
-      total += count ?? 0;
+      total += count;
     }
   }
 
   let drogueria: BaseExistente['drogueria'] = null;
   if (sucursales.includes(SUCURSAL_ID_DROGUERIA)) {
-    const { count } = await admin
-      .from('base_productos_drogueria')
-      .select('*', { count: 'exact', head: true })
-      .eq('trimestre', trimestre);
-    const { count: inventariados } = await admin
-      .from('base_productos_drogueria')
-      .select('*', { count: 'exact', head: true })
-      .eq('trimestre', trimestre)
-      .gt('vecesinventariado', 0);
+    const conteo = await queryOne<{ filas: number; inventariados: number }>(
+      `select count(*)::int as filas,
+              count(*) filter (where vecesinventariado > 0)::int as inventariados
+         from base_productos_drogueria
+        where trimestre = $1`,
+      [trimestre]
+    );
+    const count = conteo?.filas ?? 0;
 
-    if ((count ?? 0) > 0) {
-      drogueria = { filas: count ?? 0, inventariados: inventariados ?? 0 };
-      total += count ?? 0;
+    if (count > 0) {
+      drogueria = { filas: count, inventariados: conteo?.inventariados ?? 0 };
+      total += count;
     }
   }
 

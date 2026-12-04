@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { insertRows, query } from '@/lib/db/app-db';
 import { canSeeAllInventarioTipos, getOperadorRbacContext } from '@/lib/auth/rbac';
 import {
   inferirTipoControlInventario,
@@ -35,22 +35,29 @@ export async function POST(request: Request) {
   }
   const motivo = body.motivo as MotivoInventarioOcasional;
 
-  const admin = await createAdminClient();
   const esAdmin = canSeeAllInventarioTipos(rbac);
   const tipoObjetivo =
     esAdmin ? 'ocasional_auditoria' : 'ocasional_sucursal';
 
-  const { data: controlesAbiertos, error: abiertosError } = await admin
-    .from('controles_inventario')
-    .select('id, origen, tipo, categoria_macro, descripcion')
-    .eq('sucursal_id', parseInt(sucursalId, 10))
-    .eq('estado', 'en_progreso');
-
-  if (abiertosError) {
-    return NextResponse.json({ error: abiertosError.message }, { status: 500 });
+  let controlesAbiertos: Array<{
+    id: string;
+    origen: string | null;
+    tipo: string | null;
+    categoria_macro: string | null;
+    descripcion: string | null;
+  }>;
+  try {
+    controlesAbiertos = await query(
+      `select id, origen, tipo, categoria_macro, descripcion
+         from controles_inventario
+        where sucursal_id = $1 and estado = 'en_progreso'`,
+      [parseInt(sucursalId, 10)]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
-  const controlAbiertoMismoTipo = (controlesAbiertos ?? []).find(
+  const controlAbiertoMismoTipo = controlesAbiertos.find(
     (control) => inferirTipoControlInventario(control) === tipoObjetivo
   );
 
@@ -76,31 +83,20 @@ export async function POST(request: Request) {
     tipo: esAdmin ? 'ocasional_auditoria' : 'ocasional_sucursal',
   };
 
-  let { data, error } = await admin
-    .from('controles_inventario')
-    .insert({ ...fila, motivo, descripcion: descripcionLibre || null })
-    .select()
-    .single();
-
-  // Sin la migración 050 no existe la columna `motivo`: se guarda en la descripción para no
-  // bloquear la creación del inventario.
-  if (error && /motivo/i.test(error.message)) {
-    console.warn('[inventario/ocasional] sin columna motivo (migración 050):', error.message);
-    ({ data, error } = await admin
-      .from('controles_inventario')
-      .insert({
-        ...fila,
-        descripcion: descripcionLibre ? `${motivo} — ${descripcionLibre}` : motivo,
-      })
-      .select()
-      .single());
-  }
-
-  if (error || !data) {
+  let data: Record<string, unknown> | undefined;
+  try {
+    [data] = await insertRows('controles_inventario', [{ ...fila, motivo, descripcion: descripcionLibre || null }], {
+      returning: '*',
+    });
+  } catch (e) {
     return NextResponse.json(
-      { error: error?.message ?? 'Error al crear inventario ocasional' },
+      { error: e instanceof Error ? e.message : 'Error al crear inventario ocasional' },
       { status: 500 }
     );
+  }
+
+  if (!data) {
+    return NextResponse.json({ error: 'Error al crear inventario ocasional' }, { status: 500 });
   }
 
   return NextResponse.json({ data }, { status: 201 });

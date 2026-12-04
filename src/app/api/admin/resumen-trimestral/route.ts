@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/server';
+import { query } from '@/lib/db/app-db';
 import { requirePermission } from '@/lib/auth/rbac';
 import { fechaHoyArgentinaYmd, porcentajeDesdeRatio, ymdAddDays } from '@/lib/utils';
 import { queryValesPorSucursal, VALES_VACIO } from '@/lib/legacy-db/mysql-kpis-mensuales';
@@ -35,7 +35,7 @@ import {
 import {
   esSucursalVisibleEnLogin,
   filtrarSucursalesVisiblesLogin,
-  filtroSucursalesExcluidasLogin,
+  SUCURSALES_EXCLUIDAS_LOGIN,
 } from '@/lib/sucursales/login-sucursales';
 import { mapWithConcurrency } from '@/lib/map-with-concurrency';
 import { NextRequest, NextResponse } from 'next/server';
@@ -124,7 +124,6 @@ async function getResumenTrimestral(request: NextRequest) {
   const guard = await requirePermission('admin.resumen_trimestral');
   if (!guard.ok) return guard.response;
 
-  const admin = await createAdminClient();
   const hoyVen = fechaHoyArgentinaYmd();
   const { searchParams } = new URL(request.url);
 
@@ -134,9 +133,9 @@ async function getResumenTrimestral(request: NextRequest) {
   let periodo: TrimestreDbOpcion | null = null;
 
   if (anioParam != null && cuatrimestreParam != null) {
-    periodo = await resolverTrimestreDbPorCalendario(admin, anioParam, cuatrimestreParam);
+    periodo = await resolverTrimestreDbPorCalendario(anioParam, cuatrimestreParam);
   } else {
-    periodo = await resolverTrimestreVigente(admin, hoyVen);
+    periodo = await resolverTrimestreVigente(hoyVen);
   }
 
   if (!periodo) {
@@ -165,34 +164,30 @@ async function getResumenTrimestral(request: NextRequest) {
     etiqueta: etiquetaCuatrimestre(periodo.anio, periodo.cuatrimestre),
   };
 
-  const opciones_trimestre = await listarTrimestresEnBase(admin);
+  const opciones_trimestre = await listarTrimestresEnBase();
 
-  const { data: sucursalesRows, error: errSuc } = await admin
-    .from('sucursales')
-    .select('sucursal, nombrefantasia, activa')
-    .eq('activa', true)
-    .not('sucursal', 'in', filtroSucursalesExcluidasLogin())
-    .order('nombrefantasia');
-
-  if (errSuc) {
-    return NextResponse.json({ error: errSuc.message }, { status: 500 });
+  let sucursalesRows: Array<{ sucursal: number; nombrefantasia: string | null }>;
+  try {
+    sucursalesRows = await query(
+      `select sucursal, nombrefantasia, activa from sucursales
+        where activa = true and sucursal <> all($1::int[])
+        order by nombrefantasia`,
+      [SUCURSALES_EXCLUIDAS_LOGIN]
+    );
+  } catch (e) {
+    return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 
-  const sucursales = filtrarSucursalesVisiblesLogin(
-    (sucursalesRows ?? []) as Array<{
-      sucursal: number;
-      nombrefantasia: string | null;
-    }>
-  );
+  const sucursales = filtrarSucursalesVisiblesLogin(sucursalesRows);
 
   const sucursalIds = sucursales.map((s) => Number(s.sucursal));
 
   // Agregados de Postgres: una llamada para todas las sucursales en vez de una por sucursal.
   // Si la migración 030 no está aplicada, vuelven null y se usa el camino de siempre.
-  const vueltasPsicos = await leerVueltasPsicos(admin, sucursalIds);
+  const vueltasPsicos = await leerVueltasPsicos(sucursalIds);
   const [progresoPorSucursal, difPorSucursal] = await Promise.all([
-    cargarProgresoBasePorSucursal(admin, periodo!.trimestre, vueltasPsicos),
-    cargarProductosConDiferenciaPorSucursal(admin, periodo!.fecha_inicio, periodo!.fecha_fin),
+    cargarProgresoBasePorSucursal(periodo!.trimestre, vueltasPsicos),
+    cargarProductosConDiferenciaPorSucursal(periodo!.fecha_inicio, periodo!.fecha_fin),
   ]);
 
   // Una sola consulta a Onze para todas las sucursales del trimestre.
@@ -224,13 +219,12 @@ async function getResumenTrimestral(request: NextRequest) {
             }
           : anioParam != null && cuatrimestreParam != null
             ? await obtenerProgresoPorTrimestreLabel(
-                admin,
                 sucId,
                 periodo!.trimestre,
                 periodo!.fecha_inicio,
                 periodo!.fecha_fin
               )
-            : await obtenerProgresoTrimestreSucursal(admin, sucId, hoyVen);
+            : await obtenerProgresoTrimestreSucursal(sucId, hoyVen);
 
         const [productosDif, productosMalContados, metricasVenc, productosCargadosVenc, ventanas] =
           await Promise.all([
@@ -239,7 +233,6 @@ async function getResumenTrimestral(request: NextRequest) {
               : safeNumber(
                   () =>
                     contarProductosConDiferenciaInventarioTrimestre(
-                      admin,
                       sucId,
                       periodo!.fecha_inicio,
                       periodo!.fecha_fin
@@ -249,21 +242,19 @@ async function getResumenTrimestral(request: NextRequest) {
             safeNumber(
               () =>
                 contarLineasMalContadasAuditoriaPeriodo(
-                  admin,
                   periodo!.fecha_inicio,
                   periodo!.fecha_fin,
                   sucId
                 ),
               `malContados suc=${sucId}`
             ),
-            obtenerMetricasVencidosStock(admin, sucId, hoyVen).catch((e) => {
+            obtenerMetricasVencidosStock(sucId, hoyVen).catch((e) => {
               console.error(`[resumen-trimestral] vencidos suc=${sucId}:`, e);
               return { productos_con_saldo: 0, unidades_vendidas: 0 };
             }),
             safeNumber(
               () =>
                 contarProductosCargadosVencimientosTrimestre(
-                  admin,
                   sucId,
                   periodo!.fecha_inicio,
                   periodo!.fecha_fin
@@ -271,7 +262,6 @@ async function getResumenTrimestral(request: NextRequest) {
               `cargadosVenc suc=${sucId}`
             ),
             contarVentanasPorVencerEnTrimestre(
-              admin,
               sucId,
               // Siempre la fecha real de hoy: si el trimestre ya cerró,
               // la función devuelve 0 (no tiene sentido “próximos 30 días”).
@@ -363,14 +353,13 @@ async function getResumenTrimestral(request: NextRequest) {
 
   const [metricasVencidosGlobal, inventariadosAuditoriaGlobal, diferenciasAuditoriaGlobal] =
     await Promise.all([
-      obtenerMetricasVencidosStockGlobal(admin, hoyVen).catch((e) => {
+      obtenerMetricasVencidosStockGlobal(hoyVen).catch((e) => {
         console.error('[resumen-trimestral] vencidosGlobal:', e);
         return { productos_con_saldo: 0, unidades_vendidas: 0 };
       }),
       safeNumber(
         () =>
           contarProductosInventariadosAuditoriaTrimestreGlobal(
-            admin,
             seleccion.fecha_inicio,
             seleccion.fecha_fin
           ),
@@ -379,7 +368,6 @@ async function getResumenTrimestral(request: NextRequest) {
       safeNumber(
         () =>
           contarProductosConDiferenciaAuditoriaTrimestreGlobal(
-            admin,
             seleccion.fecha_inicio,
             seleccion.fecha_fin
           ),

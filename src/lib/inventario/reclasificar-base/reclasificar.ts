@@ -20,7 +20,7 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from 'fs';
 import path from 'path';
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { execute, insertRows, query, queryOne } from '@/lib/db/app-db';
 import { SUCURSAL_ID_DROGUERIA } from '@/lib/sucursales/drogueria';
 import { contarDiasHabiles } from '@/lib/fechas/feriados-argentina';
 import {
@@ -34,8 +34,6 @@ import {
   leerVueltasPsicos,
   type EntradaCantidad,
 } from '@/lib/inventario/generar-base/cantidad-inventario';
-
-const TAM_PAGINA = 1000;
 
 type FilaSucursal = {
   idsucursal: number;
@@ -114,47 +112,36 @@ function contar<T>(items: T[], clave: (t: T) => string): Record<string, number> 
   return out;
 }
 
-async function leerTodo<T>(
-  consulta: (desde: number, hasta: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>
-): Promise<T[]> {
-  const filas: T[] = [];
-  for (let desde = 0; ; desde += TAM_PAGINA) {
-    const { data, error } = await consulta(desde, desde + TAM_PAGINA - 1);
-    if (error) throw new Error(error.message);
-    filas.push(...(data ?? []));
-    if (!data || data.length < TAM_PAGINA) return filas;
-  }
+function mensajeError(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 // ── Lectura ───────────────────────────────────────────────────────────────────
 
-async function leerBaseSucursales(admin: SupabaseClient, trimestre: string): Promise<FilaSucursal[]> {
-  return leerTodo<FilaSucursal>((desde, hasta) =>
-    admin
-      .from('base_productos')
-      .select('idsucursal, idproducto, categoriamacro, orden, vecesinventariado, fechainicio, fechafin')
-      .eq('trimestre', trimestre)
-      .order('idsucursal')
-      .order('idproducto')
-      .range(desde, hasta)
+async function leerBaseSucursales(trimestre: string): Promise<FilaSucursal[]> {
+  return query<FilaSucursal>(
+    `select idsucursal, idproducto, categoriamacro, orden, vecesinventariado, fechainicio, fechafin
+       from base_productos
+      where trimestre = $1
+      order by idsucursal, idproducto`,
+    [trimestre]
   );
 }
 
 /** Cantidades diarias de las sucursales indicadas (la droguería se excluye siempre). */
-async function leerCantidades(
-  admin: SupabaseClient,
-  trimestre: string,
-  sucursales: number[]
-): Promise<FilaCantidad[]> {
+async function leerCantidades(trimestre: string, sucursales: number[]): Promise<FilaCantidad[]> {
   const ids = sucursales.filter((s) => s !== SUCURSAL_ID_DROGUERIA);
   if (ids.length === 0) return [];
-  const { data, error } = await admin
-    .from('cantidad_inventario')
-    .select('id, idSucursal, categoriaMacro, trimestre, cantidadTotal, cantidadDiaria, dias')
-    .eq('trimestre', trimestre)
-    .in('idSucursal', ids);
-  if (error) throw new Error(`cantidad_inventario: ${error.message}`);
-  return (data ?? []) as FilaCantidad[];
+  try {
+    return await query<FilaCantidad>(
+      `select id, "idSucursal", "categoriaMacro", trimestre, "cantidadTotal", "cantidadDiaria", dias
+         from cantidad_inventario
+        where trimestre = $1 and "idSucursal" = any($2::int[])`,
+      [trimestre, ids]
+    );
+  } catch (e) {
+    throw new Error(`cantidad_inventario: ${mensajeError(e)}`);
+  }
 }
 
 // ── Cálculo ───────────────────────────────────────────────────────────────────
@@ -240,14 +227,13 @@ function planificarSucursales(
 
 /** Cantidades diarias con la misma cuenta que el generador, a partir de cómo queda la base. */
 async function calcularCantidades(
-  admin: SupabaseClient,
   trimestre: string,
   entradas: EntradaCantidad[],
   fechaInicio: string,
   fechaFin: string
 ) {
   const sucursales = [...new Set(entradas.map((e) => e.idsucursal))];
-  const vueltasPsicos = await leerVueltasPsicos(admin, sucursales);
+  const vueltasPsicos = await leerVueltasPsicos(sucursales);
   return construirCantidadInventario({ entradas, trimestre, fechaInicio, fechaFin, vueltasPsicos });
 }
 
@@ -257,7 +243,6 @@ async function calcularCantidades(
  * en `nuevas` se borra.
  */
 async function guardarCantidades(
-  admin: SupabaseClient,
   trimestre: string,
   actuales: FilaCantidad[],
   nuevas: Array<Omit<FilaCantidad, 'id'>>
@@ -286,28 +271,34 @@ async function guardarCantidades(
       ) {
         continue;
       }
-      const { error } = await admin
-        .from('cantidad_inventario')
-        .update({
-          cantidadTotal: n.cantidadTotal,
-          cantidadDiaria: n.cantidadDiaria,
-          dias: n.dias,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', actual.id);
-      if (error) throw new Error(`cantidad_inventario (${n.idSucursal} ${n.categoriaMacro}): ${error.message}`);
+      try {
+        await execute(
+          `update cantidad_inventario
+              set "cantidadTotal" = $1, "cantidadDiaria" = $2, dias = $3, updated_at = $4::timestamptz
+            where id = $5`,
+          [n.cantidadTotal, n.cantidadDiaria, n.dias, new Date().toISOString(), actual.id]
+        );
+      } catch (e) {
+        throw new Error(`cantidad_inventario (${n.idSucursal} ${n.categoriaMacro}): ${mensajeError(e)}`);
+      }
       actualizadas += 1;
     } else {
-      const { error } = await admin.from('cantidad_inventario').insert({ ...n, trimestre });
-      if (error) throw new Error(`cantidad_inventario (${n.idSucursal} ${n.categoriaMacro}): ${error.message}`);
+      try {
+        await insertRows('cantidad_inventario', [{ ...n, trimestre }]);
+      } catch (e) {
+        throw new Error(`cantidad_inventario (${n.idSucursal} ${n.categoriaMacro}): ${mensajeError(e)}`);
+      }
       agregadas += 1;
     }
   }
 
   // Lo que sobró ya no tiene productos en la base.
   for (const sobrante of porClave.values()) {
-    const { error } = await admin.from('cantidad_inventario').delete().eq('id', sobrante.id);
-    if (error) throw new Error(`cantidad_inventario (borrar ${sobrante.id}): ${error.message}`);
+    try {
+      await execute('delete from cantidad_inventario where id = $1', [sobrante.id]);
+    } catch (e) {
+      throw new Error(`cantidad_inventario (borrar ${sobrante.id}): ${mensajeError(e)}`);
+    }
     borradas += 1;
   }
 
@@ -315,19 +306,22 @@ async function guardarCantidades(
 }
 
 async function escribirSucursal(
-  admin: SupabaseClient,
   trimestre: string,
   idsucursal: number,
   filas: CambioFila[]
 ): Promise<{ actualizadas: number; salteadas: number }> {
   if (filas.length === 0) return { actualizadas: 0, salteadas: 0 };
-  const { data, error } = await admin.rpc('reclasificar_base_productos', {
-    p_trimestre: trimestre,
-    p_idsucursal: idsucursal,
-    p_filas: filas,
-  });
-  if (error) throw new Error(`Sucursal ${idsucursal}: ${error.message}`);
-  return data as { actualizadas: number; salteadas: number };
+  try {
+    const fila = await queryOne<{ r: { actualizadas: number; salteadas: number } }>(
+      `select reclasificar_base_productos(
+         p_trimestre => $1::text, p_idsucursal => $2::int, p_filas => $3::jsonb) as r`,
+      [trimestre, idsucursal, JSON.stringify(filas)]
+    );
+    if (!fila) throw new Error('reclasificar_base_productos no devolvió resultado');
+    return fila.r;
+  } catch (e) {
+    throw new Error(`Sucursal ${idsucursal}: ${mensajeError(e)}`);
+  }
 }
 
 // ── Entrada ───────────────────────────────────────────────────────────────────
@@ -337,7 +331,6 @@ async function escribirSucursal(
  * (simulación). `onPaso` informa el avance (0–100) para la pantalla.
  */
 export async function ejecutarReclasificacion(
-  admin: SupabaseClient,
   opts: {
     trimestre: string;
     aplicar: boolean;
@@ -351,7 +344,7 @@ export async function ejecutarReclasificacion(
   paso('Leyendo el padrón y la base del trimestre', 5);
   const [padron, baseSuc] = await Promise.all([
     leerPadronActivos(),
-    leerBaseSucursales(admin, trimestre),
+    leerBaseSucursales(trimestre),
   ]);
   if (baseSuc.length === 0) throw new Error(`No hay base de sucursales cargada para ${trimestre}.`);
 
@@ -359,7 +352,7 @@ export async function ejecutarReclasificacion(
   if (sucursales.includes(SUCURSAL_ID_DROGUERIA)) {
     throw new Error('La droguería apareció en base_productos: revisar antes de seguir.');
   }
-  const cantidades = await leerCantidades(admin, trimestre, sucursales);
+  const cantidades = await leerCantidades(trimestre, sucursales);
 
   paso('Calculando categorías y recorrido', 25);
   const { fechainicio: fechaInicio, fechafin: fechaFin } = baseSuc[0];
@@ -371,7 +364,6 @@ export async function ejecutarReclasificacion(
   }
 
   const nuevasCantidades = await calcularCantidades(
-    admin,
     trimestre,
     finales.map((f) => ({ idsucursal: f.idsucursal, categoriamacro: f.categoriamacro as CategoriaMacro })),
     fechaInicio,
@@ -437,25 +429,23 @@ export async function ejecutarReclasificacion(
   // ── Escritura ──
   for (const [i, p] of planes.entries()) {
     paso(`Guardando la sucursal ${p.idsucursal}`, 40 + Math.round((i / planes.length) * 50));
-    const r = await escribirSucursal(admin, trimestre, p.idsucursal, p.cambios);
+    const r = await escribirSucursal(trimestre, p.idsucursal, p.cambios);
     resumen.filasEscritas += r.actualizadas;
     resumen.retenidas += r.salteadas;
   }
 
   // Las cantidades se recalculan con lo que quedó escrito (por si algo quedó retenido).
   paso('Recalculando las cantidades diarias', 92);
-  const baseFinal = await leerBaseSucursales(admin, trimestre);
+  const baseFinal = await leerBaseSucursales(trimestre);
   const cantidadesFinales = await calcularCantidades(
-    admin,
     trimestre,
     baseFinal.map((f) => ({ idsucursal: f.idsucursal, categoriamacro: f.categoriamacro as CategoriaMacro })),
     fechaInicio,
     fechaFin
   );
   resumen.cantidadesGuardadas = await guardarCantidades(
-    admin,
     trimestre,
-    await leerCantidades(admin, trimestre, sucursales),
+    await leerCantidades(trimestre, sucursales),
     cantidadesFinales
   );
 
@@ -466,7 +456,6 @@ export async function ejecutarReclasificacion(
 
 /** Vuelve a poner la categoría, el orden y las cantidades diarias de un respaldo. */
 export async function restaurarReclasificacion(
-  admin: SupabaseClient,
   archivo: string,
   log: (linea: string) => void = () => {}
 ): Promise<void> {
@@ -474,7 +463,7 @@ export async function restaurarReclasificacion(
   log(`Restaurando ${respaldo.trimestre} desde ${archivo} (respaldo del ${respaldo.creado})`);
 
   for (const [idsucursal, filas] of Object.entries(respaldo.sucursales)) {
-    const r = await escribirSucursal(admin, respaldo.trimestre, Number(idsucursal), filas);
+    const r = await escribirSucursal(respaldo.trimestre, Number(idsucursal), filas);
     log(
       `  sucursal ${idsucursal}: ${r.actualizadas} filas` +
         (r.salteadas ? `, ${r.salteadas} retenidas por inventario abierto` : '')
@@ -482,9 +471,8 @@ export async function restaurarReclasificacion(
   }
 
   const sucursales = Object.keys(respaldo.sucursales).map(Number);
-  const actuales = await leerCantidades(admin, respaldo.trimestre, sucursales);
+  const actuales = await leerCantidades(respaldo.trimestre, sucursales);
   const r = await guardarCantidades(
-    admin,
     respaldo.trimestre,
     actuales,
     respaldo.cantidades.map((c) => ({

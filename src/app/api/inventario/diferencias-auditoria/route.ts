@@ -1,4 +1,3 @@
-import { createAdminClient } from '@/lib/supabase/server';
 import { getOperadorSession } from '@/lib/auth/session';
 import { requirePermission } from '@/lib/auth/rbac';
 import {
@@ -51,11 +50,10 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const admin = await createAdminClient();
   const pagination = parsePaginationParams(searchParams);
 
   try {
-    const resumen = await cargarDiferenciasResumenPeriodo(admin, {
+    const resumen = await cargarDiferenciasResumenPeriodo({
       sucursalId: sucursalNum,
       desde: desdeActual,
       hasta: hastaActual,

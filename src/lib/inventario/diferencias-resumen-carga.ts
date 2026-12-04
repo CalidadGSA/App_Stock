@@ -1,4 +1,4 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { query } from '@/lib/db/app-db';
 import { getPadronPorProductos } from '@/lib/padron-final-db';
 import { getPreciosAlfabetaPlexdrPorFecha } from '@/lib/legacy-db/plexdr-precios';
 import { valorDiferencia } from '@/lib/inventario/diferencia-valorizada';
@@ -160,7 +160,6 @@ export type CargarDiferenciasResumenResult = {
 };
 
 export async function cargarDiferenciasResumenPeriodo(
-  admin: SupabaseClient,
   opts: CargarDiferenciasResumenOpts
 ): Promise<CargarDiferenciasResumenResult> {
   const {
@@ -197,67 +196,60 @@ export async function cargarDiferenciasResumenPeriodo(
 
   const { desdeIso, hastaIso } = rangoFechasArgentinaIso(desde, hasta);
 
-  const selectSucursal = consolidado
-    ? 'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_registro, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, ajustado, excluida_metricas, excluida_motivo, __EDITADO__controles_inventario!inner(id, fecha_inicio, fecha_fin, sucursal_id, estado, origen, tipo, descripcion, usuario_id, operadores(nombrecompleto), sucursales(nombrefantasia))'
-    : 'id, control_id, producto_id_sistema, codigo_barras, descripcion, presentacion, laboratorio, fecha_registro, stock_sist_cajas, stock_sist_unidades, stock_real_cajas, stock_real_unidades, con_diferencias, ajustado, excluida_metricas, excluida_motivo, __EDITADO__controles_inventario!inner(id, fecha_inicio, fecha_fin, sucursal_id, estado, origen, tipo, descripcion, usuario_id, operadores(nombrecompleto))';
-
   const tipoDb = String(tipoControl ?? '').trim();
   const termBusqueda = normalizarTextoBusqueda(busqueda).trim();
 
-  // Sin la migración 049 no existen las columnas de edición: se reintenta sin ellas.
-  let columnasEdicion = true;
-  const buildQuery = () => {
-    let q = admin
-      .from('controles_inventario_detalle')
-      .select(selectSucursal.replace('__EDITADO__', columnasEdicion ? 'editado_por, editado_at, ' : ''))
-      .eq('controles_inventario.estado', 'cerrado')
-      .gte('controles_inventario.fecha_fin', desdeIso)
-      .lte('controles_inventario.fecha_fin', hastaIso);
-
-    if (soloDiferencias) {
-      q = q.eq('con_diferencias', 1);
-    } else if (!termBusqueda) {
-      // Solo líneas contadas. Si hay búsqueda textual, el `.or` de búsqueda
-      // no puede coexistir con otro `.or` en PostgREST; se filtra en memoria.
-      q = q.or('stock_real_cajas.not.is.null,stock_real_unidades.not.is.null');
-    }
-
-    if (consolidado) {
-      if (sucursalFiltro != null && sucursalFiltro > 0) {
-        q = q.eq('controles_inventario.sucursal_id', sucursalFiltro);
-      }
-    } else {
-      q = q.eq('controles_inventario.sucursal_id', sucursalId!);
-    }
-    if (tipoDb) q = q.eq('controles_inventario.tipo', tipoDb);
-    if (termBusqueda) {
-      const term = termBusqueda.replace(/[%_\\]/g, (c) => `\\${c}`);
-      const like = `%${term}%`;
-      q = q.or(
-        `codigo_barras.ilike.${like},descripcion.ilike.${like},presentacion.ilike.${like},laboratorio.ilike.${like},producto_id_sistema.ilike.${like}`
-      );
-    }
-    return q;
-  };
-
-  const acumulado: unknown[] = [];
-  const chunkSize = 1000;
-  let chunkOffset = 0;
-  while (true) {
-    const { data, error } = await buildQuery()
-      .order('fecha_registro', { ascending: false })
-      .range(chunkOffset, chunkOffset + chunkSize - 1);
-    if (error && columnasEdicion && error.message.includes('editado_')) {
-      columnasEdicion = false;
-      continue;
-    }
-    if (error) throw new Error(error.message);
-    const batch = data ?? [];
-    acumulado.push(...batch);
-    if (batch.length < chunkSize) break;
-    chunkOffset += chunkSize;
+  const params: unknown[] = [desdeIso, hastaIso];
+  const where = [`c.estado = 'cerrado'`, 'c.fecha_fin >= $1::timestamptz', 'c.fecha_fin <= $2::timestamptz'];
+  if (soloDiferencias) {
+    where.push('d.con_diferencias = 1');
+  } else {
+    // Solo líneas contadas.
+    where.push('(d.stock_real_cajas is not null or d.stock_real_unidades is not null)');
   }
-  const rawRows = acumulado;
+  if (consolidado) {
+    if (sucursalFiltro != null && sucursalFiltro > 0) {
+      params.push(sucursalFiltro);
+      where.push(`c.sucursal_id = $${params.length}`);
+    }
+  } else {
+    params.push(sucursalId);
+    where.push(`c.sucursal_id = $${params.length}`);
+  }
+  if (tipoDb) {
+    params.push(tipoDb);
+    where.push(`c.tipo = $${params.length}`);
+  }
+  if (termBusqueda) {
+    const term = termBusqueda.replace(/[%_\\]/g, (c) => `\\${c}`);
+    params.push(`%${term}%`);
+    const p = `$${params.length}`;
+    where.push(
+      `(d.codigo_barras ilike ${p} or d.descripcion ilike ${p} or d.presentacion ilike ${p} or d.laboratorio ilike ${p} or d.producto_id_sistema ilike ${p})`
+    );
+  }
+
+  const embedSucursal = consolidado
+    ? `, 'sucursales', (select json_build_object('nombrefantasia', s.nombrefantasia) from sucursales s where s.sucursal = c.sucursal_id)`
+    : '';
+  const rawRows = await query(
+    `select d.id, d.control_id, d.producto_id_sistema, d.codigo_barras, d.descripcion, d.presentacion,
+            d.laboratorio, d.fecha_registro, d.stock_sist_cajas, d.stock_sist_unidades, d.stock_real_cajas,
+            d.stock_real_unidades, d.con_diferencias, d.ajustado, d.excluida_metricas, d.excluida_motivo,
+            d.editado_por, d.editado_at,
+            json_build_object(
+              'id', c.id, 'fecha_inicio', c.fecha_inicio, 'fecha_fin', c.fecha_fin, 'sucursal_id', c.sucursal_id,
+              'estado', c.estado, 'origen', c.origen, 'tipo', c.tipo, 'descripcion', c.descripcion,
+              'usuario_id', c.usuario_id,
+              'operadores', (select json_build_object('nombrecompleto', o.nombrecompleto)
+                               from operadores o where o.idoperador = c.usuario_id)${embedSucursal}
+            ) as controles_inventario
+       from controles_inventario_detalle d
+       join controles_inventario c on c.id = d.control_id
+      where ${where.join(' and ')}
+      order by d.fecha_registro desc, d.id`,
+    params
+  );
 
   const idsEditores = Array.from(
     new Set(
@@ -268,16 +260,16 @@ export async function cargarDiferenciasResumenPeriodo(
   );
   const nombresEditores = new Map<number, string>();
   if (idsEditores.length > 0) {
-    const { data: ops } = await admin
-      .from('operadores')
-      .select('idoperador, nombrecompleto')
-      .in('idoperador', idsEditores);
-    for (const o of ops ?? []) {
+    const ops = await query<{ idoperador: number; nombrecompleto: string | null }>(
+      'select idoperador, nombrecompleto from operadores where idoperador = any($1::int[])',
+      [idsEditores]
+    );
+    for (const o of ops) {
       nombresEditores.set(Number(o.idoperador), String(o.nombrecompleto ?? '').trim());
     }
   }
 
-  const periodosAjustados = await cargarPeriodosAjustados(admin, {
+  const periodosAjustados = await cargarPeriodosAjustados({
     sucursalId: consolidado ? (sucursalFiltro != null && sucursalFiltro > 0 ? sucursalFiltro : undefined) : sucursalId,
     desde,
     hasta,
