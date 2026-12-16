@@ -2,22 +2,41 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Activity, RefreshCw, Users } from 'lucide-react';
+import { Activity, ChevronDown, RefreshCw, Users } from 'lucide-react';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { PageSpinner } from '@/components/ui/spinner';
 import { PRESENCE_ADMIN_POLL_INTERVAL_MS } from '@/lib/auth/presence';
 import type { HistorialMantenimientoRow } from '@/app/api/admin/historial-mantenimiento/route';
+import type { UsuarioConectado } from '@/app/api/admin/usuarios-conectados/route';
 import { formatDateTime, formatDate } from '@/lib/utils';
+
+function aplicarConectados(
+  json: { conectados?: unknown; operadores?: unknown },
+  setConectados: (n: number) => void,
+  setOperadores: (ops: UsuarioConectado[]) => void
+) {
+  const ops = Array.isArray(json.operadores)
+    ? (json.operadores as UsuarioConectado[]).filter(
+        (o) => o && typeof o.idoperador === 'number' && typeof o.nombrecompleto === 'string'
+      )
+    : [];
+  setOperadores(ops);
+  setConectados(
+    typeof json.conectados === 'number' ? json.conectados : ops.length
+  );
+}
 
 export default function RendimientoAdminPage() {
   const router = useRouter();
   const [conectados, setConectados] = useState<number | null>(null);
+  const [operadoresConectados, setOperadoresConectados] = useState<UsuarioConectado[]>([]);
   const [historial, setHistorial] = useState<HistorialMantenimientoRow[]>([]);
   const [fechaDia, setFechaDia] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
+  const [listaAbierta, setListaAbierta] = useState(false);
 
   const cargar = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -46,9 +65,7 @@ export default function RendimientoAdminPage() {
           throw new Error(jsonHistorial.error ?? 'Error al cargar historial de mantenimiento');
         }
 
-        setConectados(
-          typeof jsonConectados.conectados === 'number' ? jsonConectados.conectados : 0
-        );
+        aplicarConectados(jsonConectados, setConectados, setOperadoresConectados);
         setHistorial((jsonHistorial.data ?? []) as HistorialMantenimientoRow[]);
         setFechaDia(String(jsonHistorial.fecha ?? ''));
       } catch (e) {
@@ -72,8 +89,8 @@ export default function RendimientoAdminPage() {
           const res = await fetch('/api/admin/usuarios-conectados');
           if (res.status === 403) return;
           const json = await res.json().catch(() => ({}));
-          if (res.ok && typeof json.conectados === 'number') {
-            setConectados(json.conectados);
+          if (res.ok) {
+            aplicarConectados(json, setConectados, setOperadoresConectados);
           }
         } catch {
           // Mantener último valor.
@@ -129,18 +146,58 @@ export default function RendimientoAdminPage() {
                 Operadores con actividad en los últimos 3 minutos
               </p>
             </CardHeader>
-            <CardContent>
-              <div className="flex items-center gap-3 rounded-lg border border-blue-200 bg-blue-50 px-4 py-4 dark:border-blue-900 dark:bg-blue-950/30">
-                <Users className="h-8 w-8 text-blue-600 dark:text-blue-400" />
-                <div>
+            <CardContent className="space-y-3">
+              <button
+                type="button"
+                onClick={() => setListaAbierta((v) => !v)}
+                aria-expanded={listaAbierta}
+                className="flex w-full items-center gap-3 rounded-lg border border-blue-200 bg-blue-50 px-4 py-4 text-left transition-colors hover:bg-blue-100/80 dark:border-blue-900 dark:bg-blue-950/30 dark:hover:bg-blue-950/50"
+              >
+                <Users className="h-8 w-8 shrink-0 text-blue-600 dark:text-blue-400" />
+                <div className="min-w-0 flex-1">
                   <p className="text-3xl font-semibold tabular-nums text-blue-800 dark:text-blue-200">
                     {conectados == null ? '—' : conectados}
                   </p>
                   <p className="text-xs text-blue-700/80 dark:text-blue-300/80">
                     conectados ahora
+                    {operadoresConectados.length > 0
+                      ? listaAbierta
+                        ? ' · ocultar nombres'
+                        : ' · ver quiénes'
+                      : ''}
                   </p>
                 </div>
-              </div>
+                {operadoresConectados.length > 0 ? (
+                  <ChevronDown
+                    className={`h-5 w-5 shrink-0 text-blue-600 transition-transform dark:text-blue-400 ${
+                      listaAbierta ? 'rotate-180' : ''
+                    }`}
+                  />
+                ) : null}
+              </button>
+              {listaAbierta ? (
+                operadoresConectados.length > 0 ? (
+                  <ul className="divide-y divide-gray-100 rounded-lg border border-gray-200 dark:divide-gray-800 dark:border-gray-800">
+                    {operadoresConectados.map((op) => (
+                      <li
+                        key={op.idoperador}
+                        className="flex items-center justify-between gap-3 px-3 py-2 text-sm"
+                      >
+                        <span className="truncate font-medium text-gray-900 dark:text-gray-100">
+                          {op.nombrecompleto}
+                        </span>
+                        <span className="shrink-0 text-xs tabular-nums text-gray-500 dark:text-gray-400">
+                          {formatDateTime(op.last_seen_at)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-sm text-gray-500 dark:text-gray-400">
+                    Nadie conectado en este momento.
+                  </p>
+                )
+              ) : null}
             </CardContent>
           </Card>
 

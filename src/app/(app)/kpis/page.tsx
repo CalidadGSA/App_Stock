@@ -350,7 +350,7 @@ function KpisMensualesContenido() {
                       (d.controlado.sin_valorizar > 0
                         ? ` · ${d.controlado.sin_valorizar} sin valorizar`
                         : '')
-                    : 'Falta aplicar la migración 033 en Supabase.'}
+                    : 'Falta aplicar la migración 033 en la base gestionstock.'}
                 </p>
               </div>
 

@@ -90,6 +90,21 @@ export function macroDesdeCategoriaStock(categoriastock: unknown): CategoriaMacr
   return MACRO_POR_CATEGORIA_STOCK_NORMALIZADA.get(normalizarTexto(categoriastock)) ?? 'Sin padron';
 }
 
+/** Categorías que los inventarios abren como Farma pero en vencimientos se tratan como Bienestar. */
+const BIENESTAR_SOLO_EN_VENCIMIENTOS = new Set(
+  ['NUTRICION', 'NUTRICION DEPORTIVA'].map(normalizarTexto)
+);
+
+/**
+ * Categoría macro para vencimientos: filtro «Cat. macro» de Por vencer y días de anticipación de
+ * Para devolver. Igual que `macroDesdeCategoriaStock`, salvo nutrición y nutrición deportiva, que
+ * acá son Bienestar. Los inventarios NO usan esta función.
+ */
+export function macroVencimientosDesdeCategoriaStock(categoriastock: unknown): CategoriaMacro {
+  if (BIENESTAR_SOLO_EN_VENCIMIENTOS.has(normalizarTexto(categoriastock))) return 'Bienestar';
+  return macroDesdeCategoriaStock(categoriastock);
+}
+
 /** ¿La categoría está en la tabla? Para avisar de valores nuevos que caen en «Sin padrón». */
 export function esCategoriaStockConocida(categoriastock: unknown): boolean {
   return MACRO_POR_CATEGORIA_STOCK_NORMALIZADA.has(normalizarTexto(categoriastock));

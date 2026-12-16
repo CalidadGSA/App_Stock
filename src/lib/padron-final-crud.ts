@@ -9,6 +9,7 @@ import {
   origenPadronSincronizado,
   type OrigenPadronSincronizado,
 } from '@/lib/padron-columnas-sincronizadas';
+import { normalizarColumnasCompra } from '@/lib/padron/droguerias-compra-db';
 
 export type PadronColumnMeta = {
   name: string;
@@ -658,6 +659,8 @@ export async function updatePadronRow(
         : 'No hay campos para actualizar'
     );
   }
+  // centralizado / compra_exclusiva: validar y normalizar como la base (error claro, 400).
+  await normalizarColumnasCompra(cols, values);
 
   const setSql = cols.map((c, i) => `${quoteIdent(c)} = $${i + 1}`).join(', ');
   values.push(String(pkValue).trim());
@@ -711,6 +714,7 @@ export async function bulkUpdatePadron(
         : 'Elegí al menos una columna editable para modificar'
     );
   }
+  await normalizarColumnasCompra(cols, values);
 
   const pks = Array.from(
     new Set((params.pks ?? []).map((v) => String(v ?? '').trim()).filter(Boolean))

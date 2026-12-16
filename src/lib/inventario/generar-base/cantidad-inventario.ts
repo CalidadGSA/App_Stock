@@ -4,12 +4,16 @@
  * Es el total de la categoría repartido entre los días hábiles del trimestre. Los
  * psicotrópicos se multiplican por las vueltas configuradas para la sucursal
  * (`sucursales.vueltas_psicos`), que es lo que la app usa para medir el progreso.
+ * «Sin padrón» tiene un mínimo de 50 por día.
  */
 
 import { query } from '@/lib/db/app-db';
 import { contarDiasHabiles } from '@/lib/fechas/feriados-argentina';
 import { normalizarVueltasPsicos, VUELTAS_PSICOS_DEFAULT } from '@/lib/inventario/vueltas-psicos-sucursal';
 import type { CategoriaMacro } from '@/lib/inventario/generar-base/padron';
+
+/** Cantidad diaria mínima de «Sin padrón» (ver construirCantidadInventario). */
+export const CANTIDAD_DIARIA_MINIMA_SIN_PADRON = 50;
 
 export interface FilaCantidadInventario {
   idSucursal: number;
@@ -88,6 +92,12 @@ export function construirCantidadInventario(opts: {
     if (categoriaMacro === 'Psicotropicos') {
       const vueltas = vueltasPsicos.get(idSucursal);
       if (vueltas && vueltas > 1) cantidadDiaria = Math.ceil(cantidadDiaria * vueltas);
+    }
+
+    // «Sin padrón» se habilita recién cuando la sucursal terminó el resto de la base, casi a fin
+    // de trimestre: repartida en todos los días hábiles daría 2 o 3 por día. Se abre de a 50.
+    if (categoriaMacro === 'Sin padron') {
+      cantidadDiaria = Math.max(cantidadDiaria, CANTIDAD_DIARIA_MINIMA_SIN_PADRON);
     }
 
     filas.push({

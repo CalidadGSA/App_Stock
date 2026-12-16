@@ -5,7 +5,7 @@ import { RefreshCw } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAppNotify } from '@/components/notifications/AppNotificationProvider';
 
-/** Botón de menú (Administración) para disparar sync legacy → Supabase. Solo UI; el caller filtra rol. */
+/** Botón de menú (Administración) para disparar sync legacy → base de la app. Solo UI; el caller filtra rol. */
 export default function SidebarLegacySyncButton({
   onAfterClick,
 }: {
@@ -18,7 +18,7 @@ export default function SidebarLegacySyncButton({
     const ok = await notify.confirm({
       title: 'Sincronizar datos de la app',
       message:
-        'Se sincronizarán sucursales, operadores, medicamentos, catálogos, laboratorios y Quantio (droguería) desde legacy hacia Supabase. Puede tardar varios minutos.',
+        'Se sincronizarán sucursales, operadores, medicamentos, catálogos, laboratorios y Quantio (droguería) desde legacy hacia la base de la app. Puede tardar varios minutos.',
       confirmLabel: 'Sincronizar',
       cancelLabel: 'Cancelar',
       variant: 'warning',
@@ -68,7 +68,7 @@ export default function SidebarLegacySyncButton({
           ? 'cursor-wait border-blue-300 bg-blue-50 text-blue-900 dark:border-blue-700 dark:bg-blue-950/40 dark:text-blue-100'
           : 'border-gray-300 text-gray-700 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-800'
       )}
-      title="Sincronizar datos legacy → Supabase"
+      title="Sincronizar datos legacy → base de la app"
     >
       <RefreshCw
         className={cn(

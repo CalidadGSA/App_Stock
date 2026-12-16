@@ -7,10 +7,11 @@
  * filtros que usa la app.
  */
 
-export type BaseDatos = 'Supabase' | 'onze_center' | 'plexdr' | 'Abastecimiento';
+export type BaseDatos = 'gestionstock' | 'onze_center' | 'plexdr' | 'Abastecimiento';
 
 export const DESCRIPCION_BASE: Record<BaseDatos, string> = {
-  Supabase: 'PostgreSQL de esta app: controles de inventario y vencimientos, bases, permisos.',
+  gestionstock:
+    'PostgreSQL de esta app en DigitalOcean (base gestionstock, mismo servidor que Abastecimiento; hasta diciembre de 2026 estaba en Supabase): controles de inventario y vencimientos, bases, permisos.',
   onze_center: 'MySQL del ERP de las sucursales (Onze): stock, ventas, compras, bajas, vales, envíos.',
   plexdr: 'MySQL del ERP de Droguería Marrone (Quantio): compras y stock de la droguería.',
   Abastecimiento:
@@ -76,7 +77,7 @@ export const DICCIONARIO_DATOS: EntradaDiccionario[] = [
     indicador: 'Diferencias de inventario (sobrante, faltante, neto)',
     definicion:
       'Suma de lo guardado al cerrar cada control del mes: faltantes (dif_negativa_costo) y sobrantes (dif_positiva_costo). Neto = sobrante − faltante. Las líneas y controles con diferencia se cuentan del detalle. Los controles sin valorizar se calculan en el momento con el costo actual.',
-    bases: ['Supabase', 'onze_center'],
+    bases: ['gestionstock', 'onze_center'],
     tablas: ['controles_inventario', 'controles_inventario_detalle', 'onze_center.medicamentos (costo)'],
     criterios: [
       'Mes de una diferencia de inventario',
@@ -101,7 +102,7 @@ export const DICCIONARIO_DATOS: EntradaDiccionario[] = [
     indicador: 'Valorizado de lo inventariado',
     definicion:
       'Stock teórico a costo de todas las líneas contadas en los controles cerrados del mes (con o sin diferencia). Es el denominador de «Faltante / inventariado».',
-    bases: ['Supabase'],
+    bases: ['gestionstock'],
     tablas: ['controles_inventario'],
     criterios: ['Mes de una diferencia de inventario', 'Valorización guardada por control'],
     query: `SELECT COUNT(*) AS controles,
@@ -120,7 +121,7 @@ export const DICCIONARIO_DATOS: EntradaDiccionario[] = [
     indicador: 'Faltante / inventariado y Neto / inventariado',
     definicion:
       'Faltante / inventariado = faltante ÷ valorizado de lo inventariado. Neto / inventariado = |neto| ÷ valorizado de lo inventariado. Los dos en %.',
-    bases: ['Supabase'],
+    bases: ['gestionstock'],
     tablas: ['controles_inventario'],
     query: `faltante_sobre_inventariado = SUM(dif_negativa_costo) / SUM(stock_controlado_costo) * 100
 neto_sobre_inventariado     = ABS(SUM(dif_positiva_costo) - SUM(dif_negativa_costo))
@@ -134,7 +135,7 @@ neto_sobre_inventariado     = ABS(SUM(dif_positiva_costo) - SUM(dif_negativa_cos
     indicador: 'Stock valorizado (cierre del mes)',
     definicion:
       'Existencias positivas de la sucursal × costo de lista (y a costo PPP). Onze solo tiene el stock actual: para un mes pasado se usa la foto guardada al cerrarlo (kpi_stock_valorizado_mensual, cron diario a las 00:00). Si no hay foto, se muestra el stock actual como aproximado.',
-    bases: ['onze_center', 'Supabase'],
+    bases: ['onze_center', 'gestionstock'],
     tablas: ['onze_center.stock', 'onze_center.medicamentos', 'kpi_stock_valorizado_mensual'],
     query: `SELECT s.Sucursal,
        COUNT(*) AS productos,
@@ -223,7 +224,7 @@ perdidas_sobre_facturacion = SUM(valor_pvp de bajas B clase 'perdida') / factura
     indicador: 'Avance de inventario del trimestre',
     definicion:
       'Productos de la base del trimestre ya inventariados ÷ total de la base, por categoría macro. Psicotrópicos: se cuentan vueltas (total = productos × vueltas configuradas; inventariados = suma de vecesinventariado). Esperado = días hábiles transcurridos ÷ días hábiles del trimestre. En meses pasados se usa la foto guardada.',
-    bases: ['Supabase'],
+    bases: ['gestionstock'],
     tablas: ['base_productos', 'base_productos_drogueria (sucursal 13)', 'vueltas de psicotrópicos por sucursal'],
     query: `-- admin_progreso_base_productos(:trimestre)   (migración 030)
 SELECT bp.idsucursal,
@@ -245,7 +246,7 @@ SELECT bp.idsucursal,
     indicador: 'Avance, Esperado y Desvío',
     definicion:
       'Avance = inventariados ÷ total de la base del trimestre (todas las macros). Esperado = días hábiles transcurridos del trimestre hasta el fin del mes elegido (o hoy) ÷ días hábiles del trimestre. Desvío = avance − esperado, en puntos. Mes en curso: base_productos de hoy. Mes pasado: foto en kpi_avance_inventario_mensual (si falta, avance actual marcado como aproximado).',
-    bases: ['Supabase'],
+    bases: ['gestionstock'],
     tablas: ['base_productos', 'kpi_avance_inventario_mensual'],
     query: `Mes actual: admin_progreso_base_productos (igual que KPIs).
 Mes pasado: SELECT por_macro FROM kpi_avance_inventario_mensual WHERE ym = :ym.
@@ -259,7 +260,7 @@ desvio = avance_pct - esperado_pct`,
     indicador: 'Faltantes $, Falt. % y s/ stock total',
     definicion:
       'Faltantes $ = suma de dif_negativa_costo de los controles cerrados del mes. Falt. % = faltantes ÷ valorizado de lo inventariado (mismo número que KPIs mensuales). s/ stock total = faltantes ÷ stock valorizado del mes: foto en kpi_stock_valorizado_mensual si el mes ya pasó; stock actual si está en curso o no hay foto (aproximado).',
-    bases: ['Supabase', 'onze_center'],
+    bases: ['gestionstock', 'onze_center'],
     tablas: ['controles_inventario', 'kpi_stock_valorizado_mensual', 'onze_center.stock'],
     criterios: ['Valorización guardada por control', 'Mes de una diferencia de inventario'],
     query: `SELECT sucursal_id,
@@ -364,11 +365,11 @@ SELECT IDEnvio, IDProducto, Cantidad, Unidades, UltimoCosto
     indicador: 'Facturas cargadas con diferencia',
     definicion:
       'Comprobantes de compra emitidos en los últimos 21 días con al menos un producto cuyo recibido (CantidadRecibida) es distinto de lo facturado (Cantidad). No cuentan los packs recibidos por unidad: el pack se deduce del historial de 365 días (múltiplo exacto ×6 o más que se repite al menos 2 veces). Tampoco cuentan las facturas descartadas a mano. «Cargó» = usuario del ERP que cargó la compra.',
-    bases: ['onze_center', 'plexdr', 'Supabase', 'Abastecimiento'],
+    bases: ['onze_center', 'plexdr', 'gestionstock', 'Abastecimiento'],
     tablas: [
       'onze_center.stocklotes + comprascabecera + proveedores + operadores',
       'plexdr.compraslineas + comprascabecera + proveedores + usuarios',
-      'facturas_carga_descartadas (Supabase)',
+      'facturas_carga_descartadas (gestionstock)',
       'padron_final.proveedormarrone (Abastecimiento)',
     ],
     criterios: ['Fechas en los ERP'],
@@ -434,7 +435,7 @@ tasa = quiebres / COUNT(líneas con minimo > 0 y no baja rotación)`,
     indicador: 'Productos inventariados, líneas con diferencia y vencimientos',
     definicion:
       'Por sucursal y mes: productos distintos contados en controles cerrados, líneas con diferencia (sin productos excluidos ni líneas excluidas a mano), vencimientos cargados y unidades vendidas de productos por vencer.',
-    bases: ['Supabase'],
+    bases: ['gestionstock'],
     tablas: [
       'controles_inventario, controles_inventario_detalle',
       'controles_vencimientos, controles_vencimientos_detalle',
@@ -456,7 +457,7 @@ vv:   SUM(cantidad_vendida) de vencimientos_detalle_ventas con created_at en el 
     indicador: 'Diferencias valorizadas (positivas, negativas, neto)',
     definicion:
       'Por sucursal: suma de lo guardado al cerrar cada control del mes (dif_positiva_costo y dif_negativa_costo), igual que KPIs mensuales y el tablero, así los tres dan lo mismo. Las líneas con diferencia se cuentan del detalle; los controles sin valorizar se calculan en el momento con el costo actual. El listado línea por línea («Diferencias en cajas») sí valoriza cada línea con el costo actual, porque el monto guardado es por control.',
-    bases: ['Supabase', 'onze_center'],
+    bases: ['gestionstock', 'onze_center'],
     tablas: ['controles_inventario', 'controles_inventario_detalle', 'onze_center.medicamentos'],
     criterios: [
       'Mes de una diferencia de inventario',
@@ -522,7 +523,7 @@ vv:   SUM(cantidad_vendida) de vencimientos_detalle_ventas con created_at en el 
     indicador: 'Avance por trimestre, productos con diferencia y vencimientos',
     definicion:
       'Por sucursal y trimestre: avance de la base (igual que KPIs), productos distintos con diferencia en controles de sucursal y de auditoría (por separado), productos cargados en vencimientos y métricas de vencidos.',
-    bases: ['Supabase'],
+    bases: ['gestionstock'],
     tablas: ['base_productos', 'controles_inventario(_detalle)', 'controles_vencimientos(_detalle)'],
     criterios: ['Productos baratos', 'Diferencias excluidas a mano'],
     query: `-- admin_progreso_base_productos(:trimestre)                         (avance)
@@ -544,7 +545,7 @@ SELECT ci.sucursal_id, COUNT(DISTINCT d.producto_id_sistema)
     indicador: 'Productos con más diferencias',
     definicion:
       'Ranking de productos que más veces aparecieron con diferencia en controles cerrados del período: veces, controles, faltantes, sobrantes y diferencia acumulada. Se valoriza con el costo actual de onze_center.',
-    bases: ['Supabase', 'onze_center'],
+    bases: ['gestionstock', 'onze_center'],
     tablas: ['controles_inventario', 'controles_inventario_detalle', 'onze_center.medicamentos'],
     criterios: ['Diferencias excluidas a mano', 'Valorización de una diferencia'],
     query: `-- admin_incidencias_productos(:desde, :hasta, :sucursal, :limite)   (migración 044)
@@ -569,7 +570,7 @@ SELECT ci.sucursal_id, d.producto_id_sistema,
     indicador: 'Líneas con diferencia, monto y estado del ajuste',
     definicion:
       'Pantalla operativa: lista las líneas con diferencia de controles cerrados de la sucursal en el período (por defecto 60 días), con su monto a PVP del día del control (no el de hoy) y si están ajustadas o pendientes. Si el producto no tiene precio en Plex el monto queda vacío. Muestra todos los productos, incluidas las diferencias excluidas de KPIs (marcadas), pero estas no suman al monto total.',
-    bases: ['Supabase', 'plexdr'],
+    bases: ['gestionstock', 'plexdr'],
     tablas: [
       'controles_inventario',
       'controles_inventario_detalle',
@@ -598,7 +599,7 @@ SELECT pc.PrecioAlfabeta
     indicador: 'Monto total por vencer',
     definicion:
       'Cajas que quedan de los productos cargados en vencimientos × PVP de hoy (última lista de Plex). Usa el precio actual porque es mercadería que todavía está a la venta. Los productos sin precio en Plex no suman.',
-    bases: ['Supabase', 'plexdr'],
+    bases: ['gestionstock', 'plexdr'],
     tablas: ['controles_vencimientos', 'controles_vencimientos_detalle', 'plexdr.productoscostos'],
     query: `-- PVP vigente (lista más reciente de cada producto)
 SELECT pc.IDProducto, MAX(pc.PrecioAlfabeta) AS precio
@@ -609,5 +610,29 @@ SELECT pc.IDProducto, MAX(pc.PrecioAlfabeta) AS precio
  GROUP BY pc.IDProducto;
 -- monto_total = SUM(precio × cantidad restante)`,
     codigo: 'src/lib/vencimientos-por-vencer-list.ts · src/lib/legacy-db/plexdr-precios.ts',
+  },
+  {
+    id: 'padron-compra-centralizado-exclusiva',
+    pantalla: 'Padrón productos',
+    ruta: '/admin/padron-productos',
+    indicador: 'Compra: centralizado y compra exclusiva',
+    definicion:
+      'Columnas de padron_final que define la app de Abastecimiento (desde el 09/12/2026) y que acá se editan en el editor, la edición masiva y la importación de Excel. centralizado: S = se compra por la app de Abastecimiento (por defecto); N = no entra al pedido calculado ni se puede sugerir o agregar a mano (sí se mueve en distribuciones). compra_exclusiva: TODAS (por defecto) o uno o más códigos de droguería separados por coma; si ninguna de esas tiene stock, no se pide en otra. El orden de los códigos no importa.',
+    bases: ['Abastecimiento'],
+    tablas: ['padron_final', 'droguerias_codigo_compra'],
+    criterios: [
+      'La base valida y normaliza con el trigger trg_padron_final_validar_compra: mayúsculas y solo A-Z / 0-9 (se descartan espacios y signos; una letra acentuada también se descarta, así que «Cofarmén» es inválido), alias → código principal, sin repetidos; vacío → S / TODAS. Un valor inválido rechaza el INSERT/UPDATE (SQLSTATE 23514).',
+      'La app repite esa validación antes de guardar para avisar con claridad; en la importación, un código inválido queda como error de la vista previa y no frena el resto.',
+      'Códigos válidos (y alias): los de droguerias_codigo_compra, que se administran en Abastecimiento → Parámetros droguerías. La app los relee cada minuto.',
+      'Un producto que pasa a centralizado = N deja de calcularse en el pedido desde la corrida diaria de las 3:00.',
+    ],
+    query: `-- Códigos de droguería válidos
+SELECT nombre, codigo, alias FROM droguerias_codigo_compra ORDER BY nombre;
+
+-- Productos que no se compran por la app o con compra exclusiva
+SELECT idproducto, producto, presentacion, centralizado, compra_exclusiva
+  FROM padron_final
+ WHERE centralizado = 'N' OR compra_exclusiva <> 'TODAS';`,
+    codigo: 'src/lib/padron/compra-droguerias.ts · src/lib/padron/droguerias-compra-db.ts',
   },
 ];

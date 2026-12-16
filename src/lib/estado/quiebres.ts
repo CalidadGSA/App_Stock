@@ -10,6 +10,11 @@
  * - Stock negativo: stock < 0. Es otra alerta (error de inventario), no es quiebre.
  * - Excluido por Compras (`excluido_pedido` con la alerta de exclusión, no HOSPI): sus quiebres se
  *   listan al final con badge y no cuentan en el indicador ni en la tasa.
+ * - No centralizado (`padron_final.centralizado = 'N'`: no se compra por la app de Abastecimiento):
+ *   igual que los excluidos por Compras, con su propio badge. Se toma de la marca del pedido
+ *   (`excluido_pedido` + alerta «No centralizado…»), no del padrón: el histórico no cambia si el
+ *   producto vuelve a S y coincide con Abastecimiento el día del cambio.
+ * - HOSPI (`excluido_pedido` con alerta «Hospitalario…»): ni se lista ni cuenta.
  * - Acción comercial: badge informativo; no cambia qué es quiebre ni el conteo.
  */
 
@@ -79,8 +84,13 @@ export type LineaQuiebre = {
   /** Stock de la droguería (Marrone) en cajas; ver `stock_marrone_fuente`. */
   stock_marrone: number | null;
   tipo: TipoAlertaStock;
-  /** Excluido del pedido por Compras (no HOSPI): se lista al final y no cuenta en el indicador. */
+  /**
+   * Se lista al final y no cuenta en el indicador: excluido del pedido por Compras o producto no
+   * centralizado (ver `no_centralizado`). Los HOSPI no llegan a la lista.
+   */
   excluido: boolean;
+  /** No se compra por la app de Abastecimiento (`centralizado = N` al calcular el pedido). */
+  no_centralizado: boolean;
   /** Regla de exclusión vigente hoy para la sucursal (puede existir aunque `excluido` sea false). */
   exclusion: ExclusionPedido | null;
   /** Acción comercial vigente o aplicada en el cálculo; solo informativa. */
@@ -123,7 +133,7 @@ export type QuiebresSucursal = {
   lineas: LineaQuiebre[];
   quiebres: number;
   baja_rotacion: number;
-  /** Quiebres de productos excluidos por Compras: se listan, no cuentan («116 + 25 excl.»). */
+  /** Quiebres excluidos por Compras o no centralizados: se listan, no cuentan («116 + 25 excl.»). */
   quiebres_excluidos: number;
   baja_rotacion_excluidos: number;
   stock_negativo: number;
@@ -167,6 +177,13 @@ const SQL_MINIMO_RELEVANTE = `
  */
 const SQL_EXCLUIDO_COMPRAS = `(COALESCE(d.excluido_pedido, FALSE) = TRUE
   AND COALESCE(d.alertas, '') LIKE '%Excluido de pedido (config admin)%')`;
+
+/** Producto no centralizado (`padron_final.centralizado = 'N'` al calcular el pedido). */
+const SQL_NO_CENTRALIZADO = `(COALESCE(d.excluido_pedido, FALSE) = TRUE
+  AND COALESCE(d.alertas, '') LIKE '%No centralizado: no se pide desde la grilla%')`;
+
+/** Excluidas que igual se listan (al final, sin contar): Compras y no centralizados. */
+const SQL_LISTADO_APARTE = `(${SQL_EXCLUIDO_COMPRAS} OR ${SQL_NO_CENTRALIZADO})`;
 
 /** Mismo patrón que `enTransitoDeAlertas`, en PostgreSQL. */
 const SQL_TRANSITO = `COALESCE(NULLIF(substring(COALESCE(d.alertas, '') from 'tr.nsito \\(([0-9]+) u\\.\\)'), '')::int, 0)`;
@@ -241,12 +258,12 @@ async function pedidoDelDia(sucursalId: number): Promise<{
 const MOTIVO_DISCONTINUADO = /discontinuad/i;
 
 function esExcluidoDiscontinuado(l: LineaQuiebre): boolean {
-  return l.excluido && MOTIVO_DISCONTINUADO.test(l.exclusion?.motivo ?? '');
+  return l.excluido && !l.no_centralizado && MOTIVO_DISCONTINUADO.test(l.exclusion?.motivo ?? '');
 }
 
 /**
  * Quiebres, baja rotación y stock negativo de un pedido, con la tasa. Los quiebres de productos
- * excluidos por Compras se listan al final (no cuentan). Cada línea trae la exclusión y la
+ * excluidos por Compras o no centralizados se listan al final (no cuentan). Cada línea trae la exclusión y la
  * acción comercial vigentes, para los badges.
  */
 async function lineasDelPedido(
@@ -267,7 +284,8 @@ async function lineasDelPedido(
             GREATEST(0, COALESCE(d.cantidad_final, d.cantidad_sugerida, 0)) AS cantidad_sugerida,
             GREATEST(0, COALESCE(d.ultimo_precio, 0)) AS costo_unitario,
             d.cantidad_drogueria,
-            ${SQL_EXCLUIDO_COMPRAS} AS excluido,
+            ${SQL_EXCLUIDO_COMPRAS} AS excluido_compras,
+            (NOT ${SQL_EXCLUIDO_COMPRAS} AND ${SQL_NO_CENTRALIZADO}) AS no_centralizado,
             ex.motivo AS exclusion_motivo, ex.fecha_hasta AS exclusion_hasta,
             ex.created_by AS exclusion_cargada_por, (ex.fecha_hasta IS NOT NULL) AS exclusion_vigente,
             (acc.fecha_fin IS NOT NULL) AS accion_vigente,
@@ -310,11 +328,11 @@ async function lineasDelPedido(
         AND COALESCE(d.ultimo_precio, 0) > 1
         AND (
           (COALESCE(d.excluido_pedido, FALSE) = FALSE AND COALESCE(d.stock_sucursal, 0) < 0)
-          OR ((COALESCE(d.excluido_pedido, FALSE) = FALSE OR ${SQL_EXCLUIDO_COMPRAS})
+          OR ((COALESCE(d.excluido_pedido, FALSE) = FALSE OR ${SQL_LISTADO_APARTE})
               AND COALESCE(d.stock_sucursal, 0) = 0 AND ${SQL_TRANSITO} = 0
               AND COALESCE(d.stock_minimo_arr, 0) > 0)
         )
-      ORDER BY ${SQL_EXCLUIDO_COMPRAS} ASC, COALESCE(d.stock_minimo_arr, 0) DESC, LOWER(d.nombre_producto)`,
+      ORDER BY ${SQL_LISTADO_APARTE} ASC, COALESCE(d.stock_minimo_arr, 0) DESC, LOWER(d.nombre_producto)`,
     [pedidoId, sucursalId]
   );
   const { rows: tasa } = await getPadronPool().query(
@@ -355,14 +373,18 @@ async function lineasDelPedido(
       costo_estimado: Math.round(cantidad * costo * 100) / 100,
       stock_marrone: r.cantidad_drogueria == null ? null : n(r.cantidad_drogueria),
       tipo,
-      excluido: Boolean(r.excluido),
+      excluido: Boolean(r.excluido_compras) || Boolean(r.no_centralizado),
+      no_centralizado: Boolean(r.no_centralizado),
       exclusion:
-        r.excluido || r.exclusion_vigente
+        r.excluido_compras || r.exclusion_vigente
           ? {
               motivo: r.exclusion_motivo ? String(r.exclusion_motivo) : null,
               hasta: r.exclusion_hasta ? ymd(r.exclusion_hasta) : null,
               cargada_por: r.exclusion_cargada_por ? String(r.exclusion_cargada_por) : null,
-              posterior_al_calculo: !r.excluido && Boolean(r.exclusion_vigente),
+              // Regla cargada después del cálculo: cuenta hasta el próximo (salvo que ya no cuente
+              // por no centralizado).
+              posterior_al_calculo:
+                !r.excluido_compras && !r.no_centralizado && Boolean(r.exclusion_vigente),
             }
           : null,
       accion:

@@ -650,11 +650,11 @@ export async function GET(request: NextRequest) {
         detalle: msg,
         ayuda: faltaRpc
           ? [
-              'En Supabase: SQL Editor → ejecutá las migraciones del informe mensual (004, 009, 011).',
-              'Si la función ya existe pero sigue fallando: ejecutá también supabase/migrations/005_admin_informe_mensual_rpc_grants.sql (permisos EXECUTE para service_role).',
+              'En la base gestionstock: ejecutá las migraciones del informe mensual (004, 009, 011).',
+              'Si la función ya existe pero sigue fallando: ejecutá también supabase/migrations/005_admin_informe_mensual_rpc_grants.sql (permisos EXECUTE para el usuario de la app).',
             ].join(' ')
           : timeout
-            ? 'Probá de nuevo en unos segundos. Si persiste, ejecutá en Supabase la migración 026_admin_informe_mensual_statement_timeout.sql.'
+            ? 'Probá de nuevo en unos segundos. Si persiste, ejecutá en la base gestionstock la migración 026_admin_informe_mensual_statement_timeout.sql.'
             : undefined,
       },
       { status: 500 }

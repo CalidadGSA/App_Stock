@@ -58,7 +58,7 @@ export async function GET() {
 }
 
 /**
- * POST /api/admin/sync-legacy — dispara el lote legacy → Supabase (mismo que `npm run sync:now`).
+ * POST /api/admin/sync-legacy — dispara el lote legacy → base de la app (mismo que `npm run sync:now`).
  * Solo superadmin. Corre en un proceso Node hijo (evita bundler Turbopack/`createRequire`).
  */
 export async function POST() {

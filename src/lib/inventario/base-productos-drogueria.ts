@@ -63,7 +63,9 @@ export async function seleccionarIdsInventarioDiarioDrogueria(
   categoriaMacro: CategoriaMacroInventarioDiario,
   trimestreActual: string,
   objetivo: number,
-  idsExcluidos: Set<number>
+  idsExcluidos: Set<number>,
+  /** Si se pasa, marca si algún pendiente quedó afuera por estar en otro inventario abierto. */
+  stats?: { enOtroAbierto: boolean }
 ): Promise<number[]> {
   if (objetivo <= 0) return [];
 
@@ -87,7 +89,11 @@ export async function seleccionarIdsInventarioDiarioDrogueria(
       for (const row of rows) {
         if (Number(row.vecesinventariado) !== nivel) continue;
         const id = Number(row.idproducto);
-        if (!Number.isFinite(id) || vistos.has(id) || idsExcluidos.has(id)) continue;
+        if (!Number.isFinite(id) || vistos.has(id)) continue;
+        if (idsExcluidos.has(id)) {
+          if (stats) stats.enOtroAbierto = true;
+          continue;
+        }
         vistos.add(id);
         candidatos.push(id);
       }
@@ -121,7 +127,11 @@ export async function seleccionarIdsInventarioDiarioDrogueria(
     const candidatos: number[] = [];
     for (const r of baseRows) {
       const id = Number(r.idproducto);
-      if (!Number.isFinite(id) || vistos.has(id) || idsExcluidos.has(id)) continue;
+      if (!Number.isFinite(id) || vistos.has(id)) continue;
+      if (idsExcluidos.has(id)) {
+        if (stats) stats.enOtroAbierto = true;
+        continue;
+      }
       vistos.add(id);
       candidatos.push(id);
     }

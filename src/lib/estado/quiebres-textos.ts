@@ -8,8 +8,12 @@ export function ddmmaaaa(ymd: string | null): string {
   return `${d}/${m}/${y}`;
 }
 
-/** «Excluido: motivo · hasta dd/mm/aaaa (posterior al cálculo)»; null si no tiene exclusión. */
+/**
+ * «Excluido: motivo · hasta dd/mm/aaaa (posterior al cálculo)», o «No centralizado»; null si no
+ * tiene exclusión.
+ */
 export function textoExcluido(l: LineaQuiebre): string | null {
+  if (l.no_centralizado) return 'No centralizado';
   const ex = l.exclusion;
   if (!ex && !l.excluido) return null;
   const base = ex?.motivo ? `Excluido: ${ex.motivo}${ex.hasta ? ` · hasta ${ddmmaaaa(ex.hasta)}` : ''}` : 'Excluido';
@@ -17,6 +21,9 @@ export function textoExcluido(l: LineaQuiebre): string | null {
 }
 
 export function tooltipExcluido(l: LineaQuiebre): string {
+  if (l.no_centralizado) {
+    return 'No se compra por la app de Abastecimiento (centralizado = N en el padrón): no se pide desde la grilla.\nNo cuenta en el indicador de quiebres.';
+  }
   const ex = l.exclusion;
   return [
     ex?.motivo ? `Motivo: ${ex.motivo}` : null,

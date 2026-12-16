@@ -28,6 +28,11 @@ import {
 } from 'lucide-react';
 import { clientHasPermission } from '@/lib/auth/permissions-client';
 import PorVencerListMobile from '@/components/vencimientos/PorVencerListMobile';
+import {
+  montoVendidoLinea,
+  montoVendidoTrasVenta,
+  sumarMontoVendido,
+} from '@/lib/vencimientos/monto-vendido';
 import { PorVencerFiltrosPanel } from '@/components/vencimientos/PorVencerFiltrosPanel';
 import {
   PorVencerDatatableBar,
@@ -190,6 +195,8 @@ interface PorVencerItem {
   descuento_aplicado?: number | null;
   precio?: number | null;
   monto?: number | null;
+  /** Vistas de vendidos: cada venta al PVP de lista del día en que se registró. */
+  monto_vendido?: number | null;
 }
 
 export default function PorVencerPage() {
@@ -214,6 +221,7 @@ export default function PorVencerPage() {
   const [totalFilas, setTotalFilas] = useState(0);
   const [totalLineas, setTotalLineas] = useState(0);
   const [montoTotal, setMontoTotal] = useState(0);
+  const [montoVendidoTotal, setMontoVendidoTotal] = useState(0);
   const [catMacrosDisponibles, setCatMacrosDisponibles] = useState<string[]>([]);
   const [categoriasDisponibles, setCategoriasDisponibles] = useState<string[]>([]);
   const [laboratoriosDisponibles, setLaboratoriosDisponibles] = useState<string[]>([]);
@@ -274,6 +282,10 @@ export default function PorVencerPage() {
     vistaUrl === 'vendidos' || vistaUrl === 'vencidos' || vistaUrl === 'vendido_parcial'
       ? vistaUrl
       : 'por_vencer';
+  /** En las vistas de vendidos se muestra cuánto representa lo vendido (PVP × cajas vendidas). */
+  const verMontoVendido = vistaSelect === 'vendidos' || vistaSelect === 'vendido_parcial';
+  /** Liquidados: no queda nada, el monto restante siempre es $0. */
+  const verMontoRestante = vistaSelect !== 'vendidos';
 
   const catMacroFiltro = searchParams.get('cat_macro') ?? '';
   const categoriaFiltro = searchParams.get('categoria') ?? '';
@@ -489,6 +501,7 @@ export default function PorVencerPage() {
         total?: number;
         total_lineas?: number;
         montoTotal?: number;
+        montoVendidoTotal?: number;
         cat_macros?: string[];
         categorias?: string[];
         laboratorios?: string[];
@@ -502,6 +515,7 @@ export default function PorVencerPage() {
         setTotalFilas(0);
         setTotalLineas(0);
         setMontoTotal(0);
+        setMontoVendidoTotal(0);
         return;
       }
 
@@ -509,6 +523,7 @@ export default function PorVencerPage() {
       setTotalFilas(json.total ?? 0);
       setTotalLineas(json.total_lineas ?? json.total ?? 0);
       setMontoTotal(json.montoTotal ?? 0);
+      setMontoVendidoTotal(json.montoVendidoTotal ?? 0);
       setCatMacrosDisponibles(json.cat_macros ?? []);
       setCategoriasDisponibles(json.categorias ?? []);
       setLaboratoriosDisponibles(json.laboratorios ?? []);
@@ -521,6 +536,7 @@ export default function PorVencerPage() {
       setTotalFilas(0);
       setTotalLineas(0);
       setMontoTotal(0);
+      setMontoVendidoTotal(0);
     } finally {
       setLoading(false);
     }
@@ -606,6 +622,7 @@ export default function PorVencerPage() {
         'Unidades',
         'Vendido',
         'Monto',
+        'Monto vendido',
         'Descuento',
       ];
       const rows = exportItems.map((r) => {
@@ -625,6 +642,10 @@ export default function PorVencerPage() {
           Number(r.cantidad_unidades ?? 0).toFixed(0),
           Number(r.cantidad_vendida_acumulada ?? r.vendido ?? 0).toFixed(0),
           r.monto != null ? Number(r.monto).toFixed(2) : '',
+          (() => {
+            const m = montoVendidoLinea(r);
+            return m != null ? m.toFixed(2) : '';
+          })(),
           typeof r.descuento_aplicado === 'number' ? `-${Math.abs(r.descuento_aplicado)}%` : '',
         ];
       });
@@ -702,6 +723,31 @@ export default function PorVencerPage() {
     void cargarRol();
   }, []);
 
+  // Para calcular la diferencia de montos con la fila actual sin efectos dentro de setItems.
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
+  /**
+   * Aplica un cambio a una línea sin recargar y ajusta en el momento los montos del encabezado
+   * (restante y vendido) con la diferencia de esa línea.
+   */
+  function actualizarLineaYMontos(id: string, cambio: (x: PorVencerItem) => PorVencerItem) {
+    const antes = itemsRef.current.find((x) => x.id === id);
+    if (!antes) return;
+    const despues = cambio(antes);
+    const difRestante = (Number(despues.monto) || 0) - (Number(antes.monto) || 0);
+    const difVendido = (montoVendidoLinea(despues) ?? 0) - (montoVendidoLinea(antes) ?? 0);
+    setItems((prev) => prev.map((x) => (x.id === id ? despues : x)));
+    if (difRestante !== 0) setMontoTotal((t) => Math.max(0, t + difRestante));
+    if (difVendido !== 0) setMontoVendidoTotal((t) => Math.max(0, t + difVendido));
+  }
+
+  /** Monto restante de la línea después de que sus cajas cambian en `deltaCajas` (las unidades no). */
+  function montoRestanteTras(x: PorVencerItem, deltaCajas: number): number | null | undefined {
+    if (x.monto == null || x.precio == null) return x.monto;
+    return Math.max(0, Number(x.monto) + Number(x.precio) * deltaCajas);
+  }
+
   async function eliminarRegistro(id: string, cantidadDisponible: number, unidadesSueltas = 0) {
     const max = Math.max(0, Math.floor(Number(cantidadDisponible) || 0));
     const unidades = Math.max(0, Math.floor(Number(unidadesSueltas) || 0));
@@ -725,9 +771,16 @@ export default function PorVencerPage() {
           return;
         }
         invalidarCachePorVencer();
-        setItems((prev) =>
-          prev.map((x) => (x.id === id ? { ...x, cantidad: 0, cantidad_unidades: 0, vendido: 1 } : x))
-        );
+        actualizarLineaYMontos(id, (x) => ({
+          ...x,
+          cantidad: 0,
+          cantidad_unidades: 0,
+          vendido: 1,
+          // Lo que quedaba (las unidades sueltas, al PVP de hoy) pasa a vendido.
+          monto: x.monto != null ? 0 : x.monto,
+          monto_vendido:
+            x.monto_vendido != null ? x.monto_vendido + (Number(x.monto) || 0) : x.monto_vendido,
+        }));
       } catch {
         setError('Error al marcar como vendido');
       }
@@ -766,20 +819,15 @@ export default function PorVencerPage() {
       }
       const restante = Number(json.cantidad_restante ?? max - cantidad);
       invalidarCachePorVencer();
-      setItems((prev) =>
-        prev.map((x) =>
-          x.id === id
-            ? {
-                ...x,
-                cantidad: restante,
-                // Con unidades sueltas la línea sigue abierta aunque se vendan todas las cajas.
-                vendido: restante <= 0 && unidades <= 0 ? 1 : Number(x.vendido) || 0,
-                cantidad_vendida_acumulada:
-                  (Number(x.cantidad_vendida_acumulada) || 0) + cantidad,
-              }
-            : x
-        )
-      );
+      actualizarLineaYMontos(id, (x) => ({
+        ...x,
+        cantidad: restante,
+        // Con unidades sueltas la línea sigue abierta aunque se vendan todas las cajas.
+        vendido: restante <= 0 && unidades <= 0 ? 1 : Number(x.vendido) || 0,
+        cantidad_vendida_acumulada: (Number(x.cantidad_vendida_acumulada) || 0) + cantidad,
+        monto: montoRestanteTras(x, restante - (Number(x.cantidad) || 0)),
+        monto_vendido: montoVendidoTrasVenta(x, cantidad),
+      }));
     } catch {
       setError('Error al marcar como vendido');
     }
@@ -833,18 +881,17 @@ export default function PorVencerPage() {
       const restanteFinal = Number(json.cantidad_restante ?? totalLinea - nuevaVendida);
       const vendidoFlag = Number(json.vendido ?? (restanteFinal <= 0 ? 1 : 0));
       invalidarCachePorVencer();
-      setItems((prev) =>
-        prev.map((x) =>
-          x.id === detalleId
-            ? {
-                ...x,
-                cantidad: restanteFinal,
-                cantidad_vendida_acumulada: vendidaFinal,
-                vendido: vendidoFlag,
-              }
-            : x
-        )
-      );
+      actualizarLineaYMontos(detalleId, (x) => ({
+        ...x,
+        cantidad: restanteFinal,
+        cantidad_vendida_acumulada: vendidaFinal,
+        monto: montoRestanteTras(x, restanteFinal - (Number(x.cantidad) || 0)),
+        monto_vendido: montoVendidoTrasVenta(
+          x,
+          vendidaFinal - (Number(x.cantidad_vendida_acumulada) || 0)
+        ),
+        vendido: vendidoFlag,
+      }));
     } catch {
       setError('Error al ajustar la cantidad vendida');
     }
@@ -977,10 +1024,23 @@ export default function PorVencerPage() {
               <h2 className="font-semibold text-gray-900 dark:text-gray-100">Listado</h2>
               {!loading && !error && totalLineas > 0 ? (
                 <p className="text-sm text-gray-700 dark:text-gray-300">
-                  Monto restante:{' '}
-                  <span className="font-semibold tabular-nums text-gray-900 dark:text-gray-100">
-                    {formatMoneda(montoTotal)}
-                  </span>
+                  {verMontoVendido ? (
+                    <span title="PVP vigente × cajas vendidas, sobre todo el listado filtrado">
+                      Monto vendido:{' '}
+                      <span className="font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {formatMoneda(montoVendidoTotal)}
+                      </span>
+                    </span>
+                  ) : null}
+                  {verMontoVendido && verMontoRestante ? <span className="mx-2 text-gray-400">·</span> : null}
+                  {verMontoRestante ? (
+                    <>
+                      Monto restante:{' '}
+                      <span className="font-semibold tabular-nums text-gray-900 dark:text-gray-100">
+                        {formatMoneda(montoTotal)}
+                      </span>
+                    </>
+                  ) : null}
                 </p>
               ) : null}
             </div>
@@ -1018,7 +1078,7 @@ export default function PorVencerPage() {
         <CardContent className={DATATABLE_CARD_BODY_CLASS}>
           <EncabezadoImpresionListadoVencimientos
             titulo={tituloPrincipal}
-            detalle={`Periodo: ${desdeHastaLabel}${catMacroFiltro ? ` · Macro: ${catMacroFiltro}` : ''}${categoriaFiltro ? ` · Categoría: ${categoriaFiltro}` : ''}${laboratorioFiltro ? ` · Laboratorio: ${laboratorioFiltro}` : ''} · Monto restante: ${formatMoneda(montoTotal)}`}
+            detalle={`Periodo: ${desdeHastaLabel}${catMacroFiltro ? ` · Macro: ${catMacroFiltro}` : ''}${categoriaFiltro ? ` · Categoría: ${categoriaFiltro}` : ''}${laboratorioFiltro ? ` · Laboratorio: ${laboratorioFiltro}` : ''}${verMontoVendido ? ` · Monto vendido: ${formatMoneda(montoVendidoTotal)}` : ''}${verMontoRestante ? ` · Monto restante: ${formatMoneda(montoTotal)}` : ''}`}
             cantidadRegistros={totalLineas}
           />
           <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1092,6 +1152,8 @@ export default function PorVencerPage() {
                     void arreglarCantidadVendida(id, rest, vend)
                   }
                   ordenarItemsGrupo={(items) => ordenarItemsGrupo(items as PorVencerItem[])}
+                  verMontoVendido={verMontoVendido}
+                  verMontoRestante={verMontoRestante}
                 />
               </div>
               <TablaImpresionVencimientosCompacta items={itemsImpresion ?? items} />
@@ -1109,9 +1171,19 @@ export default function PorVencerPage() {
                     {encabezadoSort('vencimiento', 'Vencimiento')}
                     {encabezadoSort('restante', 'Rest.', { align: 'right' })}
                     {encabezadoSort('vendido', 'Vend.', { align: 'right' })}
-                    <th className="px-3 py-2 text-right font-medium text-gray-600 dark:text-gray-300">
-                      Monto
-                    </th>
+                    {verMontoRestante && (
+                      <th className="px-3 py-2 text-right font-medium text-gray-600 dark:text-gray-300">
+                        {verMontoVendido ? 'Monto rest.' : 'Monto'}
+                      </th>
+                    )}
+                    {verMontoVendido && (
+                      <th
+                        className="px-3 py-2 text-right font-medium text-gray-600 dark:text-gray-300"
+                        title="PVP vigente × cajas vendidas"
+                      >
+                        Monto vend.
+                      </th>
+                    )}
                     <th className="hidden px-3 py-2 text-right font-medium text-gray-600 xl:table-cell dark:text-gray-300">
                       Desc.
                     </th>
@@ -1187,12 +1259,22 @@ export default function PorVencerPage() {
                           <td className="px-4 py-2 align-top text-right text-xs text-gray-800 dark:text-gray-200">
                             {vendHist.toFixed(0)}
                           </td>
-                          <td
-                            className="px-3 py-2 align-top text-right text-xs tabular-nums text-gray-800 dark:text-gray-200"
-                            title={r.precio != null ? `PVP: ${formatMoneda(r.precio)}` : 'PVP no disponible'}
-                          >
-                            {r.monto != null ? formatMoneda(r.monto) : '—'}
-                          </td>
+                          {verMontoRestante && (
+                            <td
+                              className="px-3 py-2 align-top text-right text-xs tabular-nums text-gray-800 dark:text-gray-200"
+                              title={r.precio != null ? `PVP: ${formatMoneda(r.precio)}` : 'PVP no disponible'}
+                            >
+                              {r.monto != null ? formatMoneda(r.monto) : '—'}
+                            </td>
+                          )}
+                          {verMontoVendido && (
+                            <td className="px-3 py-2 align-top text-right text-xs tabular-nums text-emerald-700 dark:text-emerald-400">
+                              {(() => {
+                                const m = montoVendidoLinea(r);
+                                return m != null ? formatMoneda(m) : '—';
+                              })()}
+                            </td>
+                          )}
                           <td className="hidden px-3 py-2 align-top text-right text-xs xl:table-cell">
                             {typeof r.descuento_aplicado === 'number' ? (
                               <span className="inline-flex rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-300">
@@ -1328,9 +1410,19 @@ export default function PorVencerPage() {
                           <td className="px-3 py-2 align-top text-right text-xs font-semibold text-gray-900 dark:text-gray-100">
                             {vendG.toFixed(0)}
                           </td>
-                          <td className="px-3 py-2 align-top text-right text-xs font-semibold tabular-nums text-gray-900 dark:text-gray-100">
-                            {tieneMontoG ? formatMoneda(montoG) : '—'}
-                          </td>
+                          {verMontoRestante && (
+                            <td className="px-3 py-2 align-top text-right text-xs font-semibold tabular-nums text-gray-900 dark:text-gray-100">
+                              {tieneMontoG ? formatMoneda(montoG) : '—'}
+                            </td>
+                          )}
+                          {verMontoVendido && (
+                            <td className="px-3 py-2 align-top text-right text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                              {(() => {
+                                const m = sumarMontoVendido(grp);
+                                return m != null ? formatMoneda(m) : '—';
+                              })()}
+                            </td>
+                          )}
                           <td className="hidden px-3 py-2 align-top text-right text-xs xl:table-cell">
                             {descTodosIguales && typeof desc0 === 'number' ? (
                               <span className="inline-flex rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-300">
@@ -1394,12 +1486,22 @@ export default function PorVencerPage() {
                                   </td>
                                   <td className="px-3 py-2 align-top text-right text-xs">{rest.toFixed(0)}</td>
                                   <td className="px-3 py-2 align-top text-right text-xs">{vh.toFixed(0)}</td>
-                                  <td
-                                    className="px-3 py-2 align-top text-right text-xs tabular-nums"
-                                    title={r.precio != null ? `PVP: ${formatMoneda(r.precio)}` : 'PVP no disponible'}
-                                  >
-                                    {r.monto != null ? formatMoneda(r.monto) : '—'}
-                                  </td>
+                                  {verMontoRestante && (
+                                    <td
+                                      className="px-3 py-2 align-top text-right text-xs tabular-nums"
+                                      title={r.precio != null ? `PVP: ${formatMoneda(r.precio)}` : 'PVP no disponible'}
+                                    >
+                                      {r.monto != null ? formatMoneda(r.monto) : '—'}
+                                    </td>
+                                  )}
+                                  {verMontoVendido && (
+                                    <td className="px-3 py-2 align-top text-right text-xs tabular-nums text-emerald-700 dark:text-emerald-400">
+                                      {(() => {
+                                        const m = montoVendidoLinea(r);
+                                        return m != null ? formatMoneda(m) : '—';
+                                      })()}
+                                    </td>
+                                  )}
                                   <td className="hidden px-3 py-2 align-top text-right text-xs xl:table-cell">
                                     {typeof r.descuento_aplicado === 'number' ? (
                                       <span className="text-emerald-700 dark:text-emerald-300">

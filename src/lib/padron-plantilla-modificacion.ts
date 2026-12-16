@@ -8,6 +8,8 @@ import {
 } from '@/lib/padron-final-crud';
 import { getPadronPool } from '@/lib/padron-final-db';
 import { COLUMNAS_PADRON_CON_CATALOGO } from '@/lib/padron/valores-catalogo';
+import { esColumnaCompra, normalizarColumnaCompra } from '@/lib/padron/compra-droguerias';
+import { leerDrogueriasCompra } from '@/lib/padron/droguerias-compra-db';
 import { fechaHoyArgentinaYmd, formatDateForFilename } from '@/lib/utils';
 
 /**
@@ -52,6 +54,8 @@ const INSTRUCCIONES = [
   'Solo se guardan los valores que cambiaron respecto del padrón. Antes de aplicar, la app muestra un resumen para confirmar.',
   'Las celdas vacías no modifican nada, salvo que al importar se tilde «Las celdas vacías borran el valor».',
   'Se pueden borrar filas o columnas editables que no se quieran tocar.',
+  'centralizado: S (se compra por la app de Abastecimiento) o N (no se compra por la app). Vacío equivale a S.',
+  'compra_exclusiva: TODAS, o uno o más códigos de droguería separados por coma (ej.: DELSUD,COFARMEN). Vacío equivale a TODAS. Los códigos válidos son los de Parámetros droguerías en Abastecimiento; un código inexistente se informa como error en la vista previa.',
 ];
 
 function agregarInstrucciones(wb: ExcelJS.Workbook) {
@@ -113,7 +117,16 @@ export type CambioImportacion = {
   despues: string | null;
 };
 
-export type ErrorImportacion = { fila: number; columna: string; valor: string; motivo: string };
+export type ErrorImportacion = { fila: number; pk: string; columna: string; valor: string; motivo: string };
+
+/**
+ * Valor corregido a mano en la vista previa para una celda del archivo (id + columna).
+ * `valor: null` = omitir esa celda (no se guarda).
+ */
+export type CorreccionImportacion = { pk: string; columna: string; valor: string | null };
+
+/** Máximo de correcciones por envío (las que se muestran en la vista previa son menos). */
+export const MAX_CORRECCIONES = 5_000;
 
 export type ResultadoImportacion = {
   aplicado: boolean;
@@ -314,7 +327,7 @@ async function valoresExistentes(columna: string, valores: string[]): Promise<Se
  */
 export async function importarPlantillaPadron(
   buffer: ArrayBuffer,
-  opts: { aplicar: boolean; vaciar: boolean }
+  opts: { aplicar: boolean; vaciar: boolean; correcciones?: CorreccionImportacion[] }
 ): Promise<ResultadoImportacion> {
   const meta = await getPadronMeta();
   const archivo = await leerArchivo(buffer, meta);
@@ -334,6 +347,11 @@ export async function importarPlantillaPadron(
     if (porPk.has(f.pk)) idsDuplicados += 1;
     porPk.set(f.pk, f);
   }
+  // Correcciones hechas en la vista previa: reemplazan la celda del archivo y se validan igual.
+  const claveCelda = (pk: string, columna: string) => `${pk}\u0000${columna}`;
+  const correcciones = new Map<string, string | null>();
+  for (const c of opts.correcciones ?? []) correcciones.set(claveCelda(c.pk, c.columna), c.valor);
+
   const pks = Array.from(porPk.keys());
   const actuales = await leerActuales(meta, pks, archivo.aplicables);
 
@@ -342,12 +360,21 @@ export async function importarPlantillaPadron(
   let totalErrores = 0;
   const cambios: Array<CambioImportacion & { valorDb: string | null }> = [];
   const cambiosPorColumna: Record<string, number> = {};
+  // centralizado / compra_exclusiva se validan y normalizan acá, como lo hará la base: un código
+  // mal escrito queda como error de la vista previa (no hace fallar toda la importación al
+  // aplicar) y «del sud» no aparece como cambio si ya está guardado como DELSUD.
+  const droguerias = archivo.aplicables.some((c) => esColumnaCompra(c.name))
+    ? await leerDrogueriasCompra()
+    : [];
 
   for (const [pk, f] of porPk) {
     const actual = actuales.get(pk);
     if (!actual) continue;
     for (const col of archivo.aplicables) {
-      const crudo = f.valores.get(col.name) ?? null;
+      const clave = claveCelda(pk, col.name);
+      const corregida = correcciones.has(clave);
+      if (corregida && correcciones.get(clave) === null) continue; // omitida a mano
+      const crudo = corregida ? (correcciones.get(clave) ?? null) : (f.valores.get(col.name) ?? null);
       if (crudo === null && !opts.vaciar) continue;
 
       const t = col.dataType.toLowerCase();
@@ -363,6 +390,7 @@ export async function importarPlantillaPadron(
           if (errores.length < MAX_MUESTRA) {
             errores.push({
               fila: f.fila,
+              pk,
               columna: col.name,
               valor: crudo,
               motivo: esTipoNumerico(t) ? 'No es un número' : 'No es una fecha',
@@ -372,6 +400,19 @@ export async function importarPlantillaPadron(
         }
       } else if (!col.isNullable) {
         nuevo = '';
+      }
+
+      const compra = normalizarColumnaCompra(col.name, nuevo, droguerias);
+      if (compra) {
+        if (!compra.ok) {
+          totalErrores += 1;
+          if (errores.length < MAX_MUESTRA) {
+            errores.push({ fila: f.fila, pk, columna: col.name, valor: crudo ?? '', motivo: compra.error });
+          }
+          continue;
+        }
+        // Vacío queda en el valor por defecto (S / TODAS), igual que en la base.
+        nuevo = compra.valor;
       }
 
       const antes = textoValor(actual[col.name]);

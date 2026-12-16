@@ -6,6 +6,7 @@ import {
 } from '@/lib/padron-final-crud';
 import { isPadronDatabaseConfigured } from '@/lib/padron-final-db';
 import { NextRequest, NextResponse } from 'next/server';
+import { esErrorDatoInvalidoPadron } from '@/lib/padron/droguerias-compra-db';
 
 type BulkBody = {
   valores?: Record<string, unknown>;
@@ -79,6 +80,7 @@ export async function POST(request: NextRequest) {
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : 'Error al modificar productos';
     const esValidacion =
+      esErrorDatoInvalidoPadron(e) ||
       msg.includes('no se editan desde la app') ||
       msg.includes('Elegí al menos') ||
       msg.includes('Indicá productos');

@@ -41,6 +41,7 @@ import {
   type ValorCatalogo,
 } from '@/lib/padron/valores-catalogo';
 import { useAppNotify } from '@/components/notifications/AppNotificationProvider';
+import type { DrogueriaCompra } from '@/lib/padron/compra-droguerias';
 import {
   DATATABLE_CARD_BODY_CLASS,
   DATATABLE_CARD_CLASS,
@@ -84,7 +85,7 @@ type CorridaSync = {
   requestedBy: string | null;
 };
 
-/** Último sync del padrón (de esta app, de Abastecimiento o del cron de la 1:00). */
+/** Último sync del padrón (de esta app, de Abastecimiento o del cron de las 3:00). */
 function IndicadorUltimoSync({ corrida }: { corrida: CorridaSync }) {
   const cuando = new Date(corrida.finishedAt ?? corrida.startedAt);
   const hoy = new Date().toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' });
@@ -99,7 +100,7 @@ function IndicadorUltimoSync({ corrida }: { corrida: CorridaSync }) {
   const ok = corrida.status === 'ok';
   return (
     <p className={`mt-0.5 text-xs ${ok ? 'text-gray-500 dark:text-gray-400' : 'text-red-600 dark:text-red-400'}`}>
-      Último sync: {dia === hoy ? 'hoy' : dia} {hora} · {quien} · {ok ? 'OK' : 'con error'} (#{corrida.runId})
+      Último sync: {dia === hoy ? 'hoy' : dia} {hora} · {quien} · {ok ? 'OK' : corrida.status === 'aborted' ? 'interrumpido' : 'con error'} (#{corrida.runId})
     </p>
   );
 }
@@ -155,6 +156,8 @@ export default function PadronProductosPage() {
   const [importarOpen, setImportarOpen] = useState(false);
   /** Valores ya cargados en categoria / sub_categoria, para autocompletar y validar. */
   const [catalogos, setCatalogos] = useState<Record<string, ValorCatalogo[]>>({});
+  /** Códigos válidos de compra_exclusiva (droguerias_codigo_compra de Abastecimiento). */
+  const [droguerias, setDroguerias] = useState<DrogueriaCompra[] | null>(null);
 
   const cantFilas = modoTodos ? total : rows.length;
   const filaEn = useCallback(
@@ -537,8 +540,9 @@ export default function PadronProductosPage() {
   const recargarCatalogos = useCallback(() => {
     fetch('/api/admin/padron-productos/valores', { cache: 'no-store' })
       .then((r) => r.json())
-      .then((j: { catalogos?: Record<string, ValorCatalogo[]> }) => {
+      .then((j: { catalogos?: Record<string, ValorCatalogo[]>; droguerias?: DrogueriaCompra[] }) => {
         if (j.catalogos) setCatalogos(j.catalogos);
+        if (j.droguerias) setDroguerias(j.droguerias);
       })
       .catch(() => undefined);
   }, []);
@@ -731,8 +735,8 @@ export default function PadronProductosPage() {
             title: 'Ya hay un sync en curso',
             message: `Ya hay un sync en curso (#${enCurso.runId}${
               enCurso.requestedBy ? `, de ${enCurso.requestedBy}` : ''
-            }). Si continuás, se cancelará esa corrida y arrancará una nueva.`,
-            confirmLabel: 'Cancelar la anterior y empezar',
+            }). Conviene esperar a que termine. Si empezás otra, la anterior queda marcada como reemplazada pero puede seguir trabajando.`,
+            confirmLabel: 'Empezar otra igual',
             cancelLabel: 'Volver',
             variant: 'warning',
           }
@@ -772,10 +776,8 @@ export default function PadronProductosPage() {
       if (res.status === 409 || json.code === 'ALREADY_RUNNING') {
         const forzar = await notify.confirm({
           title: 'Sync ya en curso',
-          message:
-            (json.message ?? 'Ya hay un sync de padrón corriendo.') +
-            ' Podés esperar a que termine o forzar uno nuevo, que cancela el anterior.',
-          confirmLabel: 'Cancelar la anterior y empezar',
+          message: json.message ?? 'Ya hay un sync de padrón corriendo.',
+          confirmLabel: 'Empezar otra igual',
           cancelLabel: 'Volver',
           variant: 'warning',
         });
@@ -1255,6 +1257,7 @@ export default function PadronProductosPage() {
           filtro={{ q, searchColumn, filtros: filtrosVigentes }}
           totalBusqueda={total}
           catalogos={catalogos}
+          droguerias={droguerias}
           confirmarValoresNuevos={confirmarValoresNuevos}
           onCerrar={() => setMasivaOpen(false)}
           confirmar={(mensaje) =>
@@ -1293,6 +1296,7 @@ export default function PadronProductosPage() {
       {importarOpen && meta && (
         <PadronImportarModificaciones
           catalogos={catalogos}
+          droguerias={droguerias}
           confirmar={({ title, message, confirmLabel }) =>
             notify.confirm({
               title,
@@ -1347,6 +1351,7 @@ export default function PadronProductosPage() {
                   onChange={setFormValues}
                   readOnlyPk
                   catalogos={catalogos}
+                  droguerias={droguerias}
                 />
               )}
             </div>

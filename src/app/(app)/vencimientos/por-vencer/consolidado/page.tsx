@@ -86,6 +86,7 @@ export default function PorVencerConsolidadoPage() {
     cajasMovimientoTotal: 0,
     lineasLiquidados: 0,
     montoTotal: 0,
+    montoVendido: 0,
   });
   const [sucursales, setSucursales] = useState<Array<{ sucursal: number; nombrefantasia: string }>>([]);
   const [catMacros, setCatMacros] = useState<string[]>([]);
@@ -341,6 +342,7 @@ export default function PorVencerConsolidadoPage() {
         data?: ConsolidadoItem[];
         total?: number;
         montoTotal?: number;
+        montoVendidoTotal?: number;
         cat_macros?: string[];
         categorias?: string[];
         anios_venc?: number[];
@@ -365,11 +367,13 @@ export default function PorVencerConsolidadoPage() {
           cajasMovimientoTotal: json.totales.cajasMovimientoTotal ?? 0,
           lineasLiquidados: json.totales.lineasLiquidados ?? 0,
           montoTotal: json.totales.montoTotal ?? json.montoTotal ?? 0,
+          montoVendido: json.totales.montoVendido ?? json.montoVendidoTotal ?? 0,
         });
       } else {
         setTotalesApi((prev) => ({
           ...prev,
           montoTotal: json.montoTotal ?? 0,
+          montoVendido: json.montoVendidoTotal ?? 0,
         }));
       }
       setCatMacros(json.cat_macros ?? []);
@@ -481,6 +485,14 @@ export default function PorVencerConsolidadoPage() {
                     </span>{' '}
                     cajas
                   </span>
+                  {vistaSelect === 'vendidos' || vistaSelect === 'vendido_parcial' ? (
+                    <span title="PVP vigente × cajas vendidas, sobre todo el listado filtrado">
+                      Monto vendido:{' '}
+                      <span className="font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {formatMoneda(totalesConsolidado.montoVendido ?? 0)}
+                      </span>
+                    </span>
+                  ) : null}
                   <span>
                     Monto restante:{' '}
                     <span className="font-semibold tabular-nums text-gray-900 dark:text-gray-100">

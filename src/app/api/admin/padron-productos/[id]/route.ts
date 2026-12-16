@@ -2,6 +2,7 @@ import { requirePermission } from '@/lib/auth/rbac';
 import { getPadronRow, updatePadronRow } from '@/lib/padron-final-crud';
 import { isPadronDatabaseConfigured } from '@/lib/padron-final-db';
 import { NextRequest, NextResponse } from 'next/server';
+import { esErrorDatoInvalidoPadron } from '@/lib/padron/droguerias-compra-db';
 
 function padronUnavailable() {
   return NextResponse.json(
@@ -54,6 +55,7 @@ export async function PATCH(
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : 'Error al actualizar';
     const status =
+      esErrorDatoInvalidoPadron(e) ||
       msg.includes('no encontrado') ||
       msg.includes('No hay campos') ||
       msg.includes('no se editan desde la app')

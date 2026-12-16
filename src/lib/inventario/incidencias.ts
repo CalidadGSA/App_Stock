@@ -97,7 +97,7 @@ export async function cargarIncidencias(params: {
     const msg = e instanceof Error ? e.message : String(e);
     if (faltaLaFuncion(msg)) {
       throw new FaltaFuncionIncidencias(
-        'Falta aplicar supabase/migrations/032_incidencias_productos.sql en Supabase.'
+        'Falta aplicar supabase/migrations/032_incidencias_productos.sql en la base gestionstock.'
       );
     }
     throw new Error(msg);

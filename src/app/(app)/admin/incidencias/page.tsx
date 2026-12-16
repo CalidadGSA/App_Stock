@@ -189,7 +189,7 @@ export default function IncidenciasPage() {
           </p>
           {requiereMigracion && (
             <p className="mt-1 pl-6 text-xs">
-              Ejecutá esa migración en el SQL Editor de Supabase y recargá la pantalla.
+              Ejecutá esa migración en la base gestionstock y recargá la pantalla.
             </p>
           )}
         </div>

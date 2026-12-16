@@ -6,6 +6,8 @@ import {
   esColumnaConCatalogo,
   type ValorCatalogo,
 } from '@/lib/padron/valores-catalogo';
+import { leerDrogueriasCompra } from '@/lib/padron/droguerias-compra-db';
+import type { DrogueriaCompra } from '@/lib/padron/compra-droguerias';
 
 export const dynamic = 'force-dynamic';
 
@@ -13,6 +15,7 @@ export const dynamic = 'force-dynamic';
  * GET /api/admin/padron-productos/valores
  * Valores ya cargados en las columnas de clasificación, con cuántos productos usan cada uno.
  * El editor los usa para autocompletar y para avisar cuando alguien escribe uno nuevo.
+ * Sin `columna`, devuelve además `droguerias`: los códigos válidos de `compra_exclusiva`.
  */
 export async function GET(request: NextRequest) {
   const guard = await requirePermission('admin.padron_productos');
@@ -50,7 +53,18 @@ export async function GET(request: NextRequest) {
       }));
     }
 
-    return NextResponse.json({ catalogos });
+    // Códigos de droguería para compra_exclusiva. Si la tabla no está, el editor sigue andando
+    // (con texto libre) y la base valida al guardar.
+    let droguerias: DrogueriaCompra[] | undefined;
+    if (!pedida) {
+      try {
+        droguerias = await leerDrogueriasCompra();
+      } catch (e) {
+        console.warn('GET padron-productos/valores: droguerias_codigo_compra:', e instanceof Error ? e.message : e);
+      }
+    }
+
+    return NextResponse.json({ catalogos, droguerias });
   } catch (e) {
     const message = e instanceof Error ? e.message : 'Error al leer los valores del padrón';
     console.error('GET padron-productos/valores:', message);

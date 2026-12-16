@@ -4,7 +4,7 @@
  *
  * Fuente de verdad: proyecto `abastecimiento-gsa`
  *  - `lib/padron-final-plexdr-sync.ts` → `PLEXDR_PRODUCTOS_PADRON_SYNC_MAP`
- *    (MySQL `plexdr.productos` + `productoscodebars`).
+ *    (MySQL `plexdr.productos` + `productoscodebars` + catálogos: rubros, formas, IVA, etc.).
  *  - `lib/padron-final-onze-proveedor-sync.ts` → `proveedormarrone`
  *    (`onze_center.medicamentos.idProveedor` → `proveedores.Razon`).
  *
@@ -12,7 +12,11 @@
  * comisiones_vc, clasificacion_por_facturacion, cronica, etc.) las carga GSA a mano o por
  * importación de Excel en abastecimiento, y siguen siendo editables.
  *
- * Si en abastecimiento-gsa se agrega una columna al sync, hay que agregarla acá.
+ * Ojo: `categoria` (GSA) no es `categorianombre` (plexdr), ni `proveedormarrone` (Onze) es
+ * `proveedornombre` (plexdr).
+ *
+ * Si en abastecimiento-gsa se agrega una columna al sync, hay que agregarla acá y en
+ * `padron-sync/padron-sync.ts`.
  */
 
 export type OrigenPadronSincronizado = 'plexdr' | 'onze_center';
@@ -46,11 +50,29 @@ export const PADRON_COLUMNAS_SINCRONIZADAS: Readonly<Record<string, OrigenPadron
   tipoactualcosto: 'plexdr',
   margenpvp: 'plexdr',
   desclaboratorio: 'plexdr',
+  nombrelab: 'plexdr',
   fechamodificacion: 'plexdr',
   sector: 'plexdr',
   modulo: 'plexdr',
   fila: 'plexdr',
   posicion: 'plexdr',
+  origencostodesc: 'plexdr',
+  tamanodesc: 'plexdr',
+  rubronombre: 'plexdr',
+  tipounniddesc: 'plexdr',
+  tipoconcdesc: 'plexdr',
+  formadesc: 'plexdr',
+  subrubronombre: 'plexdr',
+  categorianombre: 'plexdr',
+  proveedornombre: 'plexdr',
+  tipoventadesc: 'plexdr',
+  ivaalicuota: 'plexdr',
+  accionnombre: 'plexdr',
+  acciontipoenlace: 'plexdr',
+  droganombre: 'plexdr',
+  drogatipoenlace: 'plexdr',
+  cod_prod_proveedor: 'plexdr',
+  stock_q: 'plexdr',
   proveedormarrone: 'onze_center',
 };
 

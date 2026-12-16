@@ -7,6 +7,18 @@ import { Input } from '@/components/ui/input';
 import PadronCampoCatalogo from '@/components/padron/PadronCampoCatalogo';
 import type { PadronColumnMeta, PadronFiltrosColumna, PadronMeta } from '@/lib/padron-final-crud';
 import { esColumnaConCatalogo, type ValorCatalogo } from '@/lib/padron/valores-catalogo';
+import PadronCampoCompra from '@/components/padron/PadronCampoCompra';
+import {
+  COLUMNA_CENTRALIZADO,
+  COMPRA_TODAS,
+  esColumnaCompra,
+  type DrogueriaCompra,
+} from '@/lib/padron/compra-droguerias';
+
+function valorInicialCompra(columna: string): string {
+  if (!esColumnaCompra(columna)) return '';
+  return columna.toLowerCase() === COLUMNA_CENTRALIZADO ? 'S' : COMPRA_TODAS;
+}
 
 export type AlcanceMasivo = 'seleccion' | 'busqueda';
 
@@ -25,6 +37,7 @@ export default function PadronEdicionMasiva({
   filtro,
   totalBusqueda,
   catalogos,
+  droguerias,
   confirmarValoresNuevos,
   onCerrar,
   onAplicado,
@@ -38,6 +51,8 @@ export default function PadronEdicionMasiva({
   totalBusqueda: number;
   /** Valores existentes de `categoria` / `sub_categoria`. */
   catalogos: Record<string, ValorCatalogo[]>;
+  /** Códigos válidos de `compra_exclusiva` (null si no cargaron). */
+  droguerias: DrogueriaCompra[] | null;
   /** Devuelve false si hay valores de clasificación nuevos y el usuario no los confirma. */
   confirmarValoresNuevos: (valores: Record<string, unknown>) => Promise<boolean>;
   onCerrar: () => void;
@@ -78,7 +93,8 @@ export default function PadronEdicionMasiva({
     setCambios((prev) => {
       const next = { ...prev };
       if (next[col.name]) delete next[col.name];
-      else next[col.name] = { valor: '', vaciar: false };
+      // centralizado / compra_exclusiva arrancan en el valor por defecto que muestra el campo.
+      else next[col.name] = { valor: valorInicialCompra(col.name), vaciar: false };
       return next;
     });
   }
@@ -291,16 +307,26 @@ export default function PadronEdicionMasiva({
                       <div key={name} className="rounded-lg border border-gray-200 p-3">
                         <div className="mb-1.5 flex items-center justify-between gap-2">
                           <span className="text-sm font-medium text-gray-900">{name}</span>
-                          <label className="flex cursor-pointer items-center gap-1 text-xs text-gray-600">
-                            <input
-                              type="checkbox"
-                              checked={cambio.vaciar}
-                              onChange={(e) => setCambio(name, { vaciar: e.target.checked })}
-                            />
-                            Dejar vacío
-                          </label>
+                          {/* En centralizado / compra_exclusiva vacío no existe: la base guarda S / TODAS. */}
+                          {!esColumnaCompra(name) && (
+                            <label className="flex cursor-pointer items-center gap-1 text-xs text-gray-600">
+                              <input
+                                type="checkbox"
+                                checked={cambio.vaciar}
+                                onChange={(e) => setCambio(name, { vaciar: e.target.checked })}
+                              />
+                              Dejar vacío
+                            </label>
+                          )}
                         </div>
-                        {esColumnaConCatalogo(name) && !cambio.vaciar ? (
+                        {esColumnaCompra(name) ? (
+                          <PadronCampoCompra
+                            columna={name}
+                            valor={cambio.valor}
+                            droguerias={droguerias}
+                            onChange={(v) => setCambio(name, { valor: v })}
+                          />
+                        ) : esColumnaConCatalogo(name) && !cambio.vaciar ? (
                           <PadronCampoCatalogo
                             columna={`masiva-${name}`}
                             valor={cambio.valor}

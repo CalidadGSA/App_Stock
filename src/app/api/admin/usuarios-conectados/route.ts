@@ -1,9 +1,15 @@
 import { NextResponse } from 'next/server';
-import { queryOne } from '@/lib/db/app-db';
+import { query } from '@/lib/db/app-db';
 import { getOperadorRbacContext, isSuperAdminContext } from '@/lib/auth/rbac';
 import { presenceOnlineSinceIso } from '@/lib/auth/presence';
 
-/** GET /api/admin/usuarios-conectados — cantidad de operadores con presencia reciente (solo superadmin). */
+export type UsuarioConectado = {
+  idoperador: number;
+  nombrecompleto: string;
+  last_seen_at: string;
+};
+
+/** GET /api/admin/usuarios-conectados — operadores con presencia reciente (solo superadmin). */
 export async function GET() {
   const ctx = await getOperadorRbacContext();
   if (!ctx) {
@@ -15,18 +21,36 @@ export async function GET() {
 
   const since = presenceOnlineSinceIso();
 
-  let count: number;
+  let operadores: UsuarioConectado[];
   try {
-    const fila = await queryOne<{ n: number }>(
-      'select count(*)::int as n from operador_presencia where last_seen_at >= $1',
+    // Una sola lectura indexada sobre una tabla chica (1 fila por operador).
+    // El nombre ya está denormalizado en presencia: no hace falta join a operadores.
+    const filas = await query<{
+      idoperador: number;
+      nombrecompleto: string | null;
+      last_seen_at: string | Date;
+    }>(
+      `select idoperador, nombrecompleto, last_seen_at
+         from operador_presencia
+        where last_seen_at >= $1
+        order by coalesce(nullif(trim(nombrecompleto), ''), 'Operador ' || idoperador::text)`,
       [since]
     );
-    count = fila?.n ?? 0;
+    operadores = filas.map((f) => ({
+      idoperador: Number(f.idoperador),
+      nombrecompleto:
+        String(f.nombrecompleto ?? '').trim() || `Operador ${f.idoperador}`,
+      last_seen_at:
+        f.last_seen_at instanceof Date
+          ? f.last_seen_at.toISOString()
+          : String(f.last_seen_at),
+    }));
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (msg.includes('operador_presencia')) {
       return NextResponse.json({
         conectados: 0,
+        operadores: [] as UsuarioConectado[],
         since,
         error: 'Falta migrar operador_presencia (022_operador_presencia.sql)',
       });
@@ -36,7 +60,8 @@ export async function GET() {
   }
 
   return NextResponse.json({
-    conectados: count,
+    conectados: operadores.length,
+    operadores,
     since,
   });
 }

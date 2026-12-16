@@ -42,7 +42,7 @@ export async function POST(request: NextRequest) {
           ok: false,
           code: 'ALREADY_RUNNING',
           runId: r.runId,
-          message: `Ya hay un sync en curso (#${r.runId}). Si continuás, se cancelará esa corrida y arrancará una nueva.`,
+          message: `Ya hay un sync en curso (#${r.runId}). Conviene esperar a que termine. Si empezás otra, la anterior queda marcada como reemplazada pero puede seguir trabajando.`,
         },
         { status: 409 }
       );

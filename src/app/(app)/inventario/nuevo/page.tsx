@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
-import { ClipboardList, ArrowLeft, AlertTriangle } from 'lucide-react';
+import { ClipboardList, ArrowLeft, AlertTriangle, PartyPopper } from 'lucide-react';
 import Link from 'next/link';
 import { useMaintenanceStatus } from '@/components/MaintenanceGuard';
 import { useAppNotify } from '@/components/notifications/AppNotificationProvider';
@@ -23,6 +23,8 @@ export default function NuevoInventarioPage() {
   const [categoriaMacro, setCategoriaMacro] = useState<CategoriaMacroInventarioDiario | ''>('');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
+  /** Mensaje de felicitación cuando la sucursal ya inventarió el 100 % de la categoría. */
+  const [felicitacion, setFelicitacion] = useState('');
   const [trimestrePadronCompleto, setTrimestrePadronCompleto] = useState(false);
 
   useEffect(() => {
@@ -58,6 +60,7 @@ export default function NuevoInventarioPage() {
   async function handleCrear(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    setFelicitacion('');
     if (!categoriaMacro) {
       setError('Seleccioná una categoría macro para crear el inventario diario.');
       return;
@@ -72,6 +75,7 @@ export default function NuevoInventarioPage() {
         error?: string;
         warning?: string | null;
         requires_confirmation?: boolean;
+        completado?: boolean;
       };
 
       if (!res.ok && json.requires_confirmation) {
@@ -96,10 +100,15 @@ export default function NuevoInventarioPage() {
           error?: string;
           warning?: string | null;
           requires_confirmation?: boolean;
+          completado?: boolean;
         };
       }
 
-      if (!res.ok) { setError(json.error ?? 'Error al crear control'); return; }
+      if (!res.ok) {
+        if (json.completado && json.error) setFelicitacion(json.error);
+        else setError(json.error ?? 'Error al crear control');
+        return;
+      }
 
       router.push(`/inventario/${json.data!.id}`);
     } catch {
@@ -151,7 +160,11 @@ export default function NuevoInventarioPage() {
               </label>
               <select
                 value={categoriaMacro}
-                onChange={(e) => setCategoriaMacro(e.target.value as CategoriaMacroInventarioDiario | '')}
+                onChange={(e) => {
+                  setCategoriaMacro(e.target.value as CategoriaMacroInventarioDiario | '');
+                  setError('');
+                  setFelicitacion('');
+                }}
                 className="rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm text-gray-900
                   focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
               >
@@ -172,6 +185,13 @@ export default function NuevoInventarioPage() {
               <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
                 <span>No se pueden crear inventarios diarios hasta que se restablezca la base de datos.</span>
+              </div>
+            )}
+
+            {felicitacion && (
+              <div className="flex items-start gap-2 rounded-lg border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-800">
+                <PartyPopper className="mt-0.5 h-4 w-4 shrink-0 text-green-600" />
+                <span>{felicitacion}</span>
               </div>
             )}
 

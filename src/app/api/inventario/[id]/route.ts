@@ -57,7 +57,9 @@ export async function GET(
               ${embed('sucursales', ['nombrefantasia'], 'sucursal', 'c.sucursal_id')},
               ${embed('operadores', ['nombrecompleto'], 'idoperador', 'c.usuario_id')},
               coalesce(
-                (select json_agg(d order by d.fecha_registro, d.id)
+                -- Desempate por ctid (orden físico de inserción), no por id: id es un uuid aleatorio y
+                -- mezclaba las listas precargadas cuyas líneas comparten fecha_registro.
+                (select json_agg(d order by d.fecha_registro, d.ctid)
                    from controles_inventario_detalle d
                   where d.control_id = c.id),
                 '[]'::json

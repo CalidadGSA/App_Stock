@@ -37,13 +37,43 @@ import { esMotivoInventarioOcasional } from '@/lib/inventario/motivos-ocasional'
 import { fechaHoyArgentinaYmd, parseYmdCalendario, rangoFechasArgentinaIso } from '@/lib/utils';
 import { getSucursalIdSesion } from '@/lib/sucursales/sucursal-session';
 
+/**
+ * Aviso para el operador cuando no hay productos para armar el inventario diario.
+ * Si no quedan pendientes en ningún lado, la sucursal llegó al 100 % de la categoría en el trimestre.
+ */
+function avisoSinPendientes(
+  categoriaMacro: CategoriaMacroInventarioDiario,
+  enOtroAbierto: boolean
+): { motivoVacio: string; completado: boolean } {
+  const nombre = categoriaMacro === 'PSICOTROPICOS' ? 'psicotrópicos' : `productos de ${categoriaMacro}`;
+  if (enOtroAbierto) {
+    return {
+      motivoVacio: `Los ${nombre} que faltan inventariar ya están en otro inventario diario abierto. Terminá ese inventario para seguir.`,
+      completado: false,
+    };
+  }
+  return {
+    motivoVacio: `¡Felicitaciones! Esta sucursal ya inventarió el 100 % de los ${nombre} de este trimestre.`,
+    completado: true,
+  };
+}
+
 async function seleccionarIdsInventarioDiario(
   sucursalNum: number,
   categoriaMacro: CategoriaMacroInventarioDiario,
   trimestreActual: string,
   idsExcluidos: Set<number>,
   opts?: { drogueria?: boolean }
-): Promise<{ ids: number[]; objetivo: number; motivoVacio: string | null }> {
+): Promise<{
+  ids: number[];
+  objetivo: number;
+  /** Mensaje para el operador (sin términos técnicos). */
+  motivoVacio: string | null;
+  /** true si no hay productos porque la sucursal ya inventarió el 100 % de la categoría. */
+  completado?: boolean;
+  /** Detalle técnico del motivo, solo para el log del servidor. */
+  detalle?: string;
+}> {
   /** Cupo por defecto si no hay fila en cantidad_inventario. */
   function cupoFallbackSinCantidadInventario(): number {
     if (categoriaMacro === 'PSICOTROPICOS') return 20;
@@ -112,9 +142,10 @@ async function seleccionarIdsInventarioDiario(
     return {
       ids: [],
       objetivo: 0,
-      motivoVacio: foundRow
+      motivoVacio: `Esta sucursal no tiene asignada una cantidad diaria de productos de ${categoriaMacro} para inventariar. Si creés que es un error, avisá a administración.`,
+      detalle: foundRow
         ? `El cupo diario (cantidad_inventario) para sucursal ${sucursalNum}, ${categoriaMacro}, trimestre «${trimestreActual}» es 0.`
-        : `No hay fila en cantidad_inventario para sucursal ${sucursalNum}, categoría ${categoriaMacro} y trimestre «${trimestreActual}». Sin cupo diario no se puede abrir el inventario.`,
+        : `No hay fila en cantidad_inventario para sucursal ${sucursalNum}, categoría ${categoriaMacro} y trimestre «${trimestreActual}».`,
     };
   }
 
@@ -125,24 +156,35 @@ async function seleccionarIdsInventarioDiario(
   }
 
   if (opts?.drogueria) {
+    const stats = { enOtroAbierto: false };
     const ids = await seleccionarIdsInventarioDiarioDrogueria(
       categoriaMacro,
       trimestreActual,
       objetivo,
-      idsExcluidos
+      idsExcluidos,
+      stats
     );
+    if (ids.length > 0) return { ids, objetivo, motivoVacio: null };
     return {
       ids,
       objetivo,
-      motivoVacio:
-        ids.length === 0
-          ? `Hay cupo (${objetivo}) pero no hay productos pendientes en base_productos de droguería para ${categoriaMacro} / «${trimestreActual}».`
-          : null,
+      ...avisoSinPendientes(categoriaMacro, stats.enOtroAbierto),
+      detalle: `Hay cupo (${objetivo}) pero no hay productos pendientes en base_productos_drogueria para ${categoriaMacro} / «${trimestreActual}» (en otro abierto: ${stats.enOtroAbierto}).`,
     };
   }
 
   const seleccionados: number[] = [];
   const vistos = new Set<number>();
+  /** Algún pendiente quedó afuera por estar en otro inventario abierto (entonces no es 100 %). */
+  let enOtroAbierto = false;
+  const disponible = (n: number): boolean => {
+    if (Number.isNaN(n) || vistos.has(n)) return false;
+    if (idsExcluidos.has(n)) {
+      enOtroAbierto = true;
+      return false;
+    }
+    return true;
+  };
 
   // Las bases hasta Q32026 se clasificaban por `cat_macro`, que mezcla categorías: para esas
   // hay que revalidar contra el padrón. Desde Q42026 la base ya viene clasificada por proveedor.
@@ -164,7 +206,7 @@ async function seleccionarIdsInventarioDiario(
       const candidatos = rows
         .filter((row) => row.vecesinventariado === nivel)
         .map((row) => Number(row.idproducto))
-        .filter((n) => !Number.isNaN(n) && !vistos.has(n) && !idsExcluidos.has(n));
+        .filter(disponible);
 
       for (const id of candidatos) vistos.add(id);
 
@@ -186,7 +228,8 @@ async function seleccionarIdsInventarioDiario(
       return {
         ids: [],
         objetivo,
-        motivoVacio: `No hay productos PSICOTROPICOS pendientes en base_productos (sucursal ${sucursalNum}, trimestre «${trimestreActual}», vueltas < ${vueltasMax}).`,
+        ...avisoSinPendientes(categoriaMacro, enOtroAbierto),
+        detalle: `No hay productos PSICOTROPICOS pendientes en base_productos (sucursal ${sucursalNum}, trimestre «${trimestreActual}», vueltas < ${vueltasMax}, en otro abierto: ${enOtroAbierto}).`,
       };
     }
 
@@ -218,7 +261,7 @@ async function seleccionarIdsInventarioDiario(
 
       const candidatos = baseRows
         .map((r) => Number(r.idproducto))
-        .filter((n) => !Number.isNaN(n) && !vistos.has(n) && !idsExcluidos.has(n));
+        .filter(disponible);
 
       for (const id of candidatos) vistos.add(id);
 
@@ -239,7 +282,8 @@ async function seleccionarIdsInventarioDiario(
       return {
         ids: [],
         objetivo,
-        motivoVacio: `No hay productos ${categoriaMacro} con vecesinventariado = 0 en base_productos (sucursal ${sucursalNum}, trimestre «${trimestreActual}»).`,
+        ...avisoSinPendientes(categoriaMacro, enOtroAbierto),
+        detalle: `No hay productos ${categoriaMacro} con vecesinventariado = 0 en base_productos (sucursal ${sucursalNum}, trimestre «${trimestreActual}», en otro abierto: ${enOtroAbierto}).`,
       };
     }
 
@@ -249,7 +293,8 @@ async function seleccionarIdsInventarioDiario(
   return {
     ids: [],
     objetivo: 0,
-    motivoVacio: `Categoría macro no soportada para inventario diario: ${categoriaMacro}`,
+    motivoVacio: `La categoría ${categoriaMacro} no se puede usar para el inventario diario.`,
+    detalle: `Categoría macro no soportada para inventario diario: ${categoriaMacro}`,
   };
 }
 
@@ -492,13 +537,13 @@ export async function POST(request: NextRequest) {
     } else if (esDrogueriaSucursal) {
       if (!(await quantioProductosDisponible())) {
         return NextResponse.json(
-          { error: 'Catálogo Quantio (droguería) no configurado' },
+          { error: 'El catálogo de productos no está disponible en este momento. Avisá a administración.' },
           { status: 503 }
         );
       }
     } else if (!padronProductosDisponible()) {
       return NextResponse.json(
-        { error: 'Base padrón (abastecimiento) no configurada' },
+        { error: 'El catálogo de productos no está disponible en este momento. Avisá a administración.' },
         { status: 503 }
       );
     }
@@ -528,7 +573,7 @@ export async function POST(request: NextRequest) {
         console.error('Error obteniendo trimestre base_productos:', trError);
         return NextResponse.json(
           {
-            error: `No se pudo leer el trimestre vigente en base_productos para sucursal ${sucursalNum} / ${macroConsulta}.`,
+            error: 'No se pudo consultar la lista de productos a inventariar. Probá de nuevo en unos minutos.',
           },
           { status: 400 }
         );
@@ -538,9 +583,12 @@ export async function POST(request: NextRequest) {
     }
 
     if (!trimestreActual) {
+      console.warn(
+        `Inventario diario: no hay trimestre vigente (fechainicio/fechafin que cubran hoy) para sucursal ${sucursalNum} / ${macroConsulta}${esDrogueriaSucursal ? ' (droguería)' : ''}.`
+      );
       return NextResponse.json(
         {
-          error: `No hay trimestre vigente en base_productos para sucursal ${sucursalNum} y categoría ${macroConsulta} (fechainicio/fechafin deben cubrir la fecha de hoy). Tener filas sin fechas vigentes no alcanza.`,
+          error: `Todavía no está cargada la lista de productos de ${macroConsulta} para inventariar en este período. Avisá a administración.`,
         },
         { status: 400 }
       );
@@ -581,8 +629,9 @@ export async function POST(request: NextRequest) {
       idsProductosPrecargados = seleccion.ids;
       cupoObjetivoDiario = seleccion.objetivo;
       if (idsProductosPrecargados.length === 0) {
+        if (seleccion.detalle) console.warn('Inventario diario sin productos:', seleccion.detalle);
         return NextResponse.json(
-          { error: seleccion.motivoVacio ?? sinProductosMsg },
+          { error: seleccion.motivoVacio ?? sinProductosMsg, completado: seleccion.completado === true },
           { status: 400 }
         );
       }
@@ -716,7 +765,11 @@ export async function POST(request: NextRequest) {
       fichasOrdenadas = fichasOrdenadas.slice(0, cupoObjetivoDiario);
     }
 
-    const filas = fichasOrdenadas.map((f) => ({
+    // fecha_registro escalonada (1 ms por línea) para conservar el orden de armado al recargar: la
+    // pantalla ordena por fecha_registro y, si todas las líneas tienen la misma, el desempate por id
+    // (uuid aleatorio) las mezcla.
+    const baseMs = Date.now();
+    const filas = fichasOrdenadas.map((f, i) => ({
       control_id: controlId,
       producto_id_sistema: f.producto_id_sistema,
       codigo_barras: f.codigo_barras,
@@ -733,6 +786,7 @@ export async function POST(request: NextRequest) {
       stock_real_cajas: null,
       stock_real_unidades: null,
       stock_real: 0,
+      fecha_registro: new Date(baseMs + i).toISOString(),
     }));
 
     try {

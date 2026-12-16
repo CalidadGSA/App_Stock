@@ -1,5 +1,5 @@
 import { ymdAddDays } from '@/lib/utils';
-import { macroDesdeCategoriaStock } from '@/lib/inventario/generar-base/padron';
+import { macroVencimientosDesdeCategoriaStock } from '@/lib/inventario/categoria-stock';
 import {
   esProductoOtcPadron,
   macroBultoParaProducto,
@@ -120,7 +120,8 @@ export function entraEnListaParaDevolverConMacro(
 
 /**
  * Macro para reglas de devolución. Manda `categoriastock` del padrón (el mismo cuadro que la base
- * de inventario: ETICOS → Farma, MAQUILLAJE → Bienestar, etc.). Si el producto no tiene una
+ * de inventario: ETICOS → Farma, MAQUILLAJE → Bienestar, etc., salvo nutrición y nutrición
+ * deportiva, que acá son Bienestar). Si el producto no tiene una
  * categoría de stock reconocida, se sigue con el criterio anterior: padrón → control →
  * psicofármaco → FARMA por defecto, con el override por idsubrubro (ej. 28).
  */
@@ -131,7 +132,7 @@ export function macroParaReglaDevolucion(
   idsubrubro?: number | null,
   controlCategoriaMacro?: string | null
 ): MacroParaDevolver | null {
-  const porStock = macroDesdeCategoriaStock(padron?.categoriastock);
+  const porStock = macroVencimientosDesdeCategoriaStock(padron?.categoriastock);
   if (porStock === 'Farma') return 'FARMA';
   if (porStock === 'Bienestar') return 'BIENESTAR';
   if (porStock === 'Psicotropicos') return 'PSICOTROPICOS';

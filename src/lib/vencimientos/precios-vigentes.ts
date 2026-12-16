@@ -20,6 +20,18 @@ type LineaPrecio = { producto_id_sistema: number | string; codigo_barras?: strin
 export async function cargarPreciosVigentes(
   lineas: LineaPrecio[]
 ): Promise<(linea: LineaPrecio) => number | null> {
+  return (await cargarPreciosVigentesConCodigo(lineas)).precio;
+}
+
+/**
+ * Igual que `cargarPreciosVigentes`, pero además dice de qué código de producto sale el precio
+ * de cada línea (el propio o el vigente que comparte el código de barras). Sirve para buscar el
+ * precio histórico de ese mismo código en otra fecha.
+ */
+export async function cargarPreciosVigentesConCodigo(lineas: LineaPrecio[]): Promise<{
+  precio: (linea: LineaPrecio) => number | null;
+  codigoPrecio: (linea: LineaPrecio) => string;
+}> {
   const corte = ymdAddDays(fechaHoyArgentinaYmd(), -Math.round(MESES_LISTA_VIGENTE * 30.5));
   const key = (id: number | string) => String(Math.trunc(Number(id)));
 
@@ -38,8 +50,9 @@ export async function cargarPreciosVigentes(
     )
   );
 
-  /** codebar normalizado → precio del código vigente. */
+  /** codebar normalizado → precio y código del producto vigente. */
   const reemplazo = new Map<string, number>();
+  const reemplazoId = new Map<string, string>();
   if (codebarsViejos.length > 0) {
     const idsPorCodebar = await getIdsPorCodebarsOnze(codebarsViejos);
     const otros = Array.from(new Set(Array.from(idsPorCodebar.values()).flat()));
@@ -53,16 +66,31 @@ export async function cargarPreciosVigentes(
           mejor = { fecha: l.fecha, id, precio: l.precio };
         }
       }
-      if (mejor) reemplazo.set(cb, mejor.precio);
+      if (mejor) {
+        reemplazo.set(cb, mejor.precio);
+        reemplazoId.set(cb, key(mejor.id));
+      }
     }
   }
 
-  return (linea) => {
-    if (esVigente(linea.producto_id_sistema)) {
-      return listas.get(key(linea.producto_id_sistema))?.precio ?? null;
-    }
+  const cbDe = (linea: LineaPrecio) => {
     const cb = String(linea.codigo_barras ?? '').trim();
-    const alt = cb ? reemplazo.get(normalizarCodebar(cb)) : undefined;
-    return alt ?? listas.get(key(linea.producto_id_sistema))?.precio ?? null;
+    return cb ? normalizarCodebar(cb) : '';
+  };
+
+  return {
+    precio: (linea) => {
+      if (esVigente(linea.producto_id_sistema)) {
+        return listas.get(key(linea.producto_id_sistema))?.precio ?? null;
+      }
+      const cb = cbDe(linea);
+      const alt = cb ? reemplazo.get(cb) : undefined;
+      return alt ?? listas.get(key(linea.producto_id_sistema))?.precio ?? null;
+    },
+    codigoPrecio: (linea) => {
+      if (esVigente(linea.producto_id_sistema)) return key(linea.producto_id_sistema);
+      const cb = cbDe(linea);
+      return (cb ? reemplazoId.get(cb) : undefined) ?? key(linea.producto_id_sistema);
+    },
   };
 }

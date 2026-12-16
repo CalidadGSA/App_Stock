@@ -1,16 +1,21 @@
 /**
  * Sincronización de `padron_final` (PostgreSQL de Abastecimiento), igual que el botón y el cron
- * de la 1:00 AM de Abastecimiento GSA (ver docs de «Sincronizar padrón»). Dos fases independientes:
+ * de las 3:00 AM de Abastecimiento GSA (el `job_name` dice «01am» por un horario viejo). Dos fases independientes:
  *
- *  1. plexdr (MySQL: `productos`, `productoscodebars`, `laboratorios`) → datos del producto.
+ *  1. plexdr (MySQL: `productos`, `productoscodebars`, `laboratorios` y los catálogos de
+ *     rubro, subrubro, forma, IVA, acción, droga, stock, etc.) → datos del producto.
  *     Actualiza los existentes e inserta los nuevos, en una sola transacción.
  *  2. onze_center (`medicamentos` + `proveedores`) → solo `proveedormarrone`. No inserta.
  *
  * Si una falla, la otra igual corre. No toca las columnas que se mantienen a mano en
- * Abastecimiento (categoría, categoriastock, cat_macro, exhibido, etc.).
+ * Abastecimiento (categoria, categoriastock, cat_macro, exhibido, etc.) ni temporada, formato,
+ * sub_categoria y clasificacion_por_facturacion, que no existen en plexdr.
+ *
+ * Las columnas que escribe cada fase tienen que figurar en `padron-columnas-sincronizadas.ts`.
  *
  * Las corridas se registran en `cron_refresh_runs` con el mismo `job_name` que Abastecimiento,
- * así las dos apps ven la corrida de la otra y nunca sincronizan a la vez.
+ * así cada app ve la corrida de la otra y avisa antes de empezar. Forzar una corrida nueva solo
+ * cambia el estado de la anterior en la auditoría: si su proceso sigue vivo, no lo detiene.
  */
 
 import type { PoolClient } from 'pg';
@@ -119,7 +124,68 @@ const COLUMNAS_PLEXDR = [
   'fila',
   'posicion',
   'nombrelab',
+  'origencostodesc',
+  'tamanodesc',
+  'rubronombre',
+  'tipounniddesc',
+  'tipoconcdesc',
+  'formadesc',
+  'subrubronombre',
+  'categorianombre',
+  'proveedornombre',
+  'tipoventadesc',
+  'ivaalicuota',
+  'accionnombre',
+  'acciontipoenlace',
+  'droganombre',
+  'drogatipoenlace',
+  'cod_prod_proveedor',
+  'stock_q',
 ] as const;
+
+type ColumnaPlexdr = (typeof COLUMNAS_PLEXDR)[number];
+
+/**
+ * Columnas cuyo valor sale de otra tabla de plexdr (mismo SQL que Abastecimiento). Son
+ * subconsultas y no JOIN para que nunca dupliquen la fila del producto.
+ */
+const CATALOGOS_PLEXDR: Partial<Record<ColumnaPlexdr, string>> = {
+  origencostodesc: `SELECT x.Nombre FROM productoscostosorigen x WHERE x.idOrigenCosto = p.idOrigenCosto`,
+  tamanodesc: `SELECT x.Nombre FROM tamanos x WHERE x.IDTamano = p.IDTamano`,
+  rubronombre: `SELECT x.Nombre FROM rubros x WHERE x.IDRubro = p.IDRubro`,
+  tipounniddesc: `SELECT x.Nombre FROM tiposunidades x WHERE x.IDTipoUnidad = p.IDTipoUnidad`,
+  tipoconcdesc: `SELECT x.Nombre FROM tiposconcentracion x WHERE x.IDTipoConc = p.IDTipoConc`,
+  formadesc: `SELECT x.Nombre FROM formas x WHERE x.IDForma = p.IDForma`,
+  subrubronombre: `SELECT x.Nombre FROM subrubros x WHERE x.IDSubRubro = p.IDSubRubro`,
+  categorianombre: `SELECT c.Nombre FROM subrubros x JOIN categorias c ON c.IDCategoria = x.idCategoria
+      WHERE x.IDSubRubro = p.IDSubRubro`,
+  proveedornombre: `SELECT x.Nombre FROM proveedores x WHERE x.IDProveedor = p.idProveedor`,
+  tipoventadesc: `SELECT x.nombre FROM tiposventa x WHERE x.idTipoVenta = p.idTipoVenta`,
+  ivaalicuota: `SELECT x.alicuota FROM tiposiva x WHERE x.idTipoIva = p.idTipoIVA`,
+  // Con varias acciones o drogas se toma la principal (mayor TipoEnlace) y, si empatan, el menor id.
+  accionnombre: `SELECT a.Nombre FROM enlaceacciones e JOIN acciones a ON a.IDAccion = e.IDAccion
+      WHERE e.IDProducto = p.IDProducto ORDER BY e.TipoEnlace DESC, e.IDAccion LIMIT 1`,
+  acciontipoenlace: `SELECT e.TipoEnlace FROM enlaceacciones e JOIN acciones a ON a.IDAccion = e.IDAccion
+      WHERE e.IDProducto = p.IDProducto ORDER BY e.TipoEnlace DESC, e.IDAccion LIMIT 1`,
+  droganombre: `SELECT d.Nombre FROM enlacedrogas e JOIN drogas d ON d.IDDroga = e.IDDroga
+      WHERE e.IDProducto = p.IDProducto ORDER BY e.TipoEnlace DESC, e.IDDroga LIMIT 1`,
+  drogatipoenlace: `SELECT e.TipoEnlace FROM enlacedrogas e JOIN drogas d ON d.IDDroga = e.IDDroga
+      WHERE e.IDProducto = p.IDProducto ORDER BY e.TipoEnlace DESC, e.IDDroga LIMIT 1`,
+  // Código del producto en su proveedor actual; con varios, el menor.
+  cod_prod_proveedor: `SELECT MIN(x.CodProductoProveedor) FROM productosproveedores x
+      WHERE x.idProducto = p.IDProducto AND x.idProveedor = p.idProveedor`,
+  // Foto del stock de droguería (depósito 1) al momento del sync, no es en vivo.
+  stock_q: `SELECT s.Cantidad FROM stock s WHERE s.IDProducto = p.IDProducto AND s.IdDeposito = 1`,
+};
+
+const SELECT_CATALOGOS = Object.entries(CATALOGOS_PLEXDR)
+  .map(([columna, sql]) => `TRIM(CAST((${sql}) AS CHAR)) AS ${columna}`)
+  .join(',\n    ');
+
+/** El código del proveedor es texto libre: «8,7101E+12» se copia tal cual, no como número. */
+function valorColumnaPlexdr(columna: ColumnaPlexdr, valor: unknown): string {
+  return columna === 'cod_prod_proveedor' ? String(valor ?? '').trim() : normalizarValorPadron(valor);
+}
 
 const subselectCodebar = (offset: number) => `(
     SELECT CAST(pc.codebar AS CHAR) FROM productoscodebars pc
@@ -162,7 +228,8 @@ const SQL_PLEXDR = `
     CAST(p.Modulo AS CHAR)            AS modulo,
     CAST(p.Fila AS CHAR)              AS fila,
     CAST(p.Posicion AS CHAR)          AS posicion,
-    TRIM(CAST(l.Nombre AS CHAR))      AS nombrelab
+    TRIM(CAST(l.Nombre AS CHAR))      AS nombrelab,
+    ${SELECT_CATALOGOS}
   FROM productos p
   LEFT JOIN laboratorios l ON l.IDLaboratorio = p.IDLaboratorio
   WHERE p.IDProducto IS NOT NULL
@@ -176,21 +243,18 @@ const BATCH_CTE = `WITH batch AS (
   )`;
 
 /**
- * nombrelab: plexdr tiene laboratorios cortados a 15 caracteres («BOEHRINGER INGE»). No se pisa
- * un nombre completo con uno cortado: si el del padrón es más largo y empieza igual, se conserva.
+ * nombrelab: queda como en plexdr aunque allí esté cortado («BOEHRINGER INGE»), igual que en
+ * Abastecimiento. Solo si plexdr no trae laboratorio se conserva el del padrón.
+ *
+ * categorianombre: sin subrubro en plexdr no hay categoría; se conserva la del padrón.
  */
 const SQL_UPDATE_PLEXDR = `${BATCH_CTE}
   UPDATE padron_final p SET
-    ${COLUMNAS_PLEXDR.filter((c) => c !== 'idproducto' && c !== 'nombrelab')
+    ${COLUMNAS_PLEXDR.filter((c) => !['idproducto', 'nombrelab', 'categorianombre'].includes(c))
       .map((c) => `${c} = b.${c}`)
       .join(',\n    ')},
-    nombrelab = CASE
-      WHEN NULLIF(TRIM(b.nombrelab), '') IS NULL THEN p.nombrelab
-      WHEN char_length(COALESCE(p.nombrelab, '')) > char_length(b.nombrelab)
-           AND left(UPPER(p.nombrelab), char_length(b.nombrelab)) = UPPER(b.nombrelab)
-        THEN p.nombrelab
-      ELSE b.nombrelab
-    END
+    categorianombre = COALESCE(NULLIF(b.categorianombre, ''), p.categorianombre),
+    nombrelab = COALESCE(NULLIF(TRIM(b.nombrelab), ''), p.nombrelab)
   FROM batch b
   WHERE p.idproducto = b.idproducto`;
 
@@ -213,6 +277,8 @@ async function enTransaccion<T>(fn: (c: PoolClient) => Promise<T>, simular = fal
   const client = await getPadronPool().connect();
   try {
     await client.query('BEGIN');
+    // Entre escrituras se espera a MySQL: que la base no corte la transacción por inactiva.
+    await client.query("SET LOCAL idle_in_transaction_session_timeout = '900s'");
     const r = await fn(client);
     await client.query(simular ? 'ROLLBACK' : 'COMMIT');
     return r;
@@ -242,7 +308,7 @@ async function fasePlexdr(signal?: AbortSignal, simular = false): Promise<Result
       cursor = Number(rows[rows.length - 1].idproducto);
 
       const filas = rows
-        .map((r) => COLUMNAS_PLEXDR.map((c) => normalizarValorPadron(r[c])))
+        .map((r) => COLUMNAS_PLEXDR.map((c) => valorColumnaPlexdr(c, r[c])))
         .filter((f) => f[0] !== '');
       leidos += filas.length;
 
@@ -298,7 +364,7 @@ async function faseProveedores(signal?: AbortSignal, simular = false): Promise<R
   if (!onze) throw new Error('MySQL onze_center no configurado');
 
   return enTransaccion(async (pg) => {
-    await pg.query('ALTER TABLE padron_final ADD COLUMN IF NOT EXISTS proveedormarrone text').catch(() => undefined);
+    // Sin ALTER TABLE acá: aunque la columna ya exista, bloquea las lecturas del padrón hasta el COMMIT.
     let leidos = 0;
     let actualizados = 0;
     let cursor = 0;
@@ -336,6 +402,8 @@ function esErrorTransitorio(e: unknown): boolean {
   const msg = String(err?.message ?? '');
   return (
     ['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNREFUSED', 'PROTOCOL_CONNECTION_LOST', '57P01', '08006', '08003'].includes(code) ||
+    // Choques con otra transacción: deadlock, serialización y bloqueo no disponible.
+    ['40P01', '40001', '55P03'].includes(code) ||
     /connection (terminated|lost|reset)|timeout|timed out|socket hang up/i.test(msg)
   );
 }
@@ -384,7 +452,7 @@ function mapCorrida(r: Record<string, unknown>): CorridaPadronSync {
 async function abortarColgadas(): Promise<void> {
   await getPadronPool().query(
     `UPDATE cron_refresh_runs
-        SET status = 'error', finished_at = NOW(),
+        SET status = 'aborted', finished_at = NOW(),
             details = COALESCE(details, '{}'::jsonb) || jsonb_build_object('error', 'Corrida colgada: abortada después de ${MINUTOS_CORRIDA_COLGADA} minutos')
       WHERE job_name = $1 AND status = 'running'
         AND started_at < NOW() - INTERVAL '${MINUTOS_CORRIDA_COLGADA} minutes'`,
@@ -437,8 +505,8 @@ export async function correrPadronSync(opts: {
   if (enCurso && !opts.force) return { tipo: 'ya_en_curso', runId: enCurso.runId };
   if (enCurso) {
     await pg.query(
-      `UPDATE cron_refresh_runs SET status = 'error', finished_at = NOW(),
-              details = COALESCE(details, '{}'::jsonb) || jsonb_build_object('error', 'Abortada: se forzó una corrida nueva')
+      `UPDATE cron_refresh_runs SET status = 'aborted', finished_at = NOW(),
+              details = COALESCE(details, '{}'::jsonb) || jsonb_build_object('error', 'Reemplazada por un nuevo sync de padrón (force)')
         WHERE job_name = $1 AND status = 'running'`,
       [PADRON_SYNC_JOB_NAME]
     );
@@ -486,7 +554,7 @@ export async function correrPadronSync(opts: {
       `UPDATE cron_refresh_runs
           SET status = $2, finished_at = NOW(), duration_ms = $3,
               total_sucursales = 1, ok_count = $4, fail_count = $5, details = $6
-        WHERE run_id = $1`,
+        WHERE run_id = $1 AND finished_at IS NULL`,
       [
         runId,
         ok ? 'ok' : 'error',

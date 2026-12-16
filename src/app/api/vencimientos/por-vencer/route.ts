@@ -156,8 +156,8 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: 'El registro no tiene cantidad disponible' }, { status: 400 });
   }
 
-  // Solo quedan unidades sueltas: se marca vendida la línea entera. El historial de ventas es
-  // en cajas, así que esta venta se registra con 0 cajas.
+  // Solo quedan unidades sueltas: se marca vendida la línea entera. Se registra con 0 cajas y las
+  // unidades en `unidades_vendidas` (migración 052), para poder valorizarlas después.
   if (!(cantidadActual > 0)) {
     const liquidadas = await query(
       `update controles_vencimientos_detalle set vendido = 1, cantidad_unidades = 0
@@ -174,6 +174,7 @@ export async function DELETE(request: NextRequest) {
     await insertRows('vencimientos_detalle_ventas', [{
       detalle_id: id,
       cantidad_vendida: 0,
+      unidades_vendidas: unidadesActual,
       cantidad_restante_despues: 0,
       linea_vendida_completa: 1,
       usuario_id: operador.idoperador,

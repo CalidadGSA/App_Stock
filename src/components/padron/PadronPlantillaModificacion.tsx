@@ -6,7 +6,13 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import type { PadronMeta } from '@/lib/padron-final-crud';
 import { evaluarValor, type ValorCatalogo } from '@/lib/padron/valores-catalogo';
-import type { ResultadoImportacion } from '@/lib/padron-plantilla-modificacion';
+import type {
+  CorreccionImportacion,
+  ErrorImportacion,
+  ResultadoImportacion,
+} from '@/lib/padron-plantilla-modificacion';
+import { COLUMNA_CENTRALIZADO, esColumnaCompra, type DrogueriaCompra } from '@/lib/padron/compra-droguerias';
+import PadronCampoCompra from '@/components/padron/PadronCampoCompra';
 
 /** Mismo límite que el servidor (`MAX_FILAS_IMPORTACION`). */
 const MAX_FILAS_IMPORTACION = 200_000;
@@ -329,13 +335,69 @@ export function PadronPlantillaExportar({
 // Importar modificaciones
 // ---------------------------------------------------------------------------
 
+const claveCorreccion = (pk: string, columna: string) => `${pk}\u0000${columna}`;
+
+/** Campo para corregir en la vista previa un valor inválido del archivo. */
+function EditorCorreccion({
+  error,
+  valor,
+  droguerias,
+  disabled,
+  onChange,
+}: {
+  error: ErrorImportacion;
+  /** Corrección actual, o `undefined` si todavía no se tocó. */
+  valor: string | undefined;
+  droguerias: DrogueriaCompra[] | null;
+  disabled: boolean;
+  onChange: (nuevo: string | undefined) => void;
+}) {
+  if (error.columna.toLowerCase() === COLUMNA_CENTRALIZADO) {
+    return (
+      <select
+        value={valor ?? ''}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value || undefined)}
+        className="w-full rounded-md border border-input bg-background px-2 py-1 text-xs"
+      >
+        <option value="">— Elegir —</option>
+        <option value="S">S · Se compra por la app</option>
+        <option value="N">N · No se compra por la app</option>
+      </select>
+    );
+  }
+  if (esColumnaCompra(error.columna)) {
+    return (
+      <PadronCampoCompra
+        columna={error.columna}
+        valor={valor ?? error.valor}
+        droguerias={droguerias}
+        disabled={disabled}
+        ocultarAvisoInvalido
+        onChange={(v) => onChange(v)}
+      />
+    );
+  }
+  return (
+    <Input
+      value={valor ?? error.valor}
+      disabled={disabled}
+      className="h-7 text-xs"
+      onChange={(e) => onChange(e.target.value.trim() === '' ? undefined : e.target.value)}
+    />
+  );
+}
+
 export function PadronImportarModificaciones({
   catalogos,
+  droguerias,
   confirmar,
   onCerrar,
   onAplicado,
 }: {
   catalogos: Record<string, ValorCatalogo[]>;
+  /** Códigos válidos de compra_exclusiva, para corregir en la vista previa. */
+  droguerias: DrogueriaCompra[] | null;
   confirmar: (opts: { title: string; message: string; confirmLabel: string }) => Promise<boolean>;
   onCerrar: () => void;
   onAplicado: (r: ResultadoImportacion) => void;
@@ -346,13 +408,36 @@ export function PadronImportarModificaciones({
   const [previa, setPrevia] = useState<ResultadoImportacion | null>(null);
   const [cargando, setCargando] = useState<'revisar' | 'aplicar' | null>(null);
   const [error, setError] = useState('');
+  // Valores inválidos corregidos a mano en la vista previa (clave: id + columna).
+  const [correcciones, setCorrecciones] = useState<Record<string, CorreccionImportacion>>({});
+  // Correcciones con las que se armó la vista previa actual: se aplica exactamente eso.
+  const [correccionesRevisadas, setCorreccionesRevisadas] = useState('[]');
+  const jsonCorrecciones = useMemo(() => JSON.stringify(Object.values(correcciones)), [correcciones]);
+  const cantidadCorrecciones = Object.keys(correcciones).length;
+  const correccionesPendientes = jsonCorrecciones !== correccionesRevisadas;
 
-  async function enviar(aplicar: boolean): Promise<ResultadoImportacion | null> {
+  function reiniciarCorrecciones() {
+    setCorrecciones({});
+    setCorreccionesRevisadas('[]');
+  }
+
+  function corregir(e: ErrorImportacion, valor: string | undefined) {
+    const clave = claveCorreccion(e.pk, e.columna);
+    setCorrecciones((prev) => {
+      const next = { ...prev };
+      if (valor === undefined) delete next[clave];
+      else next[clave] = { pk: e.pk, columna: e.columna, valor };
+      return next;
+    });
+  }
+
+  async function enviar(aplicar: boolean, correccionesJson: string): Promise<ResultadoImportacion | null> {
     if (!archivo) return null;
     const form = new FormData();
     form.set('archivo', archivo);
     form.set('aplicar', aplicar ? '1' : '0');
     form.set('vaciar', vaciar ? '1' : '0');
+    form.set('correcciones', correccionesJson);
     const res = await fetch('/api/admin/padron-productos/importar', { method: 'POST', body: form });
     const json = (await res.json().catch(() => ({}))) as ResultadoImportacion & { error?: string };
     if (!res.ok) {
@@ -366,10 +451,29 @@ export function PadronImportarModificaciones({
     setCargando('revisar');
     setError('');
     setPrevia(null);
+    reiniciarCorrecciones();
     try {
-      setPrevia(await enviar(false));
+      setPrevia(await enviar(false, '[]'));
     } catch {
       setError('Error de red al subir el archivo');
+    } finally {
+      setCargando(null);
+    }
+  }
+
+  /** Vuelve a armar la vista previa con las correcciones (el servidor las valida igual que el archivo). */
+  async function revisarCorrecciones() {
+    const enviadas = jsonCorrecciones;
+    setCargando('revisar');
+    setError('');
+    try {
+      const r = await enviar(false, enviadas);
+      if (r) {
+        setPrevia(r);
+        setCorreccionesRevisadas(enviadas);
+      }
+    } catch {
+      setError('Error de red al revisar las correcciones');
     } finally {
       setCargando(null);
     }
@@ -381,6 +485,12 @@ export function PadronImportarModificaciones({
       previa.productosConCambios
     )} productos (${Object.keys(previa.cambiosPorColumna).join(', ')}).`;
     if (vaciar) mensaje += '\n\nLas celdas vacías van a BORRAR el valor actual.';
+    if (cantidadCorrecciones > 0) {
+      mensaje += `\n\nIncluye ${fmt(cantidadCorrecciones)} valores corregidos en la vista previa.`;
+    }
+    if (previa.totalErrores > 0) {
+      mensaje += `\n\nHay ${fmt(previa.totalErrores)} valores inválidos que NO se van a guardar.`;
+    }
     if (previa.valoresNuevos.length > 0) {
       const detalle = previa.valoresNuevos
         .slice(0, 15)
@@ -402,7 +512,7 @@ export function PadronImportarModificaciones({
     setCargando('aplicar');
     setError('');
     try {
-      const r = await enviar(true);
+      const r = await enviar(true, correccionesRevisadas);
       if (r) onAplicado(r);
     } catch {
       setError('Error de red al aplicar los cambios');
@@ -457,7 +567,8 @@ export function PadronImportarModificaciones({
               <Button
                 size="sm"
                 loading={cargando === 'aplicar'}
-                disabled={previa.totalCambios === 0}
+                disabled={previa.totalCambios === 0 || correccionesPendientes || cargando !== null}
+                title={correccionesPendientes ? 'Primero revisá las correcciones' : undefined}
                 onClick={() => void aplicar()}
               >
                 Aplicar {fmt(previa.totalCambios)} cambios
@@ -478,6 +589,7 @@ export function PadronImportarModificaciones({
               onChange={(e) => {
                 setArchivo(e.target.files?.[0] ?? null);
                 setPrevia(null);
+                reiniciarCorrecciones();
                 setError('');
               }}
             />
@@ -489,6 +601,7 @@ export function PadronImportarModificaciones({
                 onChange={(e) => {
                   setVaciar(e.target.checked);
                   setPrevia(null);
+                  reiniciarCorrecciones();
                 }}
               />
               <span>
@@ -555,29 +668,82 @@ export function PadronImportarModificaciones({
               </div>
             </Seccion>
 
-            {previa.errores.length > 0 && (
-              <Seccion titulo={`Valores inválidos (${fmt(previa.totalErrores)}) — no se guardan`}>
-                <div className="max-h-40 overflow-y-auto rounded-lg border border-amber-200">
-                  <table className="w-full text-xs">
-                    <thead className="sticky top-0 bg-amber-50 text-left dark:bg-amber-950">
-                      <tr>
-                        <th className="px-2 py-1">Fila</th>
-                        <th className="px-2 py-1">Columna</th>
-                        <th className="px-2 py-1">Valor</th>
-                        <th className="px-2 py-1">Motivo</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {previa.errores.map((e, i) => (
-                        <tr key={i} className="border-t border-amber-100">
-                          <td className="px-2 py-1">{e.fila}</td>
-                          <td className="px-2 py-1">{e.columna}</td>
-                          <td className="px-2 py-1">{e.valor}</td>
-                          <td className="px-2 py-1">{e.motivo}</td>
+            {(previa.errores.length > 0 || cantidadCorrecciones > 0) && (
+              <Seccion titulo={`Valores inválidos (${fmt(previa.totalErrores)}) — no se guardan salvo que los corrijas`}>
+                {previa.errores.length > 0 && (
+                  <p className="mb-2 text-xs text-gray-600 dark:text-gray-400">
+                    Podés corregirlos acá sin volver a importar el archivo. Después tocá «Revisar correcciones»:
+                    los que queden bien pasan a la lista de cambios.
+                    {previa.totalErrores > previa.errores.length &&
+                      ` Se muestran los primeros ${fmt(previa.errores.length)}; el resto hay que corregirlo en el archivo.`}
+                  </p>
+                )}
+                {previa.errores.length > 0 && (
+                  <div className="max-h-[28rem] overflow-y-auto rounded-lg border border-amber-200">
+                    <table className="w-full text-xs">
+                      <thead className="sticky top-0 z-10 bg-amber-50 text-left dark:bg-amber-950">
+                        <tr>
+                          <th className="px-2 py-1">Fila</th>
+                          <th className="px-2 py-1">Columna</th>
+                          <th className="px-2 py-1">Valor</th>
+                          <th className="px-2 py-1">Motivo</th>
+                          <th className="min-w-[16rem] px-2 py-1">Corrección</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {previa.errores.map((e) => {
+                          const corr = correcciones[claveCorreccion(e.pk, e.columna)];
+                          return (
+                            <tr
+                              key={claveCorreccion(e.pk, e.columna)}
+                              className={`border-t border-amber-100 align-top ${corr ? 'bg-green-50 dark:bg-green-950/30' : ''}`}
+                            >
+                              <td className="px-2 py-1">{e.fila}</td>
+                              <td className="px-2 py-1">{e.columna}</td>
+                              <td className="px-2 py-1">{e.valor}</td>
+                              <td className="px-2 py-1">{e.motivo}</td>
+                              <td className="px-2 py-1">
+                                <EditorCorreccion
+                                  error={e}
+                                  valor={corr?.valor ?? undefined}
+                                  droguerias={droguerias}
+                                  disabled={cargando !== null}
+                                  onChange={(v) => corregir(e, v)}
+                                />
+                                {corr && (
+                                  <button
+                                    type="button"
+                                    className="mt-1 text-[11px] text-gray-500 underline hover:text-gray-700"
+                                    onClick={() => corregir(e, undefined)}
+                                  >
+                                    Deshacer corrección
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    loading={cargando === 'revisar'}
+                    disabled={!correccionesPendientes || cargando !== null}
+                    onClick={() => void revisarCorrecciones()}
+                  >
+                    Revisar correcciones
+                  </Button>
+                  <span className="text-xs text-gray-600 dark:text-gray-400">
+                    {correccionesPendientes
+                      ? 'Hay correcciones sin revisar: revisalas antes de aplicar.'
+                      : cantidadCorrecciones > 0
+                        ? `${fmt(cantidadCorrecciones)} valores corregidos, ya incluidos en los cambios.`
+                        : 'Todavía no corregiste ningún valor.'}
+                  </span>
                 </div>
               </Seccion>
             )}

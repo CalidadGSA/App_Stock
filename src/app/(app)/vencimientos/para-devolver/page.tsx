@@ -467,7 +467,7 @@ export default function VencidosPage() {
         <CardContent className={DATATABLE_CARD_BODY_CLASS}>
           <EncabezadoImpresionListadoVencimientos
             titulo="Productos para devolver"
-            detalle="Según la categoría de stock del padrón: BIENESTAR 10 días antes de vencer · FARMA y PSICOTRÓPICOS 40 días antes"
+            detalle="Según la categoría de stock del padrón: BIENESTAR (incluye nutrición) 10 días antes de vencer · FARMA y PSICOTRÓPICOS 40 días antes"
             cantidadRegistros={total}
           />
           <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">

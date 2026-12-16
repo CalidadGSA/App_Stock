@@ -14,7 +14,7 @@ import {
 import { normalizarTextoBusqueda } from '@/lib/text-normalize';
 
 const COLOR_BASE: Record<BaseDatos, string> = {
-  Supabase: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200',
+  gestionstock: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200',
   onze_center: 'bg-blue-100 text-blue-800 dark:bg-blue-950/50 dark:text-blue-200',
   plexdr: 'bg-violet-100 text-violet-800 dark:bg-violet-950/50 dark:text-violet-200',
   Abastecimiento: 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200',

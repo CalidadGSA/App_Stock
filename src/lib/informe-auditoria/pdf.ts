@@ -254,7 +254,7 @@ export async function generarPdfInformeAuditoria(d: DatosInforme, enc: Encabezad
     head: [['CONCEPTO', 'CRITERIO', 'PUNTOS']],
     body: [
       ['Puntaje inicial', 'Base de la auditoría', String(PUNTAJE_INICIAL)],
-      ...r.descuentos.map((x) => [x.concepto, x.criterio, x.puntos > 0 ? `− ${x.puntos}` : '0']),
+      ...r.descuentos.map((x) => [x.concepto, x.criterio, x.puntos > 0 ? `-${x.puntos}` : '0']),
     ],
     foot: [['PUNTAJE FINAL', '', String(r.puntaje_final)]],
     columnStyles: { 0: { cellWidth: 170 }, 2: { cellWidth: 60 } },

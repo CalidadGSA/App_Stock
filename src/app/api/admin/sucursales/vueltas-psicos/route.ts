@@ -49,7 +49,7 @@ export async function GET() {
       return NextResponse.json(
         {
           error:
-            'Falta la columna sucursales.vueltas_psicos. Aplicá la migración 016_sucursales_vueltas_psicos.sql en Supabase.',
+            'Falta la columna sucursales.vueltas_psicos. Aplicá la migración 016_sucursales_vueltas_psicos.sql en la base gestionstock.',
         },
         { status: 503 }
       );

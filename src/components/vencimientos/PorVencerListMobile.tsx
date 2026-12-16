@@ -12,6 +12,7 @@ import {
   formatMoneda,
 } from '@/lib/utils';
 import { formatearCantidadVencimiento } from '@/lib/vencimientos/cantidad-vencimiento';
+import { montoVendidoLinea, sumarMontoVendido } from '@/lib/vencimientos/monto-vendido';
 
 export interface PorVencerItemMobile {
   id: string;
@@ -35,6 +36,7 @@ export interface PorVencerItemMobile {
   descuento_aplicado?: number | null;
   precio?: number | null;
   monto?: number | null;
+  monto_vendido?: number | null;
 }
 
 export type FilaAgrupadaMobile =
@@ -57,6 +59,10 @@ interface PorVencerListMobileProps {
     cantidadVendidaActual: number
   ) => void;
   ordenarItemsGrupo?: (items: PorVencerItemMobile[]) => PorVencerItemMobile[];
+  /** Vistas de vendidos: mostrar PVP × cajas vendidas. */
+  verMontoVendido?: boolean;
+  /** Liquidados: el restante siempre es $0, se oculta. */
+  verMontoRestante?: boolean;
 }
 
 function DescuentoBadge({ valor }: { valor: number | null | undefined }) {
@@ -103,6 +109,8 @@ function ItemCard({
   onVendido,
   onReducirCarga,
   onArreglarVendido,
+  verMontoVendido,
+  verMontoRestante,
 }: {
   item: PorVencerItemMobile;
   nested?: boolean;
@@ -117,6 +125,8 @@ function ItemCard({
     cantidadRestante: number,
     cantidadVendidaActual: number
   ) => void;
+  verMontoVendido?: boolean;
+  verMontoRestante?: boolean;
 }) {
   const dias = diasHastaVencimiento(item.fecha_vencimiento);
   const color = colorVencimiento(dias);
@@ -184,11 +194,23 @@ function ItemCard({
             emphasize
           />
           <StatPill label="Vendido" value={vendHist.toFixed(0)} emphasize />
-          <StatPill
-            label="Monto"
-            value={item.monto != null ? formatMoneda(item.monto) : '—'}
-            emphasize
-          />
+          {verMontoRestante !== false && (
+            <StatPill
+              label={verMontoVendido ? 'Monto rest.' : 'Monto'}
+              value={item.monto != null ? formatMoneda(item.monto) : '—'}
+              emphasize
+            />
+          )}
+          {verMontoVendido && (
+            <StatPill
+              label="Monto vend."
+              value={(() => {
+                const m = montoVendidoLinea(item);
+                return m != null ? formatMoneda(m) : '—';
+              })()}
+              emphasize
+            />
+          )}
           <div className="rounded-md border border-gray-200 bg-gray-50/80 px-1.5 py-1 dark:border-gray-700 dark:bg-slate-800/50">
             <p className="text-[9px] font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
               Descuento
@@ -273,6 +295,8 @@ export default function PorVencerListMobile({
   onReducirCarga,
   onArreglarVendido,
   ordenarItemsGrupo,
+  verMontoVendido,
+  verMontoRestante,
 }: PorVencerListMobileProps) {
   return (
     <div className="divide-y divide-gray-200 dark:divide-gray-800">
@@ -280,6 +304,8 @@ export default function PorVencerListMobile({
         if (fila.tipo === 'uno') {
           return (
             <ItemCard
+              verMontoVendido={verMontoVendido}
+              verMontoRestante={verMontoRestante}
               key={fila.item.id}
               item={fila.item}
               textoObs={textoObs}
@@ -352,11 +378,23 @@ export default function PorVencerListMobile({
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                   <StatPill label="Restante" value={restG.toFixed(0)} emphasize />
                   <StatPill label="Vendido" value={vendG.toFixed(0)} emphasize />
-                  <StatPill
-                    label="Monto"
-                    value={tieneMontoG ? formatMoneda(montoG) : '—'}
-                    emphasize
-                  />
+                  {verMontoRestante !== false && (
+                    <StatPill
+                      label={verMontoVendido ? 'Monto rest.' : 'Monto'}
+                      value={tieneMontoG ? formatMoneda(montoG) : '—'}
+                      emphasize
+                    />
+                  )}
+                  {verMontoVendido && (
+                    <StatPill
+                      label="Monto vend."
+                      value={(() => {
+                        const m = sumarMontoVendido(grp);
+                        return m != null ? formatMoneda(m) : '—';
+                      })()}
+                      emphasize
+                    />
+                  )}
                   <div className="rounded-lg border border-gray-200 bg-gray-50/80 px-2.5 py-1.5 dark:border-gray-700 dark:bg-slate-800/50">
                     <p className="text-[10px] font-medium uppercase tracking-wide text-gray-500">
                       Descuento
@@ -386,6 +424,8 @@ export default function PorVencerListMobile({
             {exp
               ? (ordenarItemsGrupo ? ordenarItemsGrupo(grp) : grp).map((r) => (
                   <ItemCard
+                    verMontoVendido={verMontoVendido}
+                    verMontoRestante={verMontoRestante}
                     key={r.id}
                     item={r}
                     nested

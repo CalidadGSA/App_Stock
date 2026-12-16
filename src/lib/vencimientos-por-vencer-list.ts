@@ -2,22 +2,24 @@ import { EXPORT_MAX_ROWS } from '@/lib/api/pagination';
 import { fechaHoyArgentinaYmd, ymdAddDays } from '@/lib/utils';
 import { esLineaSinLiquidar } from '@/lib/vencimientos/por-vencer-saldo';
 import { getPadronPorProductos, getPadronPerfumeriaMap } from '@/lib/padron-final-db';
-import { cargarPreciosVigentes } from '@/lib/vencimientos/precios-vigentes';
+import { cargarPreciosVigentesConCodigo } from '@/lib/vencimientos/precios-vigentes';
+import { getPreciosAlfabetaPlexdrPorFecha } from '@/lib/legacy-db/plexdr-precios';
 import { getUnidadesPorCajaOnze } from '@/lib/legacy-db/onze-medicamentos';
-import { sumarCantidadVendidaPorDetalle } from '@/lib/vencimientos-detalle-ventas';
+import { sumarCantidadVendidaPorDetalle, ventasPorDetalleYDia } from '@/lib/vencimientos-detalle-ventas';
 import { query } from '@/lib/db/app-db';
 import { pasaFiltroMesAnioYmd } from '@/lib/vencimientos-mes-anio-filtro';
 import { normalizarTextoBusqueda } from '@/lib/text-normalize';
-import { macroDesdeCategoriaStock } from '@/lib/inventario/categoria-stock';
+import { macroVencimientosDesdeCategoriaStock } from '@/lib/inventario/categoria-stock';
 
 /**
- * Categoría macro de un producto: manda `categoriastock` (la misma que inventarios y devoluciones);
- * si no está clasificado, queda `cat_macro` del padrón.
+ * Categoría macro de un producto: manda `categoriastock` con la regla de vencimientos (la misma que
+ * devoluciones; nutrición es Bienestar, a diferencia de inventarios). Si no está clasificado, queda
+ * `cat_macro` del padrón.
  */
 function catMacroDe(
   p: { cat_macro: string | null; categoriastock?: string | null } | undefined
 ): string | null {
-  const m = macroDesdeCategoriaStock(p?.categoriastock);
+  const m = macroVencimientosDesdeCategoriaStock(p?.categoriastock);
   return m === 'Sin padron' ? (p?.cat_macro ?? null) : m;
 }
 
@@ -161,6 +163,11 @@ export type PorVencerListPayload = {
   hasta: string;
   /** Suma de PVP × cantidad restante sobre el lote filtrado (no solo la página). */
   montoTotal: number;
+  /**
+   * Suma de lo vendido (historial) sobre el lote filtrado: cada venta al PVP de lista del día en
+   * que se registró. Solo en las vistas `vendidos` y `vendido_parcial` (en las otras, 0).
+   */
+  montoVendidoTotal: number;
   totales?: {
     lineas: number;
     cajasRestantes: number;
@@ -168,6 +175,7 @@ export type PorVencerListPayload = {
     cajasMovimientoTotal: number;
     lineasLiquidados: number;
     montoTotal: number;
+    montoVendido: number;
   };
 };
 
@@ -512,10 +520,43 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
 
   const idsCandidatos = candidatos.map((i) => i.producto_id_sistema);
   // Precio por línea: corrige códigos de producto viejos (lista de hace años) con el vigente.
-  const [precioDeLinea, unidadesPorCaja] = await Promise.all([
-    cargarPreciosVigentes(candidatos),
+  const [preciosVigentes, unidadesPorCaja] = await Promise.all([
+    cargarPreciosVigentesConCodigo(candidatos),
     getUnidadesPorCajaOnze(idsCandidatos),
   ]);
+  const precioDeLinea = preciosVigentes.precio;
+
+  /**
+   * Monto vendido por línea (vistas de vendidos): cada venta registrada (cajas + unidades sueltas
+   * como fracción de caja) al PVP de lista vigente el día en que se registró, del mismo código de producto que da el precio actual (corrige códigos
+   * viejos). Sin lista para esa fecha o si plexdr no responde, se usa el PVP actual.
+   */
+  const montoVendidoPorLinea = new Map<string, number>();
+  if (vista === 'vendidos' || vista === 'vendido_parcial') {
+    const ventasDia = await ventasPorDetalleYDia(candidatos.map((i) => String(i.id)));
+    const pedidos: Array<{ id: string; fecha: string }> = [];
+    for (const i of candidatos) {
+      const codigo = preciosVigentes.codigoPrecio(i);
+      for (const v of ventasDia.get(String(i.id)) ?? []) pedidos.push({ id: codigo, fecha: v.dia });
+    }
+    const historico = await getPreciosAlfabetaPlexdrPorFecha(pedidos);
+    for (const i of candidatos) {
+      const ventas = ventasDia.get(String(i.id));
+      if (!ventas) continue;
+      const actual = precioDeLinea(i);
+      const codigo = preciosVigentes.codigoPrecio(i);
+      const upc = unidadesPorCaja.get(String(i.producto_id_sistema)) ?? 1;
+      let monto = 0;
+      let conPrecio = false;
+      for (const v of ventas) {
+        const p = historico.precioEn(codigo, v.dia) ?? actual;
+        if (p == null) continue;
+        monto += p * (v.cantidad + (upc > 1 ? v.unidades / upc : 0));
+        conPrecio = true;
+      }
+      if (conPrecio) montoVendidoPorLinea.set(String(i.id), monto);
+    }
+  }
   /**
    * Lo que queda, en cajas: las unidades sueltas (fraccionados) cuentan como fracción de caja.
    * El precio es por caja; sin esto una línea cargada solo en unidades valía $0.
@@ -531,11 +572,13 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
   };
 
   let montoTotal = 0;
+  let montoVendidoTotal = 0;
   for (const i of candidatos) {
     const precio = precioDeLinea(i);
     if (precio == null) continue;
     montoTotal += precio * cajasRestantes(i);
   }
+  for (const m of montoVendidoPorLinea.values()) montoVendidoTotal += m;
 
   let totales: PorVencerListPayload['totales'];
   if (consolidado) {
@@ -556,6 +599,7 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
       cajasMovimientoTotal: cajasRestantes + cajasVendidasHist,
       lineasLiquidados,
       montoTotal,
+      montoVendido: montoVendidoTotal,
     };
   }
 
@@ -626,6 +670,11 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
       tiene_ventas_detectadas: Number(i.cantidad_vendida_acumulada ?? 0) > 0,
       precio,
       monto: precio != null ? precio * cajasRestantes(i) : null,
+      // Solo en vistas de vendidos (si no, el cliente lo estima con el PVP actual).
+      monto_vendido:
+        vista === 'vendidos' || vista === 'vendido_parcial'
+          ? (montoVendidoPorLinea.get(String(i.id)) ?? null)
+          : undefined,
     };
   });
 
@@ -669,6 +718,7 @@ export async function getPorVencerListPayload(args: GetPorVencerListArgs): Promi
       // ensanchado interno que se hace para poder combinar con el filtro de mes/año).
       hasta: ymdAddDays(hoyStr, days),
       montoTotal,
+      montoVendidoTotal,
       totales,
     },
   };

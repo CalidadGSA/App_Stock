@@ -7,6 +7,8 @@ import type { PadronColumnMeta } from '@/lib/padron-final-crud';
 import { etiquetaOrigenPadron } from '@/lib/padron-columnas-sincronizadas';
 import PadronCampoCatalogo from '@/components/padron/PadronCampoCatalogo';
 import { esColumnaConCatalogo, type ValorCatalogo } from '@/lib/padron/valores-catalogo';
+import PadronCampoCompra from '@/components/padron/PadronCampoCompra';
+import { esColumnaCompra, type DrogueriaCompra } from '@/lib/padron/compra-droguerias';
 
 function groupColumn(name: string): string {
   const n = name.toLowerCase();
@@ -32,6 +34,7 @@ export default function PadronProductoEditor({
   onChange,
   readOnlyPk,
   catalogos,
+  droguerias,
 }: {
   columns: PadronColumnMeta[];
   primaryKey: string;
@@ -40,6 +43,8 @@ export default function PadronProductoEditor({
   readOnlyPk?: boolean;
   /** Valores ya cargados por columna, para autocompletar y avisar de los nuevos. */
   catalogos?: Record<string, ValorCatalogo[]>;
+  /** Códigos válidos de `compra_exclusiva` (null si no cargaron: queda texto libre). */
+  droguerias?: DrogueriaCompra[] | null;
 }) {
   const [filter, setFilter] = useState('');
   const [activeGroup, setActiveGroup] = useState<string | null>(null);
@@ -142,7 +147,14 @@ export default function PadronProductoEditor({
                   </span>
                 )}
               </label>
-              {!disabled && esColumnaConCatalogo(col.name) ? (
+              {!disabled && esColumnaCompra(col.name) ? (
+                <PadronCampoCompra
+                  columna={col.name}
+                  valor={val}
+                  droguerias={droguerias ?? null}
+                  onChange={(nuevo) => onChange({ ...values, [col.name]: nuevo })}
+                />
+              ) : !disabled && esColumnaConCatalogo(col.name) ? (
                 <PadronCampoCatalogo
                   columna={col.name}
                   valor={val}

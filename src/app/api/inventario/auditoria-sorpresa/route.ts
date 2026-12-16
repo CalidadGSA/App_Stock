@@ -213,6 +213,7 @@ export async function POST(request: Request) {
   const labPorCodlab = await getNombresLaboratoriosPorCodlab(codlabs);
 
   const noEncontrados: string[] = [];
+  const baseMsSorpresa = Date.now();
   const filasInsert = productoIds
     .map((id) => {
       const med = medPorCodplex.get(id);
@@ -239,7 +240,9 @@ export async function POST(request: Request) {
         estado: 'en_progreso',
       };
     })
-    .filter((row): row is NonNullable<typeof row> => row != null);
+    .filter((row): row is NonNullable<typeof row> => row != null)
+    // fecha_registro escalonada para conservar el orden de carga al recargar (como laboratorio).
+    .map((row, i) => ({ ...row, fecha_registro: new Date(baseMsSorpresa + i).toISOString() }));
 
   const borrarControl = () =>
     execute('delete from controles_inventario where id = $1::uuid', [controlId]).catch((e) =>
