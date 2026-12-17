@@ -23,8 +23,10 @@ export async function GET(
   const operador = await getOperadorSession();
   if (!operador) return NextResponse.json({ error: 'No autenticado' }, { status: 401 });
 
-  const allowMissingStock =
+  let allowMissingStock =
     request.nextUrl.searchParams.get('allow_missing_stock') === '1';
+  /** El producto ya es una línea del inventario: se trae aunque se haya discontinuado. */
+  const enControl = request.nextUrl.searchParams.get('en_control') === '1';
 
   const { id } = await params;
   const idProducto = Number(id);
@@ -73,7 +75,12 @@ export async function GET(
     );
   }
 
-  const ficha = await getProductoPadronById(idProducto);
+  let ficha = await getProductoPadronById(idProducto);
+  if (!ficha && enControl) {
+    ficha = await getProductoPadronById(idProducto, { incluirInactivos: true });
+    // Discontinuado: si el ERP ya no tiene fila de stock en la sucursal, el stock es 0.
+    if (ficha) allowMissingStock = true;
+  }
   if (!ficha) {
     return NextResponse.json({ error: 'Producto no encontrado' }, { status: 404 });
   }

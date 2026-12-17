@@ -7,17 +7,22 @@ import { Activity, BookOpenText, Construction, MonitorOff } from 'lucide-react';
 import type { RolOperador } from '@/lib/auth/roles';
 import { isSuperAdminRole } from '@/lib/auth/roles';
 import { cn } from '@/lib/utils';
+import SidebarSection from '@/components/SidebarSection';
 import { useAppNotify } from '@/components/notifications/AppNotificationProvider';
 
 export default function SidebarSystemSection({
   rol,
   permissions,
   onAfterClick,
+  abierta,
+  onToggle,
 }: {
   rol: RolOperador;
   /** Permisos efectivos del operador (incluye los ajustes individuales). */
   permissions?: string[];
   onAfterClick?: () => void;
+  abierta: boolean;
+  onToggle: () => void;
 }) {
   const notify = useAppNotify();
   const pathname = usePathname();
@@ -125,11 +130,16 @@ export default function SidebarSystemSection({
       ? 'Desactivar mantenimiento'
       : 'Activar mantenimiento';
 
+  if (!esSuperadmin && !puedeVerDiccionario && !puedeRevocarSesiones) return null;
+
   return (
-    <div>
-      <p className="mb-2 px-3 text-[11px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
-        Sistema
-      </p>
+    <SidebarSection
+      label="Sistema"
+      abierta={abierta}
+      onToggle={onToggle}
+      contieneActiva={rendimientoActivo || diccionarioActivo}
+      aviso={maintenanceActive ? 'Modo mantenimiento activo' : undefined}
+    >
       <ul className="flex flex-col gap-0.5">
         {esSuperadmin ? (
           <li>
@@ -222,6 +232,6 @@ export default function SidebarSystemSection({
           </li>
         ) : null}
       </ul>
-    </div>
+    </SidebarSection>
   );
 }

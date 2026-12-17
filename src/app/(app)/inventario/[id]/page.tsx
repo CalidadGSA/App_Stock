@@ -802,7 +802,10 @@ export default function InventarioDetailPage() {
   ) {
     const SLOW_MS = 4000;
     const MAX_TRY = 3;
-    const url = `/api/productos/id/${encodeURIComponent(detalle.producto_id_sistema)}${qsAllowMissingStock(control)}`;
+    // `en_control`: la línea ya está en este inventario, así que se trae aunque el producto se
+    // haya discontinuado después de armar la base (si no, no habría forma de contarlo).
+    const qs = qsAllowMissingStock(control);
+    const url = `/api/productos/id/${encodeURIComponent(detalle.producto_id_sistema)}${qs ? `${qs}&` : '?'}en_control=1`;
 
     const aplicarProducto = (prod: ProductoLegacy) => {
       setProductoEscaneado(prod);

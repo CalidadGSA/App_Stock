@@ -375,7 +375,8 @@ export async function PATCH(
   const codPlex = parseInt(String(detRow.producto_id_sistema ?? ''), 10);
   let fraccionablePadron: number | undefined;
   if (Number.isFinite(codPlex)) {
-    const ficha = await getProductoPadronById(codPlex);
+    // La línea ya está en el control: vale aunque el producto se haya discontinuado.
+    const ficha = await getProductoPadronById(codPlex, { incluirInactivos: true });
     if (ficha?.fraccionable != null) {
       fraccionablePadron = Number(ficha.fraccionable);
     }

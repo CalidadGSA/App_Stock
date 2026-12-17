@@ -257,8 +257,14 @@ async function enrichFraccionableFicha(
   return enriched ?? ficha;
 }
 
+/**
+ * Ficha del padrón por ID, solo si está vigente. Con `incluirInactivos` la trae aunque se haya
+ * discontinuado: sirve para un producto que ya está en un inventario (se armó la base cuando
+ * estaba activo) y hay que poder contarlo igual.
+ */
 export async function getProductoPadronById(
-  id: string | number
+  id: string | number,
+  opts: { incluirInactivos?: boolean } = {}
 ): Promise<PadronProductoFicha | null> {
   if (!padronProductosDisponible()) return null;
   const cols = await getResolvedCols();
@@ -269,7 +275,7 @@ export async function getProductoPadronById(
     select ${selectList(cols)}
     from "padron_final"
     where ${quoteIdent(cols.idCol)}::text = $1
-    ${sqlFiltroActivoS(cols)}
+    ${opts.incluirInactivos ? '' : sqlFiltroActivoS(cols)}
     limit 1
   `;
   const rows = await queryRows(sql, [idStr]);

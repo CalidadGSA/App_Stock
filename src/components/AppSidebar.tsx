@@ -1,5 +1,6 @@
 'use client';
 
+import { useMemo, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { Building2, User, X } from 'lucide-react';
@@ -10,9 +11,54 @@ import {
 } from '@/lib/navigation/app-nav';
 import { cn } from '@/lib/utils';
 import { useMaintenanceStatus } from '@/components/MaintenanceGuard';
+import SidebarSection from '@/components/SidebarSection';
 import SidebarSystemSection from '@/components/SidebarSystemSection';
 import SidebarLegacySyncButton from '@/components/SidebarLegacySyncButton';
 import { isSuperAdminRole } from '@/lib/auth/roles';
+
+const CLAVE_SECCIONES = 'gestionstock.menu.secciones';
+const SECCION_SISTEMA = 'sistema';
+
+/**
+ * Secciones que el usuario abrió o cerró a mano (JSON id → abierta). Se recuerda en este
+ * navegador; si no se puede guardar, queda en memoria hasta recargar.
+ */
+let seccionesEnMemoria = '{}';
+const oyentesSecciones = new Set<() => void>();
+
+function suscribirSecciones(avisar: () => void) {
+  oyentesSecciones.add(avisar);
+  return () => {
+    oyentesSecciones.delete(avisar);
+  };
+}
+
+function leerSecciones(): string {
+  try {
+    return window.localStorage.getItem(CLAVE_SECCIONES) ?? seccionesEnMemoria;
+  } catch {
+    return seccionesEnMemoria;
+  }
+}
+
+function guardarSecciones(valor: Record<string, boolean>) {
+  seccionesEnMemoria = JSON.stringify(valor);
+  try {
+    window.localStorage.setItem(CLAVE_SECCIONES, seccionesEnMemoria);
+  } catch {
+    // Queda en memoria.
+  }
+  oyentesSecciones.forEach((avisar) => avisar());
+}
+
+function parsearSecciones(json: string): Record<string, boolean> {
+  try {
+    const v: unknown = JSON.parse(json);
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
 
 interface AppSidebarProps {
   rol: RolOperador;
@@ -36,16 +82,46 @@ export default function AppSidebar({
   const sections = getVisibleNavSections(rol, permissions);
   const activeId = getActiveNavItemId(pathname, sections);
 
+  const enSistema = /^\/admin\/(rendimiento|diccionario-datos)(\/|$)/.test(pathname);
+  const seccionActiva = enSistema
+    ? SECCION_SISTEMA
+    : sections.find((s) => s.items.some((i) => i.id === activeId))?.id ?? null;
+
+  const seccionesJson = useSyncExternalStore(suscribirSecciones, leerSecciones, () => '{}');
+  const secciones = useMemo(() => parsearSecciones(seccionesJson), [seccionesJson]);
+
+  // La sección de la pantalla actual arranca abierta; si se cierra, vale hasta cambiar de sección.
+  const [activaCerrada, setActivaCerrada] = useState(false);
+  const [seccionAnterior, setSeccionAnterior] = useState(seccionActiva);
+  if (seccionAnterior !== seccionActiva) {
+    setSeccionAnterior(seccionActiva);
+    setActivaCerrada(false);
+  }
+
+  const estaAbierta = (id: string) =>
+    id === seccionActiva
+      ? !activaCerrada
+      : secciones[id] ?? (sections.length === 1 && id === sections[0].id);
+
+  function alternarSeccion(id: string) {
+    const abrir = !estaAbierta(id);
+    if (id === seccionActiva) setActivaCerrada(!abrir);
+    guardarSecciones({ ...secciones, [id]: abrir });
+  }
+
   const sucursalNombre = nombreSucursal.trim() || 'Sucursal';
   const operadorNombre = nombreUsuario.trim() || 'Operador';
 
   const navContent = (
-    <nav className="flex flex-1 flex-col gap-6 overflow-y-auto px-3 py-4">
+    <nav className="flex flex-1 flex-col gap-1 overflow-y-auto px-3 py-4">
       {sections.map((section) => (
-        <div key={section.id}>
-          <p className="mb-2 px-3 text-[11px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
-            {section.label}
-          </p>
+        <SidebarSection
+          key={section.id}
+          label={section.label}
+          abierta={estaAbierta(section.id)}
+          onToggle={() => alternarSeccion(section.id)}
+          contieneActiva={section.id === seccionActiva}
+        >
           <ul className="flex flex-col gap-0.5">
             {section.items.map((item) => {
               const isActive = item.id === activeId;
@@ -97,10 +173,16 @@ export default function AppSidebar({
               </li>
             ) : null}
           </ul>
-        </div>
+        </SidebarSection>
       ))}
       <div className="mt-auto">
-        <SidebarSystemSection rol={rol} permissions={permissions} onAfterClick={onMobileClose} />
+        <SidebarSystemSection
+          rol={rol}
+          permissions={permissions}
+          onAfterClick={onMobileClose}
+          abierta={estaAbierta(SECCION_SISTEMA)}
+          onToggle={() => alternarSeccion(SECCION_SISTEMA)}
+        />
       </div>
     </nav>
   );
